@@ -1,0 +1,547 @@
+{
+  "asset": {
+    "generator": "glTF-Transform v4.5.1",
+    "version": "2.0"
+  },
+  "accessors": [
+    {
+      "type": "SCALAR",
+      "componentType": 5126,
+      "count": 140,
+      "max": [
+        5.833333492279053
+      ],
+      "min": [
+        0.0416666679084301
+      ],
+      "bufferView": 0,
+      "byteOffset": 0
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 140,
+      "bufferView": 0,
+      "byteOffset": 560
+    },
+    {
+      "type": "VEC4",
+      "componentType": 5126,
+      "count": 140,
+      "bufferView": 0,
+      "byteOffset": 2240
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 140,
+      "bufferView": 0,
+      "byteOffset": 4480
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 140,
+      "bufferView": 0,
+      "byteOffset": 6160
+    },
+    {
+      "type": "VEC4",
+      "componentType": 5126,
+      "count": 140,
+      "bufferView": 0,
+      "byteOffset": 7840
+    },
+    {
+      "type": "SCALAR",
+      "componentType": 5123,
+      "count": 660,
+      "bufferView": 1,
+      "byteOffset": 0
+    },
+    {
+      "type": "SCALAR",
+      "componentType": 5123,
+      "count": 660,
+      "bufferView": 1,
+      "byteOffset": 1320
+    },
+    {
+      "type": "SCALAR",
+      "componentType": 5123,
+      "count": 660,
+      "bufferView": 1,
+      "byteOffset": 2640
+    },
+    {
+      "type": "SCALAR",
+      "componentType": 5123,
+      "count": 954,
+      "bufferView": 1,
+      "byteOffset": 3960
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 183,
+      "max": [
+        0.33503592014312744,
+        0.1697271764278412,
+        0.43696919083595276
+      ],
+      "min": [
+        -0.348467081785202,
+        -0.0036251991987228394,
+        -0.43673956394195557
+      ],
+      "bufferView": 2,
+      "byteOffset": 0
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 183,
+      "bufferView": 2,
+      "byteOffset": 12
+    },
+    {
+      "type": "VEC2",
+      "componentType": 5126,
+      "count": 183,
+      "bufferView": 2,
+      "byteOffset": 24
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 182,
+      "max": [
+        0.3371585011482239,
+        0.28733500838279724,
+        0.03642183542251587
+      ],
+      "min": [
+        -0.3421531915664673,
+        -0.1748974621295929,
+        -0.49328988790512085
+      ],
+      "bufferView": 3,
+      "byteOffset": 0
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 182,
+      "bufferView": 3,
+      "byteOffset": 12
+    },
+    {
+      "type": "VEC2",
+      "componentType": 5126,
+      "count": 182,
+      "bufferView": 3,
+      "byteOffset": 24
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 195,
+      "max": [
+        0.30810001492500305,
+        0.15079402923583984,
+        0.4232844412326813
+      ],
+      "min": [
+        -0.3242199122905731,
+        -0.018978625535964966,
+        -0.4218182861804962
+      ],
+      "bufferView": 4,
+      "byteOffset": 0
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 195,
+      "bufferView": 4,
+      "byteOffset": 12
+    },
+    {
+      "type": "VEC2",
+      "componentType": 5126,
+      "count": 195,
+      "bufferView": 4,
+      "byteOffset": 24
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 263,
+      "max": [
+        0.34074223041534424,
+        0.6960893869400024,
+        0.1868262141942978
+      ],
+      "min": [
+        -0.3499070405960083,
+        -0.005449920892715454,
+        -0.18738442659378052
+      ],
+      "bufferView": 5,
+      "byteOffset": 0
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 263,
+      "bufferView": 5,
+      "byteOffset": 12
+    },
+    {
+      "type": "VEC2",
+      "componentType": 5126,
+      "count": 263,
+      "bufferView": 5,
+      "byteOffset": 24
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 10080
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 10080,
+      "byteLength": 5868,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 15948,
+      "byteLength": 5856,
+      "byteStride": 32,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 21804,
+      "byteLength": 5824,
+      "byteStride": 32,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 27628,
+      "byteLength": 6240,
+      "byteStride": 32,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 33868,
+      "byteLength": 8416,
+      "byteStride": 32,
+      "target": 34962
+    }
+  ],
+  "samplers": [
+    {
+      "magFilter": 9729,
+      "minFilter": 9987,
+      "wrapS": 10497,
+      "wrapT": 10497
+    }
+  ],
+  "textures": [
+    {
+      "source": 2,
+      "sampler": 0
+    },
+    {
+      "source": 1,
+      "sampler": 0
+    },
+    {
+      "source": 3,
+      "sampler": 0
+    },
+    {
+      "source": 0,
+      "sampler": 0
+    }
+  ],
+  "images": [
+    {
+      "name": "compost_bags_sss",
+      "mimeType": "image/jpeg",
+      "uri": "textures/compost_bags_sss_1k.jpg"
+    },
+    {
+      "name": "compost_bags_nor_gl",
+      "mimeType": "image/jpeg",
+      "uri": "textures/compost_bags_nor_gl_1k.jpg"
+    },
+    {
+      "name": "compost_bags_diff",
+      "mimeType": "image/jpeg",
+      "uri": "textures/compost_bags_diff_1k.jpg"
+    },
+    {
+      "name": "compost_bags_metal-compost_bags_rough",
+      "mimeType": "image/jpeg",
+      "uri": "textures/compost_bags_arm_1k.jpg"
+    }
+  ],
+  "buffers": [
+    {
+      "uri": "compost_bags.bin",
+      "byteLength": 42284
+    }
+  ],
+  "materials": [
+    {
+      "name": "compost_bags",
+      "doubleSided": true,
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 0
+        },
+        "metallicRoughnessTexture": {
+          "index": 2
+        }
+      },
+      "normalTexture": {
+        "index": 1
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.4500000476837158
+        },
+        "KHR_materials_transmission": {
+          "transmissionFactor": 1,
+          "transmissionTexture": {
+            "index": 3
+          }
+        }
+      }
+    }
+  ],
+  "meshes": [
+    {
+      "name": "Cube.053",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 10,
+            "NORMAL": 11,
+            "TEXCOORD_0": 12
+          },
+          "mode": 4,
+          "material": 0,
+          "indices": 6
+        }
+      ]
+    },
+    {
+      "name": "Cube.055",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 13,
+            "NORMAL": 14,
+            "TEXCOORD_0": 15
+          },
+          "mode": 4,
+          "material": 0,
+          "indices": 7
+        }
+      ]
+    },
+    {
+      "name": "Cube.058",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 16,
+            "NORMAL": 17,
+            "TEXCOORD_0": 18
+          },
+          "mode": 4,
+          "material": 0,
+          "indices": 8
+        }
+      ]
+    },
+    {
+      "name": "Cube.059",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 19,
+            "NORMAL": 20,
+            "TEXCOORD_0": 21
+          },
+          "mode": 4,
+          "material": 0,
+          "indices": 9
+        }
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "compost_bags_floorstacked",
+      "translation": [
+        -0.3957645297050476,
+        0.0703745186328888,
+        0
+      ],
+      "mesh": 0
+    },
+    {
+      "name": "compost_bags_leaning",
+      "translation": [
+        0.6992377638816833,
+        0,
+        0.07745946198701859
+      ],
+      "rotation": [
+        0.5431910753250122,
+        0.41769400238990784,
+        -0.35757339000701904,
+        0.6345205903053284
+      ],
+      "mesh": 1
+    },
+    {
+      "name": "compost_bags_floor",
+      "translation": [
+        -0.3957645297050476,
+        0,
+        0
+      ],
+      "rotation": [
+        0.026090096682310104,
+        0,
+        0,
+        0.9996595978736877
+      ],
+      "mesh": 2
+    },
+    {
+      "name": "compost_bags_standing",
+      "translation": [
+        0.24523834884166718,
+        0,
+        -0.006528545171022415
+      ],
+      "mesh": 3
+    }
+  ],
+  "animations": [
+    {
+      "name": "compost_bags_leaning",
+      "samplers": [
+        {
+          "input": 0,
+          "output": 1,
+          "interpolation": "LINEAR"
+        },
+        {
+          "input": 0,
+          "output": 2,
+          "interpolation": "LINEAR"
+        },
+        {
+          "input": 0,
+          "output": 3,
+          "interpolation": "LINEAR"
+        }
+      ],
+      "channels": [
+        {
+          "sampler": 0,
+          "target": {
+            "node": 1,
+            "path": "translation"
+          }
+        },
+        {
+          "sampler": 1,
+          "target": {
+            "node": 1,
+            "path": "rotation"
+          }
+        },
+        {
+          "sampler": 2,
+          "target": {
+            "node": 1,
+            "path": "scale"
+          }
+        }
+      ]
+    },
+    {
+      "name": "compost_bags_floor",
+      "samplers": [
+        {
+          "input": 0,
+          "output": 4,
+          "interpolation": "LINEAR"
+        },
+        {
+          "input": 0,
+          "output": 5,
+          "interpolation": "LINEAR"
+        },
+        {
+          "input": 0,
+          "output": 3,
+          "interpolation": "LINEAR"
+        }
+      ],
+      "channels": [
+        {
+          "sampler": 0,
+          "target": {
+            "node": 2,
+            "path": "translation"
+          }
+        },
+        {
+          "sampler": 1,
+          "target": {
+            "node": 2,
+            "path": "rotation"
+          }
+        },
+        {
+          "sampler": 2,
+          "target": {
+            "node": 2,
+            "path": "scale"
+          }
+        }
+      ]
+    }
+  ],
+  "scenes": [
+    {
+      "name": "Scene",
+      "nodes": [
+        0,
+        1,
+        2,
+        3
+      ]
+    }
+  ],
+  "scene": 0,
+  "extensionsUsed": [
+    "KHR_materials_ior",
+    "KHR_materials_transmission"
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "name": "PSION — telekinetic sandbox",
+  "description": "A first-person 3D telekinetic sandbox built with Three.js and cannon.js.",
+  "requestFramePermissions": []
+}

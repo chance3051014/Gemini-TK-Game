@@ -1,0 +1,8 @@
+node_modules/
+shot*.png
+placed.json
+audit.png
+visual.png
+tight*.png
+prof_log.jsonl
+.aistudio/

@@ -1,0 +1,156 @@
+{
+  "asset": {
+    "generator": "glTF-Transform v4.5.1",
+    "version": "2.0"
+  },
+  "accessors": [
+    {
+      "type": "SCALAR",
+      "componentType": 5123,
+      "count": 32172,
+      "bufferView": 0,
+      "byteOffset": 0
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 13690,
+      "max": [
+        0.24055041372776031,
+        0.26592546701431274,
+        0.13248497247695923
+      ],
+      "min": [
+        -0.2405506819486618,
+        0.0007130620069801807,
+        -0.13248653709888458
+      ],
+      "bufferView": 1,
+      "byteOffset": 0
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 13690,
+      "bufferView": 1,
+      "byteOffset": 12
+    },
+    {
+      "type": "VEC2",
+      "componentType": 5126,
+      "count": 13690,
+      "bufferView": 1,
+      "byteOffset": 24
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 64344,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 64344,
+      "byteLength": 438080,
+      "byteStride": 32,
+      "target": 34962
+    }
+  ],
+  "samplers": [
+    {
+      "magFilter": 9729,
+      "minFilter": 9987,
+      "wrapS": 10497,
+      "wrapT": 10497
+    }
+  ],
+  "textures": [
+    {
+      "source": 1,
+      "sampler": 0
+    },
+    {
+      "source": 0,
+      "sampler": 0
+    },
+    {
+      "source": 2,
+      "sampler": 0
+    }
+  ],
+  "images": [
+    {
+      "name": "plastic_crate_03_nor_gl",
+      "mimeType": "image/jpeg",
+      "uri": "textures/plastic_crate_03_nor_gl_1k.jpg"
+    },
+    {
+      "name": "plastic_crate_03_diff",
+      "mimeType": "image/jpeg",
+      "uri": "textures/plastic_crate_03_diff_1k.jpg"
+    },
+    {
+      "name": "plastic_crate_03_rough",
+      "mimeType": "image/jpeg",
+      "uri": "textures/plastic_crate_03_arm_1k.jpg"
+    }
+  ],
+  "buffers": [
+    {
+      "uri": "plastic_crate_03.bin",
+      "byteLength": 502424
+    }
+  ],
+  "materials": [
+    {
+      "name": "plastic_crate_03",
+      "doubleSided": true,
+      "pbrMetallicRoughness": {
+        "metallicFactor": 0,
+        "baseColorTexture": {
+          "index": 0
+        },
+        "metallicRoughnessTexture": {
+          "index": 2
+        }
+      },
+      "normalTexture": {
+        "index": 1
+      }
+    }
+  ],
+  "meshes": [
+    {
+      "name": "Cube.001",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 1,
+            "NORMAL": 2,
+            "TEXCOORD_0": 3
+          },
+          "mode": 4,
+          "material": 0,
+          "indices": 0
+        }
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "plastic_crate_03",
+      "mesh": 0
+    }
+  ],
+  "scenes": [
+    {
+      "name": "Scene",
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "scene": 0
+}

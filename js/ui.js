@@ -1,0 +1,341 @@
+// ============================================================
+// ui.js — HUD, overlays (start / pause / death), bars, minimap,
+// damage vignette, help panel. All DOM lives in index.html.
+// ============================================================
+
+let uiStarted = false;
+let dmgFlash = 0;
+let bossBarOn = false; // hysteresis state for the boss healthbar
+let refs = {};
+let fpsLast = 0, fpsFrames = 0;
+
+function initUI() {
+  refs = {
+    start: document.getElementById('startOverlay'),
+    pause: document.getElementById('pauseOverlay'),
+    death: document.getElementById('deathOverlay'),
+    startBtn: document.getElementById('startBtn'),
+    respawnBtn: document.getElementById('respawnBtn'),
+    resetChar: document.getElementById('resetCharBtn'),
+    resetWorld: document.getElementById('resetWorldBtn'),
+    confirm: document.getElementById('confirmOverlay'),
+    confirmYes: document.getElementById('confirmYesBtn'),
+    confirmNo: document.getElementById('confirmNoBtn'),
+    crossDot: document.getElementById('crossDot'),
+    crossRing: document.getElementById('crossRing'),
+    dmgDir: document.getElementById('dmgDir'),
+    energyFill: document.getElementById('energyFill'),
+    energyWrap: document.getElementById('energyWrap'),
+    hpFill: document.getElementById('hpFill'),
+    coords: document.getElementById('coords'),
+    powerTag: document.getElementById('powerTag'),
+    resourceTag: document.getElementById('resourceTag'),
+    fpsTag: document.getElementById('fpsTag'),
+    hitchTag: document.getElementById('hitchTag'),
+    interactPrompt: document.getElementById('interactPrompt'),
+    toast: document.getElementById('toast'),
+    alertTag: document.getElementById('alertTag'),
+    minimap: document.getElementById('minimap'),
+    vignette: document.getElementById('vignette'),
+    help: document.getElementById('helpPanel'),
+    muteTag: document.getElementById('muteTag'),
+    modeTag: document.getElementById('modeTag'),
+    bossBar: document.getElementById('bossBar'),
+    bossName: document.getElementById('bossName'),
+    bossHpFill: document.getElementById('bossHpFill'),
+  };
+  refs.minimap.width = refs.minimap.height = 180;
+  fpsLast = performance.now(); fpsFrames = 0;
+
+  refs.pause.addEventListener('click', () => {
+    renderer.domElement.requestPointerLock();
+  });
+
+  refs.startBtn.addEventListener('click', () => {
+    audioInit(); audioUi();
+    uiStarted = true;
+    refs.start.style.display = 'none';
+    const hud = document.getElementById('hud');
+    if (hud) hud.classList.remove('title-open');
+    renderer.domElement.requestPointerLock();
+    // first run: the Dan intro plays before the player has control
+    if (typeof startIntroCutscene === 'function') startIntroCutscene();
+  });
+  refs.respawnBtn.addEventListener('click', () => {
+    audioInit(); audioUi();
+    respawnPlayer();
+    renderer.domElement.requestPointerLock();
+  });
+  refs.resetChar.addEventListener('click', (e) => {
+    e.stopPropagation();
+    audioInit(); audioUi();
+    refs.confirm.style.display = 'flex';
+  });
+  refs.confirmYes.addEventListener('click', (e) => {
+    e.stopPropagation();
+    refs.confirm.style.display = 'none';
+    audioInit(); audioUi();
+    resetCharacter();
+    renderer.domElement.requestPointerLock();
+  });
+  refs.confirmNo.addEventListener('click', (e) => {
+    e.stopPropagation();
+    refs.confirm.style.display = 'none';
+    renderer.domElement.requestPointerLock();
+  });
+  refs.confirm.addEventListener('click', (e) => {
+    if (e.target !== refs.confirm) return; // backdrop click = cancel
+    refs.confirm.style.display = 'none';
+    renderer.domElement.requestPointerLock();
+  });
+  refs.resetWorld.addEventListener('click', (e) => {
+    e.stopPropagation();
+    audioInit(); audioUi();
+    if (typeof resetWorld === 'function') resetWorld();
+    renderer.domElement.requestPointerLock();
+  });
+
+  document.querySelectorAll('.gfx-btn').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      audioInit(); audioUi();
+      if (typeof applyGraphicsQuality === 'function') applyGraphicsQuality(btn.dataset.gfx);
+    });
+  });
+  uiSyncQualityBtns();
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'KeyH') refs.help.classList.toggle('hidden');
+    if (e.code === 'KeyP' && !e.repeat && typeof toggleProf === 'function') toggleProf();
+    if (e.code === 'KeyG' && !e.repeat && typeof applyGraphicsQuality === 'function') {
+      const order = ['low', 'medium', 'high'];
+      const cur = typeof gfxTierName === 'function' ? gfxTierName() : 'medium';
+      applyGraphicsQuality(order[(order.indexOf(cur) + 1) % order.length]);
+    }
+    if (e.code === 'KeyM') {
+      const m = audioMute();
+      refs.muteTag.textContent = m ? 'MUTED [M]' : '';
+    }
+  });
+  uiSetResources(envResources);
+}
+
+function uiSyncQualityBtns() {
+  const cur = typeof gfxTierName === 'function' ? gfxTierName() : 'medium';
+  document.querySelectorAll('.gfx-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.gfx === cur);
+  });
+}
+
+function resetCharacter() {
+  if (typeof resetProgress === 'function') resetProgress();
+  if (typeof envResources !== 'undefined') uiSetResources(envResources); // wallet back to 0
+  if (typeof resetWorld === 'function') resetWorld();
+  if (typeof restartIntro === 'function') restartIntro();
+  if (!(typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE)) {
+    if (typeof startIntroCutscene === 'function') startIntroCutscene();
+    uiToast('RESTARTED', 'world reset — the intro replays');
+  } else {
+    uiToast('RESTARTED', 'clean base surface restored');
+  }
+}
+
+// ---------- called from other modules ----------
+function uiSetLock(locked) {
+  if (!uiStarted) return;
+  if (locked) {
+    refs.pause.style.display = 'none';
+    refs.confirm.style.display = 'none';
+    if (player.dead) refs.death.style.display = 'none';
+  } else {
+    // NPC trade dialog owns the screen while open — don't stack PAUSED on it
+    if (typeof uiModalOpen !== 'undefined' && uiModalOpen) return;
+    if (player.dead) refs.death.style.display = 'flex';
+    else refs.pause.style.display = 'flex';
+  }
+}
+function uiSetTarget(on) {
+  refs.crossDot.style.opacity = on ? '0' : '1';
+  refs.crossRing.style.opacity = on ? '1' : '0';
+}
+function uiSetResources(r) {
+  const parts = [`GOLD ${prog.gold || 0}`]; // wallet first — shop currency
+  for (const k of ENV_RESOURCES) {
+    if (r[k]) parts.push(`${k.toUpperCase()} ${r[k]}`);
+  }
+  refs.resourceTag.textContent = parts.join(' · ');
+}
+function uiSetInteract(label) {
+  if (!label) {
+    refs.interactPrompt.classList.add('hidden');
+    refs.interactPrompt.textContent = '';
+    return;
+  }
+  refs.interactPrompt.textContent = label;
+  refs.interactPrompt.classList.remove('hidden');
+}
+function uiSetEnergy(frac) {
+  refs.energyFill.style.width = (frac * 100).toFixed(1) + '%';
+  refs.energyWrap.classList.toggle('low', frac < 0.25);
+}
+function uiDamageFlash() { dmgFlash = 0.6; }
+function uiDeath() { refs.death.style.display = 'flex'; }
+function uiRespawned() { refs.death.style.display = 'none'; }
+
+let toastTimer = null;
+function uiToast(title, sub) {
+  const t = refs.toast;
+  t.innerHTML = '<div class="t1"></div>' + (sub ? '<div class="t2"></div>' : '');
+  t.querySelector('.t1').textContent = title;
+  if (sub) t.querySelector('.t2').textContent = sub;
+  t.classList.remove('show');
+  void t.offsetWidth; // restart CSS animation
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 3400);
+}
+
+// ---------- per-frame ----------
+let uiSlowT = 0.1, uiHitchT = 0;
+// Legacy verbose 1s ?prof stream (only when ?prof is explicitly in the URL;
+// always-on hitch + 5s summary telemetry is handled in main.js via profQueueSend).
+const _URL_PROF = typeof location !== 'undefined' && location.search.indexOf('prof') >= 0;
+function uiUpdate(dt) {
+  uiSlowT += dt;
+  const slow = uiSlowT >= 0.1;
+  if (slow) uiSlowT = 0;
+  const now = performance.now();
+  fpsFrames++;
+  if (now - fpsLast >= 1000) {
+    const fps = Math.round(fpsFrames * 1000 / (now - fpsLast));
+    const maxMs = typeof TK_FRAME_MAX !== 'undefined' ? TK_FRAME_MAX : 0;
+    let txt = `${fps} FPS`;
+    if (typeof TK_PROF !== 'undefined' && TK_PROF) {
+      const parts = Object.keys(TK_PROF).filter(k => k !== 'awake').map(k => [k, TK_PROF[k] / fpsFrames]).sort((a, b) => b[1] - a[1]).slice(0, 5);
+      txt += `  max:${maxMs.toFixed(0)}ms  ` + parts.map(p => p[0] + ':' + p[1].toFixed(1)).join(' ');
+      if (TK_PROF.awake) txt += '  awake:' + Math.round(TK_PROF.awake / fpsFrames);
+      if (typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD && PHYS_WORLD.profile && PHYS_WORLD.doProfiling) { const pr = PHYS_WORLD.profile; txt += '  | bp:' + (pr.broadphase || 0).toFixed(1) + ' np:' + (pr.narrowphase || 0).toFixed(1) + ' sol:' + (pr.solve || 0).toFixed(1) + ' pairs:' + (pr.broadphasePairs || 0); }
+      if (typeof renderer !== 'undefined' && renderer && renderer.info) { const ri = renderer.info.render; txt += '  | dc:' + ri.calls + ' tri:' + (ri.triangles / 1e6).toFixed(2) + 'M dpr:' + renderer.getPixelRatio().toFixed(2); }
+      if (typeof TK_MEM_LAST !== 'undefined' && TK_MEM_LAST) {
+        const m = TK_MEM_LAST;
+        const mParts = [];
+        if (m.ram) mParts.push('RAM:' + m.ram.usedMB.toFixed(0) + 'MB');
+        if (m.vram) mParts.push('VRAM:~' + m.vram.totalMB.toFixed(0) + 'MB(T:' + m.vram.texMB.toFixed(0) + ' G:' + m.vram.geoMB.toFixed(0) + ' RT:' + m.vram.rtMB.toFixed(0) + ')');
+        if (mParts.length) txt += '  | ' + mParts.join(' ');
+      }
+      if (_URL_PROF && typeof profQueueSend === 'function') {
+        const sample = { type: 'prof1s', sid: typeof TK_PROF_SESSION !== 'undefined' ? TK_PROF_SESSION : '', t: Date.now(), fps, maxMs: +maxMs.toFixed(1), ms: {}, awake: Math.round(TK_PROF.awake ? TK_PROF.awake / fpsFrames : 0), dpr: (typeof renderer !== 'undefined' && renderer.getPixelRatio) ? renderer.getPixelRatio() : 0, tag: (/[?&]tag=([^&]+)/.exec(location.search) || [])[1] || '' };
+        for (const k in TK_PROF) if (k !== 'awake') sample.ms[k] = +(TK_PROF[k] / fpsFrames).toFixed(2);
+        if (typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD && PHYS_WORLD.profile && PHYS_WORLD.doProfiling) { const pr = PHYS_WORLD.profile; sample.phys = { bp: +(pr.broadphase || 0).toFixed(2), np: +(pr.narrowphase || 0).toFixed(2), sol: +(pr.solve || 0).toFixed(2), pairs: pr.broadphasePairs || 0 }; }
+        if (typeof renderer !== 'undefined' && renderer && renderer.info) { const ri = renderer.info.render; sample.dc = ri.calls; sample.tri = ri.triangles; }
+        profQueueSend(sample, false);
+      }
+      for (const k in TK_PROF) delete TK_PROF[k];
+    }
+    // single-frame hitch capture — catches true spikes (>=50ms with perf HUD,
+    // >=80ms normally) including off-rAF stalls (async callbacks, GC, shaders)
+    if (typeof TK_HITCH_PEAK !== 'undefined' && TK_HITCH_PEAK && refs.hitchTag) {
+      const h = TK_HITCH_PEAK;
+      const parts = [];
+      if (h.betweenMs >= 25) parts.push('gap:' + h.betweenMs.toFixed(0));
+      if (h.async && h.async.length) {
+        for (let i = 0; i < Math.min(2, h.async.length); i++) parts.push(h.async[i].n + ':' + h.async[i].ms.toFixed(0));
+      }
+      for (const p of h.top) parts.push(p[0] + ':' + p[1].toFixed(0));
+      refs.hitchTag.textContent = `HITCH ${h.total.toFixed(0)}ms  ${parts.slice(0, 5).join(' ')}  | dc:${h.dc} tri:${(h.tri / 1e6).toFixed(2)}M`;
+      refs.hitchTag.classList.remove('hidden');
+      clearTimeout(uiHitchT);
+      uiHitchT = setTimeout(() => refs.hitchTag && refs.hitchTag.classList.add('hidden'), 10000);
+      TK_HITCH_PEAK = null;
+    }
+    if (typeof TK_FRAME_MAX !== 'undefined') TK_FRAME_MAX = 0;
+    if (typeof TK_FRAME_WORK_MAX !== 'undefined') TK_FRAME_WORK_MAX = 0;
+    refs.fpsTag.textContent = txt;
+    fpsFrames = 0; fpsLast = now;
+  }
+
+  dmgFlash = Math.max(0, dmgFlash - dt * 1.8);
+  const hpFrac = Math.max(0, player.hp / PLAYER.hpMax);
+  refs.hpFill.style.width = (hpFrac * 100).toFixed(1) + '%';
+  refs.hpFill.style.background = hpFrac < 0.3 ? '#ff5566' : '#59d98c';
+
+  // vignette: damage flash + low-hp pulse
+  let vig = dmgFlash * 0.55;
+  if (hpFrac < 0.3 && !player.dead) vig = Math.max(vig, 0.18 + 0.12 * Math.sin(performance.now() / 180));
+  refs.vignette.style.opacity = vig.toFixed(2);
+
+  // damage-direction arc — fades over ~0.9s, rotated toward the attacker
+  const hAge = player.hurtT ? now / 1000 - player.hurtT : 99;
+  if (refs.dmgDir) {
+    if (hAge < 0.9) {
+      refs.dmgDir.style.opacity = (0.8 * (1 - hAge / 0.9)).toFixed(2);
+      refs.dmgDir.style.transform = `rotate(${(player.hurtAng * 180 / Math.PI).toFixed(1)}deg)`;
+    } else refs.dmgDir.style.opacity = '0';
+  }
+
+  // slow-changing readouts — refreshed ~10x/sec instead of every frame
+  if (slow) {
+    const hSpeed = Math.sqrt(player.vel.x * player.vel.x + player.vel.z * player.vel.z);
+    refs.coords.textContent =
+      `X ${player.pos.x.toFixed(0)}  Z ${player.pos.z.toFixed(0)}  Y ${player.pos.y.toFixed(0)}m` +
+      `  ·  SPD ${hSpeed.toFixed(1)} m/s`;
+
+    // TK mastery + push/pull mode readout
+    refs.powerTag.textContent =
+      `PWR Lv.${prog.level} · ${Math.round(xpFrac() * 100)}%` +
+      ` · lift ≤${liftCap()}kg` +
+      (prog.points ? ` · PTS ${prog.points}` : '') +
+      (typeof natureConceal === 'function' && natureConceal(player.pos.x, player.pos.z) > 0.4 ? ' · HIDING' : '');
+    const pull = typeof tk !== 'undefined' && tk.pullMode;
+    const heavy = typeof tk !== 'undefined' && (tk.heavyGrab || (tk.held && tk.held.kind === 'struct_root'));
+    const tether = typeof tk !== 'undefined' && (tk.tetherSrc || (tk.held && tk.held.tether));
+    const seismic = typeof tk !== 'undefined' && tk.held && tk.held.cluster && tk.held.cluster.blocks.length > 1;
+    refs.modeTag.textContent = seismic ? 'TK SEISMIC' : heavy ? 'TK HEAVY' : tether ? 'TK TETHER' : pull ? 'TK PULL' : 'TK PUSH';
+    refs.modeTag.className = seismic || heavy || tether || pull ? 'pull' : 'push';
+    drawMinimap(player.pos, player.yaw);
+  }
+
+  // wanted/"spotted"/occupation indicator — Combine heat level, live
+  // drone sighting, and the city-wide occupation alert tier
+  if (typeof wantedLevel === 'function' && refs.alertTag) {
+    const wl = wantedLevel();
+    const sp = typeof sentrySpotted === 'function' && sentrySpotted();
+    const ol = typeof occupationLevel === 'function' ? occupationLevel() : 0;
+    if (wl > 0 || sp || ol > 0) {
+      refs.alertTag.classList.remove('hidden');
+      let html = '';
+      if (ol > 0) html += `<span class="pips">${'▲'.repeat(ol)}</span> ALERT`;
+      if (wl > 0) html += (html ? '<br>' : '') + `<span class="pips">${'▲'.repeat(wl)}</span> WANTED`;
+      if (sp) html += (html ? '<br>' : '') + '◉ SPOTTED';
+      refs.alertTag.innerHTML = html;
+      refs.alertTag.classList.toggle('spotted', sp);
+    } else refs.alertTag.classList.add('hidden');
+  }
+
+  // boss healthbar — nearest living boss within 30 m, hysteresis to 35 m
+  let boss = null, bossD = Infinity;
+  if (typeof enemies !== 'undefined') {
+    for (const e of enemies) {
+      if (!e.boss || e.dead) continue;
+      const bp = e.body.position;
+      // measure feet-to-feet — a 40 m giant's body center is ~20 m up
+      const d = Math.hypot(bp.x - player.pos.x, (bp.y - (e.lift || 0)) - player.pos.y, bp.z - player.pos.z);
+      if (d < bossD) { bossD = d; boss = e; }
+    }
+  }
+  if (boss) {
+    // JOTUN's bar is visible across the whole arena approach — 300 m
+    const showR = boss.kind === 'icegiant' ? 300 : 30;
+    const hideR = boss.kind === 'icegiant' ? 320 : 35;
+    if (bossD < showR) bossBarOn = true;
+    else if (bossD > hideR) bossBarOn = false;
+    if (bossBarOn) {
+      refs.bossName.textContent = (boss.bossName || 'BOSS') + (boss.iceAegis ? ' · AEGIS' : '');
+      refs.bossBar.classList.remove('hidden');
+      refs.bossHpFill.style.width = (Math.max(0, Math.min(1, boss.hp / boss.maxHp)) * 100).toFixed(1) + '%';
+    } else refs.bossBar.classList.add('hidden');
+  } else {
+    bossBarOn = false;
+    refs.bossBar.classList.add('hidden');
+  }
+}
