@@ -17,6 +17,18 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: #0a0e14;
 #crossRing { position: absolute; left: -11px; top: -11px; width: 22px; height: 22px;
   border: 2px solid #66e0ff; border-radius: 50%; opacity: 0;
   box-shadow: 0 0 8px #66e0ff; transition: opacity .12s; }
+#hitMarker { position: absolute; left: -10px; top: -10px; width: 20px; height: 20px;
+  opacity: 0; pointer-events: none; transform: rotate(45deg); }
+#hitMarker::before, #hitMarker::after { content: ''; position: absolute; background: #f2fbff;
+  box-shadow: 0 0 4px rgba(0,0,0,.85); border-radius: 1px; }
+#hitMarker::before { left: 9px; top: 0; width: 2px; height: 20px;
+  -webkit-mask: linear-gradient(to bottom, #000 0 6px, transparent 6px 14px, #000 14px 20px);
+          mask: linear-gradient(to bottom, #000 0 6px, transparent 6px 14px, #000 14px 20px); }
+#hitMarker::after { top: 9px; left: 0; height: 2px; width: 20px;
+  -webkit-mask: linear-gradient(to right, #000 0 6px, transparent 6px 14px, #000 14px 20px);
+          mask: linear-gradient(to right, #000 0 6px, transparent 6px 14px, #000 14px 20px); }
+#hitMarker.kill::before, #hitMarker.kill::after { background: #ff4d5a;
+  box-shadow: 0 0 7px rgba(255,55,70,.9); }
 /* damage-direction arc — a ~50° red wedge on a ring around the crosshair,
    rotated toward the attacker; JS fades it over ~0.9s */
 #dmgDir { position: absolute; left: -85px; top: -85px; width: 170px; height: 170px;
@@ -36,10 +48,25 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: #0a0e14;
 #energyFill { height: 100%; width: 100%; background: linear-gradient(90deg,#1a78b4,#5ed8fa);
   transition: width .08s linear; }
 #energyWrap.low #energyFill { background: linear-gradient(90deg,#b81e3c,#ff5c7c); }
+#hpWrap.god { border-color: rgba(255,214,92,.88); box-shadow: 0 0 12px rgba(255,200,72,.45); }
 #hpFill { height: 100%; width: 100%; background: linear-gradient(90deg,#2da866,#5ae090); transition: width .15s; }
+#hpGodBadge { position: absolute; left: 6px; top: 0; font-size: 9px; font-weight: 800;
+  letter-spacing: 1.4px; color: #fff6cf; line-height: 14px;
+  text-shadow: 0 1px 3px rgba(0,0,0,.95), 0 0 6px rgba(255,196,64,.75); }
 .barLabel { position: absolute; right: 6px; top: 0; font-size: 9px; font-weight: 700;
   letter-spacing: 1.4px; color: #f4fbff; line-height: 14px;
   text-shadow: 0 1px 3px rgba(0,0,0,.95), 0 0 6px rgba(0,0,0,.8); }
+#godToggleBtn { position: absolute; right: 18px; top: 206px; width: 180px; height: 22px;
+  font-family: ui-monospace, 'SFMono-Regular', Consolas, monospace;
+  font-size: 10px; font-weight: 700; letter-spacing: 1.2px; text-align: center;
+  color: #a9c4d6; background: rgba(6,10,16,.72);
+  border: 1px solid rgba(150,210,245,.28); border-radius: 3px;
+  cursor: pointer; pointer-events: auto;
+  text-shadow: 0 1px 2px rgba(0,0,0,.9);
+  transition: background .12s, border-color .12s, color .12s, box-shadow .12s; }
+#godToggleBtn:hover { border-color: rgba(150,220,255,.65); color: #eef8ff; }
+#godToggleBtn.active { color: #fff6cf; background: rgba(74,52,12,.86);
+  border-color: rgba(255,208,76,.88); box-shadow: 0 0 12px rgba(255,196,64,.42); }
 
 /* bottom-left telemetry — crisp unboxed tabular metadata with subtle dark backdrop */
 #coords, #powerTag, #resourceTag, #fpsTag, #hitchTag, #modeTag {
@@ -76,14 +103,42 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: #0a0e14;
 #toast .t1 { font-size: 20px; letter-spacing: 3px; color: #9ff3ff;
   text-shadow: 0 0 16px #66e0ff, 0 0 4px #66e0ff; }
 #toast .t2 { font-size: 12px; color: #a8c8e0; margin-top: 5px; letter-spacing: 1px; }
-#alertTag { position: absolute; top: 24%; left: 50%; transform: translateX(-50%);
-  font-size: 15px; letter-spacing: 4px; font-weight: 700; pointer-events: none;
-  z-index: 8; text-align: center; }
+#alertTag { position: absolute; top: 50px; right: 214px;
+  font-size: 14px; letter-spacing: 3px; font-weight: 700; pointer-events: none;
+  z-index: 8; text-align: right; padding: 7px 12px; border-radius: 3px;
+  background: rgba(8, 12, 18, 0.78); border: 1px solid rgba(255, 184, 77, 0.42);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.55); min-width: 176px; }
 #alertTag.hidden { display: none; }
-#alertTag .pips { color: #ffb84d; text-shadow: 0 0 10px #ff8833; letter-spacing: 6px; }
-#alertTag.spotted { color: #ff5544; text-shadow: 0 0 14px #ff3322, 0 0 4px #ff3322;
-  animation: spotPulse 0.7s ease-in-out infinite alternate; }
-@keyframes spotPulse { from { opacity: 0.65; } to { opacity: 1; } }
+#alertTag .pips { color: #ffcb52; text-shadow: 0 0 10px rgba(255, 140, 40, 0.85); letter-spacing: 4px; font-size: 16px; }
+#alertTag .pips-dim { color: rgba(210, 224, 238, 0.25); text-shadow: none; }
+#alertTag .wanted-sub { font-size: 10px; letter-spacing: 2px; margin-top: 3px; font-weight: 700; }
+#alertTag .wanted-occ { font-size: 9px; letter-spacing: 2px; margin-top: 4px; color: #ffb84d; opacity: 0.9; }
+#alertTag.pursuit, #alertTag.spotted {
+  color: #ff6655; border-color: rgba(255, 70, 56, 0.78);
+  text-shadow: 0 0 12px rgba(255, 50, 36, 0.75);
+  box-shadow: 0 0 18px rgba(255, 42, 34, 0.32), 0 4px 18px rgba(0, 0, 0, 0.55);
+  animation: pursuitPulse 0.65s ease-in-out infinite alternate; }
+#alertTag.pursuit .pips { color: #ff5544; text-shadow: 0 0 12px #ff3322; }
+#alertTag.searching {
+  color: #ffd36e; border-color: rgba(110, 195, 255, 0.75);
+  animation: wantedSearchFlash 0.55s ease-in-out infinite alternate; }
+#alertTag.searching .pips { animation: wantedStarFlash 0.55s ease-in-out infinite alternate; }
+#alertTag .search-bar { margin-top: 5px; height: 4px; width: 100%;
+  background: rgba(255, 255, 255, 0.14); border-radius: 2px; overflow: hidden; }
+#alertTag .search-fill { height: 100%; background: linear-gradient(90deg, #4db8ff, #ffcb52);
+  transition: width 0.12s linear; }
+@keyframes pursuitPulse {
+  from { border-color: rgba(255, 68, 56, 0.55); box-shadow: 0 0 10px rgba(255, 42, 34, 0.25); }
+  to   { border-color: rgba(90, 175, 255, 0.85); box-shadow: 0 0 18px rgba(60, 150, 255, 0.35); }
+}
+@keyframes wantedSearchFlash {
+  from { opacity: 0.45; border-color: rgba(255, 196, 77, 0.35); color: #ffcf6e; }
+  to   { opacity: 1;    border-color: rgba(102, 204, 255, 0.85); color: #99e2ff; }
+}
+@keyframes wantedStarFlash {
+  from { color: #ff5544; text-shadow: 0 0 10px #ff3322; }
+  to   { color: #66d0ff; text-shadow: 0 0 10px #3399ff; }
+}
 @keyframes toastLife {
   0%   { opacity: 0; transform: translate(-50%, -10px); }
   9%   { opacity: 1; transform: translate(-50%, 0); }
@@ -184,6 +239,8 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: #0a0e14;
 .panel .gfx-btn:hover { border-color: rgba(120,210,255,.65); color: #fff; }
 .panel .gfx-btn.active { background: rgba(78,210,255,.24); border-color: #6ee2ff; color: #f0fbff;
   box-shadow: 0 0 12px rgba(90,220,255,.28); font-weight: 700; }
+#godPauseBtn.active { background: rgba(255,196,64,.24); border-color: #ffd04c; color: #fff6d6;
+  box-shadow: 0 0 12px rgba(255,196,64,.35); }
 #startBtn, #respawnBtn { font-size: 18px; letter-spacing: 4px; padding: 13px 44px;
   color: #04121c; background: linear-gradient(90deg,#4fc3ff,#66e0ff); border: none;
   border-radius: 6px; cursor: pointer; font-weight: 700;
@@ -354,9 +411,9 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: #0a0e14;
 
 /* floating damage numbers — enemy hits only */
 #dmgnums { position: fixed; inset: 0; pointer-events: none; overflow: hidden; z-index: 5; }
-.dmgnum { position: absolute; transform: translate(-50%, -100%);
+.dmgnum { position: absolute; left: 0; top: 0; transform: translate(-50%, -100%);
   font: 700 15px/1 monospace; color: #ffe9a8;
   text-shadow: 0 1px 3px rgba(0,0,0,.8), 0 0 8px rgba(255,200,80,.35);
-  will-change: left, top, opacity; }
+  will-change: transform, opacity; }
 .dmgnum.big { font-size: 21px; color: #ffb066;
   text-shadow: 0 1px 3px rgba(0,0,0,.8), 0 0 12px rgba(255,140,40,.55); }

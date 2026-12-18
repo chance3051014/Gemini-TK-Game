@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>PSION — telekinetic sandbox</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="style.css?v=79">
+<link rel="stylesheet" href="style.css?v=82">
 </head>
 <body>
 <div id="app"></div>
@@ -15,10 +15,12 @@
   <div id="crosshair">
     <div id="crossDot"></div>
     <div id="crossRing"></div>
+    <div id="hitMarker"></div>
     <div id="dmgDir"></div>
   </div>
   <div id="energyWrap"><div id="energyFill"></div><span class="barLabel">TK</span></div>
-  <div id="hpWrap"><div id="hpFill"></div><span class="barLabel">HP</span></div>
+  <div id="hpWrap"><div id="hpFill"></div><span id="hpGodBadge" class="hidden">GOD</span><span class="barLabel">HP</span></div>
+  <button id="godToggleBtn" type="button" title="Toggle God Mode [U / ~]">GOD: OFF [U]</button>
   <div id="coords"></div>
   <div id="clock"></div>
   <div id="powerTag"></div>
@@ -37,11 +39,12 @@
   <div id="helpPanel">
     <b>PSION</b> — telekinetic sandbox<br>
     WASD move · Shift sprint · Space jump · Space×2 TK hover (drains TK, speed scales with mastery) · MMB pin object · Mouse look<br>
-    <b>LMB</b> seize / release &nbsp;·&nbsp; <b>RMB</b> yeet (held) / shockwave (tap) &nbsp;·&nbsp; <b>R</b> or <b>Alt+LMB</b> heavy grab (whole building)<br>
+    <b>LMB</b> seize / release &nbsp;·&nbsp; <b>RMB</b> yeet (held) / shockwave (tap) &nbsp;·&nbsp; <b>R</b> or <b>Alt+LMB</b> heavy grab (10m radius: troops, vehicles, objects & buildings)<br>
     <b>Ctrl</b> toggle pull mode — RMB becomes tractor pull<br>
     Scroll = hold distance · Watch your TK energy<br>
-    Aim underfoot + RMB = propelled jump · rip columns, slabs, panels, rebar & debris · Heavy mode lifts & topples entire buildings<br>
-    E collect small items · 1–5 hotbar · F throw held item · H hide help · M mute · G graphics · P perf · Q quests · E talk · TAB skills
+    Aim underfoot + RMB = propelled jump · rip columns, slabs, panels, rebar & debris · Heavy mode lifts & hurls everything within 10m<br>
+    E collect small items · 1–5 hotbar · F throw held item · <b>6</b> gun · <b>7</b> club · <b>X</b> cycle weapon · <b>LMB/V</b> fire or swing (TK auto-holsters)<br>
+    H hide help · M mute · G graphics · P perf · Q quests · E talk · TAB skills · U/~ god mode
     <span id="muteTag"></span>
   </div>
 </div>
@@ -68,6 +71,10 @@
       <button type="button" class="gfx-btn" data-gfx="low">LOW</button>
       <button type="button" class="gfx-btn active" data-gfx="medium">MEDIUM</button>
       <button type="button" class="gfx-btn" data-gfx="high">HIGH</button>
+    </div>
+    <div class="gfx-row debug-row">
+      <span class="gfx-label">DEBUG</span>
+      <button id="godPauseBtn" type="button" class="gfx-btn">GOD MODE: OFF [U / ~]</button>
     </div>
     <button id="resetCharBtn" type="button">RESTART WORLD</button>
     <p class="tiny">full restart — world, TK mastery and the world resets; the intro replays</p>
@@ -138,47 +145,47 @@
 <script src="lib/cannon.js?v=73"></script>
 <script src="lib/GLTFLoader.js?v=73"></script>
 <script src="lib/SkeletonUtils.js?v=73"></script>
-<script src="js/config.js?v=93"></script>
+<script src="js/config.js?v=96"></script>
 <script src="js/noise.js?v=76"></script>
-<script src="js/master_planner.js?v=5"></script>
-<script src="js/world.js?v=111"></script>
-<script src="js/structural_assemblies.js?v=7"></script>
+<script src="js/master_planner.js?v=6"></script>
+<script src="js/world.js?v=114"></script>
+<script src="js/structural_assemblies.js?v=11"></script>
 <script src="js/master_planner_builder.js?v=5"></script>
 <script src="js/voronoi_fracture.js?v=5"></script>
 <script src="js/material_pipeline.js?v=2"></script>
-<script src="js/characters.js?v=107"></script>
-<script src="js/vehicles.js?v=84"></script>
+<script src="js/characters.js?v=111"></script>
+<script src="js/vehicles.js?v=90"></script>
 <script src="js/lighting.js?v=78"></script>
-<script src="js/props.js?v=91"></script>
-<script src="js/environment.js?v=81"></script>
-<script src="js/env_nature.js?v=87"></script>
-<script src="js/env_sites.js?v=74"></script>
-<script src="js/env_buildings.js?v=96"></script>
+<script src="js/props.js?v=92"></script>
+<script src="js/environment.js?v=83"></script>
+<script src="js/env_nature.js?v=88"></script>
+<script src="js/env_sites.js?v=75"></script>
+<script src="js/env_buildings.js?v=97"></script>
 <script src="js/brutalist_buildings.js?v=6"></script>
-<script src="js/env_forces.js?v=77"></script>
-<script src="js/env_kinematic.js?v=77"></script>
+<script src="js/env_forces.js?v=80"></script>
+<script src="js/env_kinematic.js?v=78"></script>
 <script src="js/drones.js?v=82"></script>
-<script src="js/enemies.js?v=96"></script>
-<script src="js/sentries.js?v=85"></script>
-<script src="js/player.js?v=96"></script>
-<script src="js/tk.js?v=92"></script>
+<script src="js/enemies.js?v=108"></script>
+<script src="js/sentries.js?v=87"></script>
+<script src="js/player.js?v=101"></script>
+<script src="js/tk.js?v=100"></script>
 <script src="js/inventory.js?v=73"></script>
 <script src="js/progression.js?v=74"></script>
-<script src="js/fx.js?v=75"></script>
-<script src="js/dmgnums.js?v=73"></script>
-<script src="js/audio.js?v=74"></script>
-<script src="js/ui.js?v=88"></script>
+<script src="js/fx.js?v=76"></script>
+<script src="js/dmgnums.js?v=74"></script>
+<script src="js/audio.js?v=76"></script>
+<script src="js/ui.js?v=93"></script>
 <script src="js/phprops.js?v=10"></script>
-<script src="js/settlement.js?v=126"></script>
-<script src="js/world_dressing.js?v=4"></script>
+<script src="js/settlement.js?v=128"></script>
+<script src="js/world_dressing.js?v=5"></script>
 <script src="js/shop.js?v=74"></script>
 <script src="js/skills.js?v=74"></script>
 <script src="js/camp.js?v=77"></script>
-<script src="js/intro.js?v=81"></script>
-<script src="js/icegiant.js?v=81"></script>
+<script src="js/intro.js?v=82"></script>
+<script src="js/icegiant.js?v=82"></script>
 <script src="js/story.js?v=78"></script>
-<script src="js/occupation.js?v=2"></script>
+<script src="js/occupation.js?v=3"></script>
 <script src="js/postfx.js?v=11"></script>
-<script src="js/main.js?v=96"></script>
+<script src="js/main.js?v=99"></script>
 </body>
 </html>

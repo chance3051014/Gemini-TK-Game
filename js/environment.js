@@ -135,6 +135,22 @@ function forEachCollisionBox(minX, maxX, minZ, maxZ, fn) {
   for (const r of siteRecords) {
     if (r.siteKind === 'gate' && r.t < 0.75 && fn(r.box) === false) return false;
   }
+  if (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER && MASTER_PLANNER.spatial &&
+      typeof MASTER_PLANNER.spatial.queryAABB === 'function') {
+    let mpCont = true;
+    MASTER_PLANNER.spatial.queryAABB(minX, maxX, minZ, maxZ, 'building', (v) => {
+      const o = v.obb;
+      if (!o) return true;
+      let box = v.__cbox;
+      if (!box) {
+        box = { minX: o.minX, maxX: o.maxX, minZ: o.minZ, maxZ: o.maxZ, y0: o.y0, y1: o.y1, mpId: v.id };
+        v.__cbox = box;
+      }
+      if (fn(box) === false) { mpCont = false; return false; }
+      return true;
+    });
+    if (!mpCont) return false;
+  }
   return forEachBuildingCollisionBox(minX, maxX, minZ, maxZ, fn);
 }
 // Rare spawn-time helper — keeps the old "give me everything" array.
@@ -228,10 +244,11 @@ function resetSites() {
   siteTarget = null;
 }
 
-function resetNature() {
+function resetNature(opts) {
+  const force = opts === true || !!(opts && opts.force);
   for (const rec of [...natureRecords]) removeNatureRecord(rec, false);
   natureByChunk.clear();
-  if (typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE) return;
+  if (!force && typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE) return;
   initNatureClusters(); // deterministic rng — same POI placements
   if (typeof initForest === 'function') initForest(); // settlement woods
   if (typeof initStreetTrees === 'function') initStreetTrees(); // unified bulbous street trees

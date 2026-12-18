@@ -541,7 +541,8 @@ function writeBuildingBlockMatrix(block) {
   const p = block.body.position, q = block.body.quaternion;
   _ev.set(p.x, p.y, p.z);
   _bq.set(q.x, q.y, q.z, q.w);
-  _bs.set(block.spec.w, block.spec.h, block.spec.d);
+  const fs = (block.fadeScale !== undefined && block.fadeScale > 0 && block.fadeScale < 1) ? block.fadeScale : 1.0;
+  _bs.set(block.spec.w * fs, block.spec.h * fs, block.spec.d * fs);
   _em.compose(_ev, _bq, _bs);
   block.pool.mesh.setMatrixAt(block.slot, _em);
   markInstanceRange(block.pool.mesh, block.slot);
@@ -847,6 +848,13 @@ function buildingGrab(block) {
     block.rec.dirty = true;
   } else if (block.state !== 'dynamic') return false;
   block.state = 'held';
+  block._grabOriginX = b.position.x;
+  block._grabOriginY = b.position.y;
+  block._grabOriginZ = b.position.z;
+  block._pulledAway = false;
+  if (typeof wakeNearbyDynamicBodies === 'function') {
+    wakeNearbyDynamicBodies(b.position.x, b.position.y, b.position.z, Math.max(block.hx, block.hy, block.hz) * 2.5 + 3.2, b);
+  }
   b.mass = block.mass;
   b.updateMassProperties();
   b.type = CANNON.Body.KINEMATIC;
@@ -1519,7 +1527,17 @@ function updateBuildingSupport(rec) {
     let ok = false;
     for (let j = 0; j < lo; j++) {
       const o = blocks[j];
-      if (o === block || (o.state !== 'static' && o.state !== 'held')) continue;
+      if (o === block) continue;
+      if (o.state === 'held') {
+        // Once a grabbed block has been pulled > 0.75m away from its slot, it no longer props up blocks above!
+        const ob = o.body && o.body.position;
+        if (o._pulledAway || (ob && o._grabOriginX !== undefined &&
+            Math.hypot(ob.x - o._grabOriginX, ob.y - o._grabOriginY, ob.z - o._grabOriginZ) > 0.75)) {
+          continue;
+        }
+      } else if (o.state !== 'static') {
+        continue;
+      }
       if (o.maxY > block.minY + 0.9 || o.maxY < block.minY - 1.0) continue;
       const ox = Math.min(block.maxX, o.maxX) - Math.max(block.minX, o.minX);
       const oz = Math.min(block.maxZ, o.maxZ) - Math.max(block.minZ, o.minZ);
@@ -1556,14 +1574,16 @@ function killBuildingBlock(block) {
   if (block.state === 'dead') return;
   const wasStatic = block.state === 'static';
   block.state = 'dead';
+  if (block.body && block.body.position && typeof wakeNearbyDynamicBodies === 'function') {
+    const bp = block.body.position;
+    wakeNearbyDynamicBodies(bp.x, bp.y, bp.z, Math.max(block.hx, block.hy, block.hz) * 2.5 + 3.2, block.body);
+  }
   if (typeof occupationBlockDestroyed === 'function') occupationBlockDestroyed(block);
   if (wasStatic) blockLeavingStatic(block);
-  // Defer removeBody: kills routinely fire from collide events INSIDE
-  // cannon's narrowphase, where splicing world.bodies corrupts the
-  // wake-up sweep ("_wakeUpAfterNarrowphase of undefined"). The corpse
-  // stays a harmless static body until updateBuildings drains the queue.
-  // Blocks that never materialized have no body in the world to remove.
-  if (block.bodyInWorld) pendingBodyRemovals.push(block.body);
+  if (block.bodyInWorld) {
+    pendingBodyRemovals.push(block.body);
+    block.bodyInWorld = false;
+  }
   freeBuildingSlot(block);
   block.rec.liveCount--;
   block.rec.dirty = true;
@@ -1647,14 +1667,38 @@ function updateBuildings(dt) {
   }
   let rubbleDespawns = 0;
   const nowMs = performance.now();
+  const MAX_LOOSE_BUILDING_BLOCKS = 84;
+  const LOOSE_FADE_DUR = 0.85;
+  const allLooseBlocks = [];
+
   for (const rec of buildingRecords) {
     if (rec.dead) continue;
     if (rec.liveCount <= 0) { rec.dead = true; continue; }
     if (rec.dirty) updateBuildingSupport(rec);
-    // no dynamic/held blocks → nothing per-block to do this frame
+    // no dynamic/held/fading blocks -> nothing per-block to do this frame
     if (rec.liveCount === rec.staticCount) continue;
     for (const block of rec.blocks) {
-      if (block.state === 'held') { writeBuildingBlockMatrix(block); continue; }
+      if (block.state === 'held') {
+        const bp = block.body && block.body.position;
+        if (!block._pulledAway && bp && block._grabOriginX !== undefined &&
+            Math.hypot(bp.x - block._grabOriginX, bp.y - block._grabOriginY, bp.z - block._grabOriginZ) > 0.75) {
+          block._pulledAway = true;
+          rec.dirty = true;
+        }
+        writeBuildingBlockMatrix(block);
+        continue;
+      }
+      if (block.state === 'fading') {
+        block.fadeT = (block.fadeT || 0) + dt;
+        const frac = Math.min(1, block.fadeT / LOOSE_FADE_DUR);
+        if (frac >= 1) {
+          killBuildingBlock(block);
+        } else {
+          block.fadeScale = Math.max(0.03, 1 - frac * 0.97);
+          writeBuildingBlockMatrix(block);
+        }
+        continue;
+      }
       if (block.state !== 'dynamic') continue;
       const b = block.body;
       const p = b.position;
@@ -1706,8 +1750,33 @@ function updateBuildings(dt) {
       if (block.settleT > BUILDING_RUBBLE_TTL.settle && (staleFar || staleAway) && rubbleDespawns < BUILDING_RUBBLE_TTL.perFrame) {
         rubbleDespawns++; killBuildingBlock(block); continue;
       }
-      if (p.y < -70 || pd > 650) killBuildingBlock(block);
+      if (p.y < -70 || pd > 650) { killBuildingBlock(block); continue; }
+      allLooseBlocks.push(block);
     }
     if (rec.liveCount <= 0) rec.dead = true;
+  }
+
+  // Cap total active loose building rubble even when demolishing multiple buildings nearby:
+  // smoothly shrink/fade out the oldest settled loose blocks while waking neighbors above them.
+  if (allLooseBlocks.length > MAX_LOOSE_BUILDING_BLOCKS) {
+    allLooseBlocks.sort((a, b) => (a.rubbleT || 0) - (b.rubbleT || 0));
+    let over = allLooseBlocks.length - MAX_LOOSE_BUILDING_BLOCKS;
+    for (let i = 0; i < allLooseBlocks.length && over > 0; i++) {
+      const blk = allLooseBlocks[i];
+      if (!blk || blk.state !== 'dynamic') continue;
+      if ((blk.settleT || 0) < 0.35 && over <= 16) continue;
+      blk.state = 'fading';
+      blk.fadeT = 0;
+      blk.fadeScale = 1.0;
+      if (blk.body && blk.body.position && typeof wakeNearbyDynamicBodies === 'function') {
+        const bp = blk.body.position;
+        wakeNearbyDynamicBodies(bp.x, bp.y, bp.z, Math.max(blk.hx, blk.hy, blk.hz) * 2.5 + 3.2, blk.body);
+      }
+      if (blk.bodyInWorld) {
+        pendingBodyRemovals.push(blk.body);
+        blk.bodyInWorld = false;
+      }
+      over--;
+    }
   }
 }

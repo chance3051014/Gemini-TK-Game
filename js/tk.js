@@ -126,6 +126,16 @@ function _restoreDynamicBody(b, rec, fallbackMass) {
   }
 }
 
+// Smooth [0..1] upgrade curve from Level 1 to Level 100 so heavy grab & throw
+// feel noticeably faster at high levels without spring explosion or runaway launch speeds.
+function tkHeavyLevelFrac() {
+  const L = (typeof prog !== 'undefined' && prog && prog.level) ? Math.max(1, Math.min(100, prog.level)) : 1;
+  if (L <= 1) return 0;
+  const lin = (L - 1) / 99;
+  const log = Math.log1p(L - 1) / Math.log1p(99);
+  return Math.min(1, 0.35 * lin + 0.65 * log);
+}
+
 // CCD & Velocity Guard for massive objects & thread saturation prevention
 const TK_CCD_MASS_THRESHOLD = 85; // kg: restrict continuous collision sweeps to <= 85 kg
 
@@ -288,6 +298,11 @@ function initTK() {
         }
         return;
       }
+      if (!e.altKey && !tk.held && !tk.heavyGrab &&
+          typeof fpWeaponCanFireOnLMB === 'function' && fpWeaponCanFireOnLMB()) {
+        if (typeof fpTriggerWeaponAttack === 'function') fpTriggerWeaponAttack();
+        return;
+      }
       tk.lmb = true; tryGrab(e.altKey);
     }
     if (e.button === 1) { e.preventDefault(); tryToggleHold(); }
@@ -300,7 +315,10 @@ function initTK() {
         else if (tk.held) releaseHeldReel();
         else tryTractor();
       } else if (tk.held) {
-        if (skillUnlocked('hurl')) {
+        const isHeavyHold = tk.held.kind === 'struct_root' || tk.held.kind === 'heavy_group';
+        if (isHeavyHold) {
+          releaseHeldThrow();
+        } else if (skillUnlocked('hurl')) {
           // Guided Hurl defers the throw — a quick release is a normal
           // hurl; holding past GUIDE_HOLD_T fires a homing throw
           if (skillUnlocked('guided')) tk.pendingThrow = nowSec();
@@ -345,8 +363,8 @@ function initTK() {
       audioUi();
       if (typeof uiToast === 'function') {
         uiToast(
-          tk.heavyGrab ? 'HEAVY GRAB' : 'PIECE GRAB',
-          tk.heavyGrab ? 'whole buildings · LMB lift/tilt · RMB topple' : 'individual columns, slabs, panels, rebar & debris'
+          tk.heavyGrab ? 'HEAVY GRAB (10m)' : 'PIECE GRAB',
+          tk.heavyGrab ? '10m radius · troops, vehicles, objects & buildings' : 'single target · troops, props, columns, slabs & debris'
         );
       }
       return;
@@ -637,8 +655,275 @@ function segmentHitsAABB(a, b, box) {
   return false;
 }
 
+// ---------- heavy grab (10m multi-target radius capture) ----------
+const HEAVY_GROUP_MAX = 24;
+function heavyGrabRadius() {
+  return (typeof TK !== 'undefined' && TK.heavyGrabRadius) ? TK.heavyGrabRadius : 10;
+}
+
+// Collect all valid telekinetic targets within `radius` meters of `center`:
+// enemy troops, vehicle entities (`cars`), dynamic props, drones, sentries,
+// lamps, detached weapons, micro-props, Voronoi shards, and dynamic structural debris.
+function collectHeavyGrabTargets(center, radius) {
+  const out = [];
+  if (!center || !Number.isFinite(center.x + center.y + center.z)) return out;
+  const r = (radius > 0 ? radius : heavyGrabRadius());
+  const r2 = r * r;
+  const seenBodies = new Set();
+  const tryAdd = (entry) => {
+    if (!entry || !entry.body || !entry.body.position) return;
+    if (seenBodies.has(entry.body)) return;
+    const p = entry.body.position;
+    if (!Number.isFinite(p.x + p.y + p.z)) return;
+    const dx = p.x - center.x, dy = p.y - center.y, dz = p.z - center.z;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > r2) return;
+    seenBodies.add(entry.body);
+    entry.dist2 = d2;
+    out.push(entry);
+  };
+
+  // 1. Enemy troops (multiple troops captured simultaneously; bosses excluded from radius sweep)
+  if (typeof enemies !== 'undefined' && Array.isArray(enemies)) {
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (!e || e.dead || e.held || e.ridingHut || e.boss || !e.body) continue;
+      tryAdd({
+        kind: 'enemy', rec: e, drone: null, body: e.body,
+        mass: (e.stats && e.stats.mass) || TK.enemyMass,
+        clearance: e.lift || 0.88,
+      });
+      if (e.axe && e.axe.detached && e.axe.body) {
+        tryAdd({
+          kind: 'axe', rec: e.axe, drone: null, body: e.axe.body,
+          mass: e.axe.mass || 10, clearance: e.axe.support || 0.25,
+        });
+      }
+    }
+  }
+
+  // 2. Vehicle entities (`cars` registry in vehicles.js — supported natively even when empty)
+  if (typeof cars !== 'undefined' && Array.isArray(cars)) {
+    for (let i = 0; i < cars.length; i++) {
+      const c = cars[i];
+      if (!c || c.dead || c.held || !c.body) continue;
+      tryAdd({
+        kind: 'car', rec: c, drone: null, body: c.body,
+        mass: c.mass || 1300, clearance: 0.95,
+      });
+    }
+  }
+
+  // 3. Dynamic props
+  if (typeof propBodies !== 'undefined' && Array.isArray(propBodies)) {
+    for (let i = 0; i < propBodies.length; i++) {
+      const p = propBodies[i];
+      if (!p || p.dead || !p.body) continue;
+      if (typeof invIsHeldProp === 'function' && invIsHeldProp(p)) continue;
+      const pm = p.mass || (typeof PROP_TYPES !== 'undefined' && PROP_TYPES[p.type] && PROP_TYPES[p.type].mass) || 5;
+      tryAdd({ kind: 'prop', rec: p, drone: null, body: p.body, mass: pm, clearance: p.support || 0.35 });
+    }
+  }
+
+  // 4. Drones, sentries, lamps, activated micro-props
+  if (typeof drones !== 'undefined' && Array.isArray(drones)) {
+    for (let i = 0; i < drones.length; i++) {
+      const d = drones[i];
+      if (!d || !d.body || (typeof droneAlive === 'function' && !droneAlive(d))) continue;
+      tryAdd({ kind: 'drone', rec: d, drone: d, body: d.body, mass: 12, clearance: (typeof DRONE !== 'undefined' ? DRONE.radius : 0.5) });
+    }
+  }
+  if (typeof sentries !== 'undefined' && Array.isArray(sentries)) {
+    for (let i = 0; i < sentries.length; i++) {
+      const s = sentries[i];
+      if (!s || s.dead || !s.body) continue;
+      tryAdd({ kind: 'sentry', rec: s, drone: null, body: s.body, mass: (typeof SENTRY !== 'undefined' && SENTRY.tkMass) || 18, clearance: 1.0 });
+    }
+  }
+  if (typeof tkLamps !== 'undefined' && Array.isArray(tkLamps)) {
+    for (let i = 0; i < tkLamps.length; i++) {
+      const l = tkLamps[i];
+      if (!l || l.dead || !l.body) continue;
+      tryAdd({ kind: 'lamp', rec: l, drone: null, body: l.body, mass: l.mass || 8, clearance: 0.45 });
+    }
+  }
+  if (typeof microDyn !== 'undefined' && Array.isArray(microDyn)) {
+    for (let i = 0; i < microDyn.length; i++) {
+      const m = microDyn[i];
+      if (!m || m.dead || !m.body) continue;
+      tryAdd({ kind: 'microdyn', rec: m, drone: null, body: m.body, mass: m.mass || 4, clearance: 0.25 });
+    }
+  }
+
+  // 5. Voronoi fracture shards
+  if (typeof VORONOI_FRACTURE !== 'undefined' && VORONOI_FRACTURE && typeof VORONOI_FRACTURE.getShards === 'function') {
+    const shards = VORONOI_FRACTURE.getShards();
+    for (let i = 0; i < shards.length; i++) {
+      const s = shards[i];
+      if (!s || s.dead || !s.body) continue;
+      tryAdd({ kind: 'voronoi_shard', rec: s, drone: null, body: s.body, mass: s.mass || 12, clearance: 0.35 });
+    }
+  }
+
+  // 6. Dynamic structural assembly components, debris & rebar
+  if (typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES && typeof STRUCTURAL_ASSEMBLIES.getAssemblies === 'function') {
+    const asms = STRUCTURAL_ASSEMBLIES.getAssemblies();
+    for (let i = 0; i < asms.length; i++) {
+      const a = asms[i];
+      if (!a) continue;
+      if (a.components) {
+        for (let j = 0; j < a.components.length; j++) {
+          const c = a.components[j];
+          if (!c || c.state !== 'dynamic' || !c.body) continue;
+          tryAdd({ kind: 'struct_comp', rec: c, drone: null, body: c.body, mass: c.mass || 18, clearance: 0.4 });
+        }
+      }
+      if (a.debris) {
+        for (let j = 0; j < a.debris.length; j++) {
+          const d = a.debris[j];
+          if (!d || d.dead || !d.body) continue;
+          tryAdd({ kind: 'struct_debris', rec: d, drone: null, body: d.body, mass: d.mass || 8, clearance: 0.25 });
+        }
+      }
+      if (a.rebar) {
+        for (let j = 0; j < a.rebar.length; j++) {
+          const rb = a.rebar[j];
+          if (!rb || rb.dead || !rb.body) continue;
+          tryAdd({ kind: 'struct_rebar', rec: rb, drone: null, body: rb.body, mass: rb.mass || 6, clearance: 0.25 });
+        }
+      }
+    }
+  }
+
+  out.sort((a, b) => a.dist2 - b.dist2);
+  if (out.length > HEAVY_GROUP_MAX) out.length = HEAVY_GROUP_MAX;
+  return out;
+}
+
+// Seize a multi-target cluster captured within the 10m heavy grab radius
+function seizeHeavyGroup(center, members) {
+  if (tk.held || tk.energy < 6 || !members || members.length === 0) return false;
+  const cx = center.x, cy = center.y, cz = center.z;
+  let totalMass = 0;
+  const active = [];
+  for (let i = 0; i < members.length; i++) {
+    const m = members[i];
+    if (!m || !m.body || !m.body.position) continue;
+    // Release any existing MMB pin on this member first
+    const pi = tk.holds.findIndex(h => h.body === m.body || h.rec === m.rec);
+    if (pi >= 0) { const ph = tk.holds[pi]; tk.holds.splice(pi, 1); unpinHold(ph); }
+
+    const bp = m.body.position;
+    let ox = (bp.x - cx) * 0.72;
+    let oy = (bp.y - cy) * 0.65 + (m.kind === 'car' ? 1.15 : 0.85);
+    let oz = (bp.z - cz) * 0.72;
+    // Compact wide radial offsets into a cohesive hovering vortex (<= 5.5m)
+    const horiz = Math.hypot(ox, oz);
+    if (horiz > 5.5) { const s = 5.5 / horiz; ox *= s; oz *= s; }
+    oy = Math.max(-1.0, Math.min(3.4, oy));
+
+    m.prevType = m.body.type;
+    if (m.kind === 'enemy') {
+      m.body.type = CANNON.Body.KINEMATIC;
+      m.body.allowSleep = false;
+      m.body.wakeUp();
+      if (!enemyGrab(m.rec, true)) continue;
+    } else if (m.kind === 'car') {
+      if (typeof carGrab === 'function') carGrab(m.rec);
+      else { m.rec.held = true; m.body.type = CANNON.Body.KINEMATIC; m.body.wakeUp(); }
+    } else {
+      m.body.type = CANNON.Body.KINEMATIC;
+      m.body.allowSleep = false;
+      m.body.wakeUp();
+      if (m.kind === 'drone' && typeof droneGrab === 'function') droneGrab(m.drone);
+      else if (m.kind === 'sentry' && typeof sentryGrab === 'function') sentryGrab(m.rec);
+      else if (m.kind === 'lamp' && typeof lampGrab === 'function') lampGrab(m.rec);
+      else if (m.kind === 'axe' && typeof axeGrab === 'function') axeGrab(m.rec);
+    }
+
+    m.offset = new THREE.Vector3(ox, oy, oz);
+    m.orbitPhase = (i * 2.39996) % (Math.PI * 2);
+    totalMass += m.mass || 10;
+    active.push(m);
+  }
+  if (active.length === 0) return false;
+
+  // Lightweight synthetic anchor so anything reading tk.held.body stays safe
+  const anchorPos = new THREE.Vector3(cx, cy + 1.2, cz);
+  const anchorBody = {
+    type: CANNON.Body.KINEMATIC,
+    position: anchorPos,
+    velocity: new CANNON.Vec3(0, 0, 0),
+    angularVelocity: new CANNON.Vec3(0, 0, 0),
+    quaternion: new CANNON.Quaternion(0, 0, 0, 1),
+    allowSleep: false,
+    wakeUp() {},
+  };
+
+  tk.held = {
+    kind: 'heavy_group',
+    heavyPull: true,
+    rec: null,
+    drone: null,
+    body: anchorBody,
+    members: active,
+    mass: Math.max(10, totalMass),
+    radius: heavyGrabRadius(),
+    svx: 0, svy: 0, svz: 0,
+  };
+  tk.tetherSrc = null;
+  camera.getWorldPosition(_camPos);
+  // Keep multi-target heavy grabs within a responsive staging hold range (18m..24m)
+  // so distant squads and vehicles pull briskly toward the player into formation.
+  const maxHeavyHold = Math.min(TK.holdRangeMax, 18.0 + 6.0 * tkHeavyLevelFrac());
+  tk.holdDist = Math.max(6.5, Math.min(maxHeavyHold, _camPos.distanceTo(anchorPos)));
+  tk.lastUseT = nowSec();
+  awardTkXp(Math.min(45, totalMass * 0.05 + active.length * 2));
+  audioGrab();
+  if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('heavy_grab', 1.25);
+  if (typeof wantedWitnessTelekinesis === 'function') wantedWitnessTelekinesis('heavy_grab', anchorPos);
+  fxGrabBurst(anchorPos);
+  for (let i = 0; i < Math.min(4, active.length); i++) {
+    fxGrabBurst(active[i].body.position);
+  }
+  return true;
+}
+
+// Public helper: trigger a 10m radius heavy grab centered at `center` (or live aim point)
+function seizeHeavyRadius(center, radius) {
+  if (tk.held || tk.energy < 6) return false;
+  const pt = center || (tk.target && (tk.target.point || (tk.target.body && tk.target.body.position))) || pickDestinationPoint();
+  if (!pt) return false;
+  const members = collectHeavyGrabTargets(pt, radius || heavyGrabRadius());
+  if (members.length === 0) return false;
+  return seizeHeavyGroup(pt, members);
+}
+
 // ---------- grab / hold / release ----------
-function tryGrab(forceHeavyRoot) { seizeTarget(tk.target, !!forceHeavyRoot); }
+function tryGrab(forceHeavyRoot) {
+  if (tk.held || tk.energy < 6) return;
+  if (tk.heavyGrab || forceHeavyRoot) {
+    // Heavy Grab is no longer limited to buildings: first capture all valid
+    // targets (troops, vehicles, props, shards, etc.) within a 10m radius of the aim point.
+    const t = tk.target;
+    const capturePt = (t && t.point)
+      ? t.point
+      : (t && t.body && t.body.position)
+        ? t.body.position
+        : pickDestinationPoint();
+    if (capturePt) {
+      const members = collectHeavyGrabTargets(capturePt, heavyGrabRadius());
+      if (members.length > 0) {
+        seizeHeavyGroup(capturePt, members);
+        return;
+      }
+    }
+    // If no dynamic entities are in the 10m radius, fall back to whole-building root grab
+    if (t) seizeTarget(t, true);
+    return;
+  }
+  seizeTarget(tk.target, false);
+}
 
 // Seize a target candidate — shared by LMB grab, Alt+LMB heavy building grab, and tether launch.
 // `t` is a pickTargetCandidate result {kind, rec|drone, body, point, ...}.
@@ -706,12 +991,14 @@ function seizeTarget(t, forceHeavyRoot) {
     };
     tk.tetherSrc = null;
     camera.getWorldPosition(_camPos);
-    const rootMaxHold = Math.max(TK.holdRangeMax, tkRangeMax() + 8, 28);
-    tk.holdDist = Math.max(8, Math.min(rootMaxHold, _camPos.distanceTo(rb.position)));
+    const rootRefPt = t.point || rb.position;
+    const rootMaxHold = Math.min(TK.holdRangeMax, 24.0 + 6.0 * tkHeavyLevelFrac());
+    tk.holdDist = Math.max(8, Math.min(rootMaxHold, _camPos.distanceTo(rootRefPt)));
     tk.lastUseT = nowSec();
     awardTkXp(Math.min(40, res.mass * 0.04));
     audioGrab();
-    if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('grab', 1.25);
+    if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('heavy_grab', 1.25);
+    if (typeof wantedWitnessTelekinesis === 'function') wantedWitnessTelekinesis('heavy_grab', t.point || rb.position);
     fxGrabBurst(t.point || rb.position);
     return;
   }
@@ -761,10 +1048,10 @@ function seizeTarget(t, forceHeavyRoot) {
   // some objects gate the *seizure* itself above their carried mass
   // (the warlord's axe: 200 kg to wrench free, 50 kg once held)
   const seizeMass = (t.rec && t.rec.seizeMass) || mass;
-  // no hard level gate — mastery only sets what your grip can MOVE.
-  // Too-heavy enemies can't be seized but the TK drag slows them;
-  // too-heavy objects just drain energy and refuse to lift.
-  if (seizeMass > liftCap()) {
+  // Standard troops (non-boss humanoids <= 130 kg) can be seized right away so all
+  // five TK states work from Level 1; bosses and massive props still respect liftCap().
+  const troopBypass = t.kind === 'enemy' && t.rec && !t.rec.boss && seizeMass <= 130;
+  if (!troopBypass && seizeMass > liftCap()) {
     tk.energy = Math.max(0, tk.energy - 6);
     tk.lastUseT = nowSec();
     audioDenied();
@@ -839,7 +1126,7 @@ function seizeTarget(t, forceHeavyRoot) {
     if (t.kind === 'drone') droneGrab(t.drone);
     else if (t.kind === 'sentry') sentryGrab(t.rec);
     else if (t.kind === 'car') carGrab(t.rec);
-    else if (t.kind === 'enemy') enemyGrab(t.rec);
+    else if (t.kind === 'enemy') enemyGrab(t.rec, false);
     else if (t.kind === 'lamp') lampGrab(t.rec);
     else if (t.kind === 'axe') axeGrab(t.rec);
   }
@@ -860,13 +1147,161 @@ function seizeTarget(t, forceHeavyRoot) {
   tk.lastUseT = nowSec();
   awardTkXp(mass * 0.4); // seizing mass is work
   audioGrab();
-  if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('grab', 0.85);
+  const isHeavyGrab = !!(tk.heavyGrab || mass >= 250 || (tk.held && tk.held.cluster && tk.held.cluster.blocks.length > 1));
+  if (typeof fpTriggerImpulse === 'function') {
+    fpTriggerImpulse(isHeavyGrab ? 'heavy_grab' : 'grab', isHeavyGrab ? 1.1 : 0.9);
+  }
+  if (typeof wantedWitnessTelekinesis === 'function') {
+    wantedWitnessTelekinesis(isHeavyGrab ? 'heavy_grab' : 'grab', t.body.position);
+  }
   fxGrabBurst(t.body.position);
+}
+
+// Heavy Grab Throw / Release for a 10m multi-target `heavy_group`
+function releaseHeavyGroup(h, mode, boost) {
+  if (!h || h.kind !== 'heavy_group') return;
+  camera.getWorldPosition(_camPos);
+  camera.getWorldDirection(_camDir);
+  const anchorPos = h.body ? h.body.position : _camPos;
+  const isHurl = mode === 'throw' || mode === 'guided';
+  const isReel = mode === 'reel';
+  const bMult = boost !== undefined ? boost : TK.throwBoost;
+
+  // Determine base launch direction
+  let dirX = _camDir.x, dirY = _camDir.y, dirZ = _camDir.z;
+  if (isReel) {
+    _tmpV.copy(_camPos).sub(anchorPos);
+    const dl = _tmpV.length() || 1;
+    dirX = _tmpV.x / dl; dirY = _tmpV.y / dl; dirZ = _tmpV.z / dl;
+  } else if (!isHurl) {
+    const cvx = (h.svx || 0) * bMult, cvy = (h.svy || 0) * bMult, cvz = (h.svz || 0) * bMult;
+    const cSpd = Math.hypot(cvx, cvy, cvz);
+    if (cSpd > 3.5) {
+      dirX = cvx / cSpd; dirY = cvy / cSpd; dirZ = cvz / cSpd;
+    }
+  }
+  const dirLen = Math.hypot(dirX, dirY, dirZ) || 1;
+  dirX /= dirLen; dirY /= dirLen; dirZ /= dirLen;
+
+  // Orthonormal right/up basis for gentle radial scatter across members
+  const rx = -dirZ, rz = dirX;
+  const rLen = Math.hypot(rx, rz) || 1;
+  const rnx = rx / rLen, rnz = rz / rLen;
+
+  const lvFrac = tkHeavyLevelFrac();
+  let peakSpd = 0;
+  const members = h.members || [];
+  for (let i = 0; i < members.length; i++) {
+    const m = members[i];
+    if (!m || !m.body) continue;
+    const b = m.body;
+    const mMass = Math.max(1, m.mass || 10);
+
+    // Slight radial spread + normalized ballistic lob elevation so thrown units arc naturally under gravity
+    const spreadAng = m.orbitPhase !== undefined ? m.orbitPhase : (i * 2.39996);
+    const spreadMag = members.length > 1 ? 0.11 : 0;
+    let lx = dirX + rnx * Math.cos(spreadAng) * spreadMag;
+    let ly = dirY + Math.sin(spreadAng) * spreadMag * 0.35;
+    if (!isReel && dirY > -0.45) {
+      const arcBias = isHurl ? (m.kind === 'car' ? 0.22 : 0.25) : 0.14;
+      ly = Math.max(isHurl ? (m.kind === 'car' ? 0.18 : 0.16) : 0.08, dirY + arcBias) + Math.sin(spreadAng) * spreadMag * 0.35;
+    }
+    let lz = dirZ + rnz * Math.cos(spreadAng) * spreadMag;
+    const ll = Math.hypot(lx, ly, lz) || 1;
+    lx /= ll; ly /= ll; lz /= ll;
+
+    // Normalized, level-scaled launch speed with strict category caps (fast & punchy without extreme tunneling)
+    let launchSpd;
+    if (isHurl) {
+      if (m.kind === 'enemy') {
+        launchSpd = 20.0 + 9.0 * lvFrac; // 20 m/s Lv1 -> 29 m/s Lv100
+      } else if (m.kind === 'car') {
+        launchSpd = 19.0 + 6.0 * lvFrac; // 19 m/s Lv1 -> 25 m/s Lv100
+      } else {
+        const massCap = tkMaxThrowSpeedForMass(mMass);
+        const tunedCap = mMass >= 1000 ? 7.5 + 1.0 * lvFrac
+          : mMass >= 250 ? 12.0 + 2.0 * lvFrac
+          : mMass >= 85 ? 17.5 + 4.5 * lvFrac
+          : (22.0 + 10.0 * lvFrac);
+        launchSpd = Math.min(massCap, tunedCap);
+      }
+    } else if (isReel) {
+      launchSpd = m.kind === 'car'
+        ? (12.0 + 4.0 * lvFrac)
+        : Math.min(tkMaxThrowSpeedForMass(mMass), 16.0 + 4.0 * lvFrac);
+    } else {
+      if (bMult <= 0.01) {
+        launchSpd = 0;
+      } else {
+        const carrySpd = Math.hypot(h.svx || 0, h.svy || 0, h.svz || 0) * bMult;
+        const floorSpd = bMult > 0.5 ? (carrySpd > 3.0 ? 0 : (m.kind === 'car' ? 6.0 : 6.5)) : 0;
+        launchSpd = Math.max(carrySpd, floorSpd);
+        const relCap = m.kind === 'car' ? 22.0 : m.kind === 'enemy' ? 24.0 : Math.min(28.0, tkMaxThrowSpeedForMass(mMass));
+        if (launchSpd > relCap) launchSpd = relCap;
+      }
+    }
+    if (!Number.isFinite(launchSpd) || launchSpd < 0) launchSpd = 0;
+    if (launchSpd > peakSpd) peakSpd = launchSpd;
+
+    // Velocity strictly matches normalized direction * launchSpd (no post-cap additive spikes)
+    const vx = lx * launchSpd;
+    const vy = launchSpd > 0.1 ? ly * launchSpd : 0.35;
+    const vz = lz * launchSpd;
+    b.velocity.set(vx, vy, vz);
+    b.__tkThrowT = nowSec();
+    if (b.collisionFilterMask === 1) b.collisionFilterMask = -1;
+
+    if (m.kind === 'enemy') {
+      enemyRelease(m.rec, { heavy: true, isThrow: launchSpd > 2 });
+    } else if (m.kind === 'car') {
+      if (b.angularVelocity) {
+        b.angularVelocity.set(
+          (Math.random() - 0.5) * 2.4,
+          (Math.random() - 0.5) * 2.0,
+          (Math.random() - 0.5) * 2.4
+        );
+      }
+      if (typeof carRelease === 'function') carRelease(m.rec, launchSpd);
+      else { m.rec.held = false; m.rec.flying = true; }
+    } else if (m.kind === 'sentry') {
+      if (typeof sentryRelease === 'function') sentryRelease(m.rec);
+    } else {
+      _restoreDynamicBody(b, m.rec, mMass);
+      const maxAng = tkMaxAngVelForMass(mMass);
+      if (b.angularVelocity) {
+        b.angularVelocity.set(
+          (Math.random() - 0.5) * Math.min(maxAng, 5.5),
+          (Math.random() - 0.5) * Math.min(maxAng, 4.5),
+          (Math.random() - 0.5) * Math.min(maxAng, 5.5)
+        );
+      }
+      if (m.kind === 'drone' && typeof droneRelease === 'function') droneRelease(m.drone, launchSpd);
+      else if (m.kind === 'lamp' && typeof lampRelease === 'function') lampRelease(m.rec);
+      else if (m.kind === 'axe' && typeof axeRelease === 'function') axeRelease(m.rec);
+    }
+  }
+
+  audioThrow(Math.max(6, peakSpd));
+  awardTkXp(Math.min(60, h.mass * 0.04 + members.length * 3));
+  if (typeof fpTriggerImpulse === 'function') {
+    fpTriggerImpulse(isReel ? 'heavy_grab' : 'heavy_throw', Math.min(1.5, 1.15 + peakSpd * 0.015));
+  }
+  if (typeof wantedWitnessTelekinesis === 'function') {
+    wantedWitnessTelekinesis(isReel ? 'heavy_grab' : 'heavy_throw', anchorPos);
+  }
+  if (typeof shakeCamera === 'function') shakeCamera(Math.min(0.26, 0.12 + members.length * 0.018));
+  fxReleasePuff(anchorPos);
+  tk.held = null;
+  tk.lastUseT = nowSec();
 }
 
 function releaseHeld(boost) {
   const h = tk.held;
   if (!h || !h.body) return;
+  if (h.kind === 'heavy_group') {
+    releaseHeavyGroup(h, 'release', boost);
+    return;
+  }
   // Velocity & Transform Validation Pass
   if (h.body.velocity) {
     if (!Number.isFinite(h.body.velocity.x) || !Number.isFinite(h.body.velocity.y) || !Number.isFinite(h.body.velocity.z)) {
@@ -882,7 +1317,7 @@ function releaseHeld(boost) {
   const speed = h.body.velocity ? Math.sqrt(h.body.velocity.x ** 2 + h.body.velocity.y ** 2 + h.body.velocity.z ** 2) : 0;
   if (h.body.velocity) {
     h.body.velocity.x *= boost; h.body.velocity.y *= boost; h.body.velocity.z *= boost;
-    h.body.velocity.y += 1.2; // slight pop so throws arc nicely
+    if (boost > 0) h.body.velocity.y += 1.2; // slight pop so throws arc nicely
 
     // CCD & Velocity Guard: cap max throw speed and spin for massive objects
     const maxThrow = tkMaxThrowSpeedForMass(h.mass);
@@ -918,7 +1353,7 @@ function releaseHeld(boost) {
     audioThrow(speed);
     natureRelease(h.rec, speed);
   } else if (h.kind === 'enemy') {
-    enemyRelease(h.rec); audioThrow(speed);
+    enemyRelease(h.rec, { heavy: false, isThrow: boost > 0.5 || speed > 3 }); audioThrow(speed);
   } else if (h.kind === 'building' && h.cluster && h.cluster.blocks.length > 1) {
     // seismic tear — flies as ONE rigid chunk and bursts on impact
     // (terrain, fast structure contact, or timeout) — not on let-go.
@@ -937,8 +1372,16 @@ function releaseHeld(boost) {
     else { if (h.kind === 'lamp') lampRelease(h.rec); if (h.kind === 'axe') axeRelease(h.rec); audioThrow(speed); }
   }
   awardTkXp(h.mass * speed * 0.12 + 2); // throwing heavy things fast = big XP
-  if (typeof fpTriggerImpulse === 'function' && (boost > 1.1 || speed > 5)) {
-    fpTriggerImpulse('throw', Math.min(1.4, 0.7 + speed * 0.04));
+  const isHeavyRel = !!(h.kind === 'struct_root' || h.heavyPull || (h.cluster && h.cluster.blocks && h.cluster.blocks.length > 1) || (h.mass || 0) >= 250);
+  if (typeof fpTriggerImpulse === 'function') {
+    if (isHeavyRel && (boost > 1.05 || speed > 3.0)) {
+      fpTriggerImpulse('heavy_throw', Math.min(1.5, 0.95 + speed * 0.04));
+    } else if (boost > 1.1 || speed > 5) {
+      fpTriggerImpulse('throw', Math.min(1.4, 0.75 + speed * 0.04));
+    }
+  }
+  if ((boost > 0.5 || speed > 3.0) && typeof wantedWitnessTelekinesis === 'function') {
+    wantedWitnessTelekinesis(isHeavyRel ? 'heavy_throw' : 'throw', h.body.position);
   }
   if (typeof shakeCamera === 'function' && (boost > 1.2 || speed > 8)) {
     shakeCamera(Math.min(0.24, 0.06 + speed * 0.005 + (h.mass || 10) * 0.0005));
@@ -1064,7 +1507,7 @@ function tryTether() {
     (_tetherFrom.z + _tetherTo.z) * 0.5);
   h.tether = _tetherRec;
   audioShove();
-  if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('shove', 0.9);
+  if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('push', 0.9);
 }
 
 // RMB-throw launch velocity — shared by releaseHeldThrow and the arc
@@ -1073,14 +1516,25 @@ function throwHurlVelocity(h, out) {
   camera.getWorldPosition(_camPos);
   camera.getWorldDirection(_camDir);
   const dMult = tkDistMult(_camPos.distanceTo(h.body.position)); // far targets weaken
-  // caps grow with mastery — early throws are weak (and hit softer),
-  // high-level yeets reach the speed that produces big damage numbers
-  const pCap = 14 + 2.2 * (prog.level - 1), sCap = 18 + 3 * (prog.level - 1);
-  const power = Math.min(pCap, (26 * tkPowerMult() * dMult) / Math.sqrt(h.mass));
-  let speed = Math.min(sCap, (power * 2.6 + 5) * 0.5);  // halved — keeps guided steering effective at high TK level
-  const maxThrow = tkMaxThrowSpeedForMass(h.mass);
-  if (speed > maxThrow) speed = maxThrow;
-  out.set(_camDir.x * speed, _camDir.y * speed + 0.4, _camDir.z * speed);
+  const lvFrac = tkHeavyLevelFrac();
+  const hMass = Math.max(1, h.mass || 10);
+  let speed;
+  if (h.kind === 'car') {
+    speed = 19.0 + 6.0 * lvFrac;
+  } else if (h.kind === 'enemy' && h.rec && !h.rec.boss) {
+    speed = (16.5 + 11.5 * lvFrac) * (0.85 + 0.15 * dMult);
+    if (speed > 29.0) speed = 29.0;
+  } else {
+    const pCap = 14 + 1.8 * (prog.level - 1);
+    const power = Math.min(pCap, (26 * tkPowerMult() * dMult) / Math.sqrt(hMass));
+    const massMax = tkMaxThrowSpeedForMass(hMass);
+    const controlledCap = hMass < 85 ? (20.0 + 14.0 * lvFrac) : massMax;
+    speed = Math.min(controlledCap, Math.min(massMax, (power * 2.4 + 5) * 0.5));
+  }
+  const dy = _camDir.y > -0.45 ? Math.max(0.10, _camDir.y + 0.14) : _camDir.y;
+  out.set(_camDir.x, dy, _camDir.z);
+  if (out.lengthSq() > 1e-6) out.normalize().multiplyScalar(speed);
+  else out.set(0, speed, 0);
   return out;
 }
 
@@ -1206,7 +1660,7 @@ function hurlRelease(h, spd) {
     audioThrow(spd);
     natureRelease(h.rec, spd);
   } else if (h.kind === 'enemy') {
-    enemyRelease(h.rec); audioThrow(spd);
+    enemyRelease(h.rec, { heavy: !!h.heavyPull, isThrow: true }); audioThrow(spd);
   } else if (h.kind === 'car' || h.kind === 'sentry') {
     // kinematic fliers — stay TK/AI driven, never become DYNAMIC
     audioThrow(spd);
@@ -1227,19 +1681,37 @@ function hurlRelease(h, spd) {
 function releaseHeldThrow() {
   const h = tk.held;
   if (!h) return;
+  if (h.kind === 'heavy_group') { releaseHeavyGroup(h, 'throw', TK.hurlBoost); return; }
   // a grown tear can't be aimed — it releases with carry momentum
   if (h.cluster && h.cluster.blocks.length > 1) { releaseHeld(TK.throwBoost); return; }
   if (h.kind === 'struct_root') {
     camera.getWorldDirection(_camDir);
-    const spd = Math.min(8.5, 6.0 + 0.8 * prog.level); // Capped to 8.5 m/s for massive root assemblies
-    h.body.velocity.set(_camDir.x * spd, Math.max(1.8, _camDir.y * spd + 1.2), _camDir.z * spd);
-    h.body.angularVelocity.set(-_camDir.z * 0.45, 0, _camDir.x * 0.45);
+    const lvFrac = tkHeavyLevelFrac();
+    const spd = 7.2 + 1.3 * lvFrac; // Smoothly scales 7.2..8.5 m/s up to Lv 100 (Two-Stage Guard cap)
+    const dirY = _camDir.y > -0.35 ? Math.max(0.28, _camDir.y + 0.30) : _camDir.y;
+    _throwVel.set(_camDir.x, dirY, _camDir.z);
+    if (_throwVel.lengthSq() > 1e-6) _throwVel.normalize().multiplyScalar(spd);
+    h.body.velocity.set(_throwVel.x, _throwVel.y, _throwVel.z);
+    const angSpd = Math.min(1.15, 0.55 + 0.50 * lvFrac);
+    h.body.angularVelocity.set(-_camDir.z * angSpd, 0, _camDir.x * angSpd);
+    const rPos = h.body.position;
     hurlRelease(h, spd);
+    if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('heavy_throw', 1.35);
+    if (typeof wantedWitnessTelekinesis === 'function') wantedWitnessTelekinesis('heavy_throw', rPos);
     return;
   }
   throwHurlVelocity(h, _throwVel);
   h.body.velocity.copy(_throwVel);
-  hurlRelease(h, h.body.velocity.length());
+  const throwSpd = h.body.velocity.length();
+  const hPos = h.body.position;
+  const isHeavyThrow = !!(h.heavyPull || (h.mass || 0) >= 250);
+  hurlRelease(h, throwSpd);
+  if (typeof fpTriggerImpulse === 'function') {
+    fpTriggerImpulse(isHeavyThrow ? 'heavy_throw' : 'throw', Math.min(1.45, (isHeavyThrow ? 1.1 : 0.9) + throwSpd * 0.025));
+  }
+  if (typeof wantedWitnessTelekinesis === 'function') {
+    wantedWitnessTelekinesis(isHeavyThrow ? 'heavy_throw' : 'throw', hPos);
+  }
 }
 
 // Guided Hurl — same launch as releaseHeldThrow plus a steering tag;
@@ -1247,14 +1719,23 @@ function releaseHeldThrow() {
 function releaseHeldGuided() {
   const h = tk.held;
   if (!h) return;
+  if (h.kind === 'heavy_group') { releaseHeavyGroup(h, 'guided', TK.hurlBoost); return; }
   if (h.cluster && h.cluster.blocks.length > 1) { releaseHeld(TK.throwBoost); return; }
   if (h.kind === 'struct_root') { releaseHeldThrow(); return; }
   throwHurlVelocity(h, _throwVel);
-  _throwVel.multiplyScalar(1.12); // guided shots fly a touch faster — correction is the payoff
-  const maxThrow = tkMaxThrowSpeedForMass(h.mass);
+  _throwVel.multiplyScalar(1.08); // slight speed edge for guided steering without breaking controlled caps
+  const maxThrow = h.kind === 'car' ? 25.0 : h.kind === 'enemy' ? 29.0 : Math.min(35.0, tkMaxThrowSpeedForMass(h.mass));
   if (_throwVel.length() > maxThrow) _throwVel.setLength(maxThrow);
   h.body.velocity.copy(_throwVel);
+  const gPos = h.body.position;
+  const isHeavyG = !!(h.heavyPull || (h.mass || 0) >= 250);
   hurlRelease(h, h.body.velocity.length());
+  if (typeof fpTriggerImpulse === 'function') {
+    fpTriggerImpulse(isHeavyG ? 'heavy_throw' : 'throw', isHeavyG ? 1.25 : 1.12);
+  }
+  if (typeof wantedWitnessTelekinesis === 'function') {
+    wantedWitnessTelekinesis(isHeavyG ? 'heavy_throw' : 'throw', gPos);
+  }
   const b = h.body;
   // enemies stay KINEMATIC — they fly on e.kbx/kbz/vy, steered separately
   // in updateGuided; everything else needs a DYNAMIC body to be guidable
@@ -1270,6 +1751,7 @@ function releaseHeldGuided() {
 function releaseHeldReel() {
   const h = tk.held;
   if (!h) return;
+  if (h.kind === 'heavy_group') { releaseHeavyGroup(h, 'reel', 1.0); return; }
   if (h.cluster && h.cluster.blocks.length > 1) { releaseHeld(TK.throwBoost); return; }
   if (h.kind === 'struct_root') {
     camera.getWorldPosition(_camPos);
@@ -1278,6 +1760,7 @@ function releaseHeldReel() {
     h.body.velocity.set(_tmpV.x * spd, Math.max(1.0, _tmpV.y * spd + 1.0), _tmpV.z * spd);
     h.body.angularVelocity.set(-_tmpV.z * 0.40, 0, _tmpV.x * 0.40);
     hurlRelease(h, spd);
+    if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('heavy_grab', 1.15);
     return;
   }
   const b = h.body;
@@ -1293,6 +1776,7 @@ function releaseHeldReel() {
   if (speed > maxThrow) speed = maxThrow;
   b.velocity.set(_tmpV.x * speed, _tmpV.y * speed + 0.4, _tmpV.z * speed);
   hurlRelease(h, b.velocity.length());
+  if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('pull', 1.0);
 }
 
 // Pull-mode RMB — tractor pull: gravity well at the aim point that drags
@@ -1312,6 +1796,8 @@ function tryTractor() {
     if (sx * sx + sy * sy + sz * sz < 1.8 && typeof shockwaveAimPoint === 'function') p = shockwaveAimPoint(range);
   }
   if (typeof environmentTractor === 'function') environmentTractor(p, range);
+  if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('pull', 1.0);
+  if (typeof wantedWitnessTelekinesis === 'function') wantedWitnessTelekinesis('push', p);
 }
 
 // RMB tap — targeted shove + radial shockwave from the aim point
@@ -1323,6 +1809,9 @@ function tryShove() {
   const range = tkForceRange(); // mastery-gated reach — 6 m at Lv1
   let t = tk.target;
   if (t && t.dist > range) t = null; // far targets are beyond the push
+  if (typeof fpTriggerImpulse === 'function') {
+    fpTriggerImpulse('push', (t && t.kind === 'struct_root') ? 1.35 : 1.0);
+  }
 
   if (t) {
     if (t.kind === 'site') {
@@ -1398,15 +1887,26 @@ function tryShove() {
         b.velocity.y += _camDir.y * power + 2.5;
         b.velocity.z += _camDir.z * power;
         if (t.kind === 'enemy' && t.rec) {
-          // enemy AI rewrites body velocity every frame — shove goes through
-          // the knockback channel instead (kbx/kbz decay, vy is ballistic).
-          // heavy bodies resist: the warlord shrugs off what drops a thrall.
-          const kbs = typeof enemyKbScale === 'function' ? enemyKbScale(t.rec) : 1;
-          t.rec.kbx = (t.rec.kbx || 0) + _camDir.x * power * kbs;
-          t.rec.kbz = (t.rec.kbz || 0) + _camDir.z * power * kbs;
-          t.rec.vy = (_camDir.y * power + 2.5) * kbs;
-          t.rec.kbT = Math.max(t.rec.kbT || 0, 0.9);
-          damageEnemy(t.rec, TK.shoveDamage, t.point); // the push hits for TK.shoveDamage
+          // Route through enemyPush so push sets tkState='push', launches
+          // physics tumble, upward pop, ragdoll stagger, and impact damage.
+          if (typeof enemyPush === 'function') {
+            enemyPush(t.rec, _camDir.x * power, _camDir.y * power + 3.2, _camDir.z * power, TK.shoveDamage, t.point);
+          } else {
+            const kbs = typeof enemyKbScale === 'function' ? enemyKbScale(t.rec) : 1;
+            t.rec.kbx = (t.rec.kbx || 0) + _camDir.x * power * kbs;
+            t.rec.kbz = (t.rec.kbz || 0) + _camDir.z * power * kbs;
+            t.rec.vy = (_camDir.y * power + 2.5) * kbs;
+            t.rec.kbT = Math.max(t.rec.kbT || 0, 0.9);
+            damageEnemy(t.rec, TK.shoveDamage, t.point);
+          }
+        }
+        if (t.kind === 'car' && t.rec) {
+          // Shoving an enforcer cruiser jolts it sideways and damages its chassis
+          const shoveSpd = Math.min(14, 7 + 0.6 * prog.level);
+          b.velocity.set(_camDir.x * shoveSpd, Math.max(1.8, _camDir.y * shoveSpd + 2.0), _camDir.z * shoveSpd);
+          t.rec.flying = true;
+          t.rec.flyT = 0;
+          if (typeof damageCar === 'function') damageCar(t.rec, TK.shoveDamage * 2.4, t.point);
         }
         if (t.kind !== 'sentry' && t.kind !== 'car') {
           b.angularVelocity.x += (Math.random() - 0.5) * 6;
@@ -1426,14 +1926,19 @@ function tryShove() {
   // radial wave — works even with nothing under the crosshair. The aimed
   // enemy/drone already paid its damage above, so it's pre-marked affected
   // and the wave won't double-tap it.
+  let wavePt = t && t.point ? t.point : (typeof shockwaveAimPoint === 'function' ? shockwaveAimPoint(range) : null);
   if (typeof environmentShockwave === 'function') {
-    let p = t && t.point ? t.point : (typeof shockwaveAimPoint === 'function' ? shockwaveAimPoint(range) : null);
+    let p = wavePt;
     if (p) {
       const sx = p.x - _camPos.x, sy = p.y - _camPos.y, sz = p.z - _camPos.z;
       if (sx * sx + sy * sy + sz * sz < 1.8 && typeof shockwaveAimPoint === 'function') p = shockwaveAimPoint(range);
     }
-    const skip = t && (t.kind === 'enemy' || t.kind === 'microdyn' ? t.rec : t.kind === 'drone' ? t.drone : null);
+    wavePt = p;
+    const skip = t && (t.kind === 'enemy' || t.kind === 'car' || t.kind === 'microdyn' ? t.rec : t.kind === 'drone' ? t.drone : null);
     environmentShockwave(p, range, skip, TK.shoveDamage);
+  }
+  if (typeof wantedWitnessTelekinesis === 'function') {
+    wantedWitnessTelekinesis('push', wavePt);
   }
 }
 
@@ -1538,21 +2043,41 @@ function updateTK(dt, time) {
   // validate held object still exists
   if (tk.held) {
     const h = tk.held;
-    const gone = (h.kind === 'prop' && h.rec.dead) ||
-                 (h.kind === 'nature' && h.rec.dead) ||
-                 (h.kind === 'building' && h.rec.state === 'dead') ||
-                 (h.kind === 'drone' && !droneAlive(h.drone)) ||
-                 (h.kind === 'enemy' && h.rec.dead) ||
-                 (h.kind === 'car' && h.rec.dead) ||
-                 (h.kind === 'microdyn' && h.rec.dead) ||
-                 (h.kind === 'voronoi_shard' && h.rec.dead) ||
-                 (h.kind === 'struct_comp' && h.rec.state === 'broken') ||
-                 (h.kind === 'struct_rebar' && h.rec.dead) ||
-                 (h.kind === 'struct_debris' && h.rec.dead) ||
-                 (h.kind === 'struct_root' && (!h.rec.rootHeld || !h.rec.rootBody)) ||
-                 !h.body ||
-                 h.body.position.y < -500;
-    if (gone) { tk.held = null; beamLine.visible = false; }
+    if (h.kind === 'heavy_group') {
+      const members = h.members || [];
+      for (let i = members.length - 1; i >= 0; i--) {
+        const m = members[i];
+        const mGone = !m || !m.body || !m.body.position || m.body.position.y < -500 ||
+          (m.kind === 'enemy' && m.rec.dead) ||
+          (m.kind === 'car' && m.rec.dead) ||
+          (m.kind === 'prop' && m.rec.dead) ||
+          (m.kind === 'drone' && !droneAlive(m.drone)) ||
+          (m.kind === 'sentry' && m.rec.dead) ||
+          (m.kind === 'microdyn' && m.rec.dead) ||
+          (m.kind === 'voronoi_shard' && m.rec.dead) ||
+          (m.kind === 'struct_comp' && m.rec.state === 'broken') ||
+          (m.kind === 'struct_rebar' && m.rec.dead) ||
+          (m.kind === 'struct_debris' && m.rec.dead);
+        if (mGone) members.splice(i, 1);
+      }
+      if (members.length === 0) { tk.held = null; beamLine.visible = false; }
+    } else {
+      const gone = (h.kind === 'prop' && h.rec.dead) ||
+                   (h.kind === 'nature' && h.rec.dead) ||
+                   (h.kind === 'building' && h.rec.state === 'dead') ||
+                   (h.kind === 'drone' && !droneAlive(h.drone)) ||
+                   (h.kind === 'enemy' && h.rec.dead) ||
+                   (h.kind === 'car' && h.rec.dead) ||
+                   (h.kind === 'microdyn' && h.rec.dead) ||
+                   (h.kind === 'voronoi_shard' && h.rec.dead) ||
+                   (h.kind === 'struct_comp' && h.rec.state === 'broken') ||
+                   (h.kind === 'struct_rebar' && h.rec.dead) ||
+                   (h.kind === 'struct_debris' && h.rec.dead) ||
+                   (h.kind === 'struct_root' && (!h.rec.rootHeld || !h.rec.rootBody)) ||
+                   !h.body ||
+                   h.body.position.y < -500;
+      if (gone) { tk.held = null; beamLine.visible = false; }
+    }
   }
 
   // Skip 30 Hz full-scene raycasts while a tether flight is actively pulling
@@ -1742,6 +2267,7 @@ function pinHeldObject() {
   // a grown tear is too big to pin — release it first
   if (h.cluster && h.cluster.blocks.length > 1) { audioDenied(); return false; }
   if (h.kind === 'nature' || h.kind === 'site' || h.kind === 'treepart' || h.kind === 'struct_root' ||
+      h.kind === 'heavy_group' ||
       h.kind === 'car' || h.kind === 'sentry' || // fliers & whole buildings manage their own state
       (h.kind === 'enemy' && (h.rec.dead || h.rec.ridingHut)) ||
       (h.kind === 'axe' && !h.rec.detached) ||
@@ -1855,6 +2381,13 @@ function updateHold(dt, time) {
     }
   }
 
+  // Heavy-pull multi-target 10m radius hold: levitates and carries all captured
+  // troops, vehicles, props, shards, and debris together in a hovering vortex.
+  if (h.kind === 'heavy_group') {
+    updateHeavyGroupHold(h, dt, time);
+    return;
+  }
+
   // Heavy-pull whole-building root assembly hold: lifts, translates, and tilts the
   // entire modular building synchronously using heavy-pull force scaling!
   if (h.kind === 'struct_root') {
@@ -1900,14 +2433,21 @@ function updateHold(dt, time) {
       return;
     }
   }
-  _tmpV.copy(_gE).multiplyScalar(6.5);
+  const lvFrac = tkHeavyLevelFrac();
+  const pullGain = (h.heavyPull || h.kind === 'car') ? (6.8 + 3.2 * lvFrac) : 6.5;
+  _tmpV.copy(_gE).multiplyScalar(pullGain);
   const liftQ = tkLiftMult() * (0.55 + 0.45 * Math.min(1, tk.energy / tkEnergyMax()));
   const baseMax = Math.min(26 + 3 * prog.level, (30 * tkPowerMult()) / Math.sqrt(h.mass));
   let maxSpeed = Math.max(1.1, baseMax * liftQ * tkDistMult(_camPos.distanceTo(b.position)));
+  if (h.kind === 'car') {
+    maxSpeed = Math.max(maxSpeed, 14.0 + 9.0 * lvFrac);
+  } else if (h.heavyPull) {
+    maxSpeed = Math.max(maxSpeed, 6.0 + 4.0 * lvFrac);
+  }
   // crosshair lag — the further the object trails the hold point, the
   // harder the grip drags it back (up to ~2x), so distant corrections
   // and slams accelerate instead of crawling at the normal cap
-  const lag = _tmpV.length() / 6.5;
+  const lag = _tmpV.length() / pullGain;
   maxSpeed *= 1 + Math.min(1, lag / 14) * 0.9;
   // tether flight ignores carry-strength caps — the pull itself moves
   // the object; 1.35x headroom covers the arc's extra path length
@@ -1915,11 +2455,11 @@ function updateHold(dt, time) {
   // SLAM: yanking a held enemy downward gets its own speed cap — faster
   // than gravity, scaling with mastery and eased by mass (the boss resists)
   if (h.kind === 'enemy' && _tmpV.y < -0.5) {
-    const slamCap = (16 + 2.2 * prog.level) / Math.sqrt(h.mass / 70);
+    const slamCap = (16 + 14 * lvFrac) / Math.sqrt(h.mass / 70);
     if (slamCap > maxSpeed) maxSpeed = slamCap;
   }
-  // CCD & Velocity Guard: clamp max carry speed based on object mass
-  const massCap = tkMaxSpeedForMass(h.mass, !!tr);
+  // CCD & Velocity Guard: clamp max carry speed based on object mass (vehicles keep agile pull-in)
+  const massCap = h.kind === 'car' ? (16.0 + 7.0 * lvFrac) : tkMaxSpeedForMass(h.mass, !!tr);
   if (maxSpeed > massCap) maxSpeed = massCap;
   const sp = _tmpV.length();
   if (sp > maxSpeed) _tmpV.multiplyScalar(maxSpeed / sp);
@@ -2040,7 +2580,7 @@ function updateHold(dt, time) {
   // energy drain ∝ mass, softened by mastery — plus XP for the effort.
   // Seismic clusters (even a 1-block seed) drain at the reduced cluster
   // rate: structure-tearing is a slow burn, not a per-kg fizzle.
-  const drainK = h.cluster ? CLUSTER_DRAIN_K : 1;
+  const drainK = h.cluster ? CLUSTER_DRAIN_K : (h.kind === 'enemy' ? 0.06 : 1);
   tk.energy -= (TK.drainBase + h.mass * TK.drainPerMass * drainK) * tkDrainMult() * dt;
   awardTkXp(h.mass * dt * 0.5);
   if (tk.energy <= 0) {
@@ -2083,6 +2623,7 @@ function updateClusterHold(h, cl, dt, time) {
   _gE.set(_holdPoint.x - ab.position.x - cl.grabOff.x,
           _holdPoint.y - ab.position.y - cl.grabOff.y,
           _holdPoint.z - ab.position.z - cl.grabOff.z);
+  _tmpV.copy(_gE).multiplyScalar(6.5);
   const massCap = tkMaxSpeedForMass(cl.mass, false);
   const maxSp = Math.max(3.5, Math.min(massCap, 16 - cl.mass / 900));
   const sp0 = _tmpV.length();
@@ -2176,14 +2717,16 @@ function updateStructuralRootHold(h, dt, time) {
     _holdPoint.z - (b.position.z + rZ)
   );
 
-  // Heavy-pull force scaling — scales up with TK mastery so even Lv 1 can lift & topple structures
-  const heavyScale = 1.0 + 0.16 * (prog.level - 1);
-  const maxSp = Math.min(15, 6.2 * heavyScale);
-  _tmpV.copy(_gE).multiplyScalar(3.6 * heavyScale);
+  // Critically-damped heavy-pull scaling across Lv 1..100: brisk pull-in at all levels
+  // without high-level spring oscillation or exceeding the 7.5 m/s massive building cap.
+  const lvFrac = tkHeavyLevelFrac();
+  const pullGain = 5.0 + 4.0 * lvFrac;
+  const maxSp = Math.min(tkMaxSpeedForMass(h.mass || 1500, false), 6.6 + 0.9 * lvFrac);
+  _tmpV.copy(_gE).multiplyScalar(pullGain);
   const sp = _tmpV.length();
-  if (sp > maxSp) _tmpV.multiplyScalar(maxSp / sp);
+  if (sp > maxSp && sp > 1e-4) _tmpV.multiplyScalar(maxSp / sp);
 
-  const k = Math.min(1, dt * 6.5);
+  const k = Math.min(1, dt * (8.5 + 5.5 * lvFrac));
   b.velocity.x += (_tmpV.x - b.velocity.x) * k;
   b.velocity.y += (_tmpV.y - b.velocity.y) * k;
   b.velocity.z += (_tmpV.z - b.velocity.z) * k;
@@ -2193,13 +2736,13 @@ function updateStructuralRootHold(h, dt, time) {
   const tx = rY * _gE.z - rZ * _gE.y;
   const ty = rZ * _gE.x - rX * _gE.z;
   const tz = rX * _gE.y - rY * _gE.x;
-  const tqScale = (1.35 * heavyScale * dt) / Math.max(12, h.gripI || 24);
+  const tqScale = ((4.5 + 2.5 * lvFrac) * dt) / Math.max(12, h.gripI || 24);
   let wx = b.angularVelocity.x + tx * tqScale;
   let wy = b.angularVelocity.y + ty * tqScale * 0.45;
   let wz = b.angularVelocity.z + tz * tqScale;
-  const damp = Math.exp(-dt * 2.8);
+  const damp = Math.exp(-dt * 3.2);
   wx *= damp; wy *= damp; wz *= damp;
-  const wMax = 1.15;
+  const wMax = Math.min(1.15, tkMaxAngVelForMass(h.mass || 1500));
   const wm = Math.hypot(wx, wy, wz);
   if (wm > wMax) { const f = wMax / wm; wx *= f; wy *= f; wz *= f; }
   b.angularVelocity.set(wx, wy, wz);
@@ -2240,6 +2783,121 @@ function updateStructuralRootHold(h, dt, time) {
   tkLight.position.set((_camPos.x + bp.x) * 0.5, (_camPos.y + bp.y) * 0.5, (_camPos.z + bp.z) * 0.5);
   tkLight.intensity = 1.25;
   if (Math.random() < dt * 28) fxTkMotes(bp.x + rX, bp.y + rY, bp.z + rZ);
+  arcLine.visible = false;
+  arcMarker.visible = false;
+}
+
+// Heavy-pull 10m multi-target hold controller: smoothly carries all captured
+// enemy troops, vehicle entities (`cars`), props, and debris in a levitating cluster.
+function updateHeavyGroupHold(h, dt, time) {
+  const members = h.members;
+  const anchor = h.body;
+  if (!anchor || !members || members.length === 0) return;
+
+  camera.getWorldPosition(_camPos);
+  camera.getWorldDirection(_camDir);
+  _holdPoint.copy(_camPos).addScaledVector(_camDir, tk.holdDist);
+  const floorAtHold = (typeof surfaceHeightAt === 'function' ? surfaceHeightAt(_holdPoint.x, _holdPoint.z) : heightAt(_holdPoint.x, _holdPoint.z)) + 1.8;
+  if (_holdPoint.y < floorAtHold) _holdPoint.y = floorAtHold;
+
+  // Brisk, critically damped anchor & member pull-in across Lv 1..100
+  const lvFrac = tkHeavyLevelFrac();
+  _gE.set(
+    _holdPoint.x - anchor.position.x,
+    _holdPoint.y - anchor.position.y,
+    _holdPoint.z - anchor.position.z
+  );
+  const anchorGain = 6.8 + 5.7 * lvFrac;
+  const maxSp = 12.0 + 10.0 * lvFrac;
+  _tmpV.copy(_gE).multiplyScalar(anchorGain);
+  const sp = _tmpV.length();
+  if (sp > maxSp && sp > 1e-4) _tmpV.multiplyScalar(maxSp / sp);
+
+  const k = Math.min(1, dt * (9.0 + 6.5 * lvFrac));
+  h.svx += (_tmpV.x - h.svx) * k;
+  h.svy += (_tmpV.y - h.svy) * k;
+  h.svz += (_tmpV.z - h.svz) * k;
+  if (!Number.isFinite(h.svx + h.svy + h.svz)) { h.svx = 0; h.svy = 0; h.svz = 0; }
+
+  anchor.velocity.set(h.svx, h.svy, h.svz);
+  anchor.position.x += h.svx * dt;
+  anchor.position.y += h.svy * dt;
+  anchor.position.z += h.svz * dt;
+
+  // Drive each captured member briskly into its levitating vortex slot around anchor
+  const tNow = time || 0;
+  const mGain = 7.8 + 7.2 * lvFrac; // dt*15 <= 0.25 at 60Hz -> brisk pull-in with zero overshoot
+  for (let i = 0; i < members.length; i++) {
+    const m = members[i];
+    const mb = m.body;
+    if (!mb || !mb.position) continue;
+    const ph = m.orbitPhase || 0;
+    const bob = Math.sin(tNow * 2.6 + ph) * 0.22;
+    const swirl = Math.cos(tNow * 1.4 + ph) * 0.16;
+    const tx = anchor.position.x + m.offset.x + swirl;
+    const tz = anchor.position.z + m.offset.z - swirl;
+    const gY = (typeof surfaceHeightAt === 'function' ? surfaceHeightAt(tx, tz) : heightAt(tx, tz)) + (m.clearance || 0.6) + 0.35;
+    const ty = Math.max(gY, anchor.position.y + m.offset.y + bob);
+
+    let vx = (tx - mb.position.x) * mGain + h.svx * 0.85;
+    let vy = (ty - mb.position.y) * mGain + h.svy * 0.85;
+    let vz = (tz - mb.position.z) * mGain + h.svz * 0.85;
+    const mCap = m.kind === 'car'
+      ? (16.0 + 8.0 * lvFrac)
+      : m.kind === 'enemy'
+        ? (18.0 + 10.0 * lvFrac)
+        : Math.min(tkMaxSpeedForMass(m.mass || 20, false), 16.0 + 10.0 * lvFrac);
+    const mSp = Math.hypot(vx, vy, vz);
+    if (mSp > mCap && mSp > 1e-4) {
+      const f = mCap / mSp;
+      vx *= f; vy *= f; vz *= f;
+    }
+    if (!Number.isFinite(vx + vy + vz)) { vx = 0; vy = 0; vz = 0; }
+    mb.velocity.set(vx, vy, vz);
+
+    if (m.kind === 'car') {
+      if (mb.angularVelocity) {
+        mb.angularVelocity.set(
+          Math.sin(tNow * 1.3 + ph) * 0.32,
+          0.25,
+          Math.cos(tNow * 1.1 + ph) * 0.28
+        );
+      }
+      if (typeof carSyncVisual === 'function') carSyncVisual(m.rec);
+    } else if (m.kind !== 'enemy' && mb.angularVelocity) {
+      const angCap = Math.min(1.4, tkMaxAngVelForMass(m.mass || 10));
+      mb.angularVelocity.set(
+        Math.sin(tNow * 1.7 + ph) * angCap * 0.45,
+        angCap * 0.35,
+        Math.cos(tNow * 1.5 + ph) * angCap * 0.45
+      );
+    }
+  }
+
+  // Reduced heavy-cluster energy drain (~18-24/s so lifting a squad + vehicle feels weighty without instant fizzle)
+  const groupDrain = TK.drainBase * 1.6 + Math.min(20, members.length * 1.5 + Math.sqrt(Math.max(1, h.mass)) * 0.22);
+  tk.energy -= groupDrain * tkDrainMult() * dt;
+  awardTkXp(Math.min(45, h.mass * 0.03 + members.length * 0.8) * dt);
+  if (tk.energy <= 0) {
+    tk.energy = 0;
+    releaseHeld(TK.throwBoost * 0.85);
+    return;
+  }
+
+  // Thick heavy TK beam + light + motes across captured cluster
+  beamLine.visible = true;
+  setBeam(_camPos.x, _camPos.y - 0.25, _camPos.z, anchor.position.x, anchor.position.y, anchor.position.z, 0.058);
+  tkLight.position.set(
+    (_camPos.x + anchor.position.x) * 0.5,
+    (_camPos.y + anchor.position.y) * 0.5,
+    (_camPos.z + anchor.position.z) * 0.5
+  );
+  tkLight.intensity = 1.2;
+  if (Math.random() < dt * 28) {
+    const sample = members[Math.floor(Math.random() * members.length)];
+    const spPos = (sample && sample.body && sample.body.position) || anchor.position;
+    fxTkMotes(spPos.x, spPos.y, spPos.z);
+  }
   arcLine.visible = false;
   arcMarker.visible = false;
 }

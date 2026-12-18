@@ -503,8 +503,9 @@ function bushGeometry() {
   return scaleGeoUV(g, 2.2, 2.2);
 }
 
-function initNaturePools() {
-  if (typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE) return;
+function initNaturePools(opts) {
+  const force = opts === true || !!(opts && opts.force);
+  if (!force && typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE) return;
   // Shared bark material — trunk/branches/twigs share phTexture maps;
   // baseMinY=-1.6 sits at trunk base so roots blend seamlessly into terrain.
   const bark = mat('envBark', () => phSurfMat('bark_brown_02', {

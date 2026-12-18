@@ -257,6 +257,7 @@
       this.cells = new Map();
       this.volumes = [];
       this.byLayer = new Map();
+      this._qStamp = 0;
     }
 
     clear(layerFilter) {
@@ -294,12 +295,70 @@
       return vol;
     }
 
+    remove(id) {
+      if (!id) return false;
+      let removed = false;
+      for (let i = this.volumes.length - 1; i >= 0; i--) {
+        const vol = this.volumes[i];
+        if (!vol || vol.id !== id) continue;
+        this.volumes.splice(i, 1);
+        const lArr = this.byLayer.get(vol.layer);
+        if (lArr) {
+          const li = lArr.indexOf(vol);
+          if (li >= 0) lArr.splice(li, 1);
+        }
+        const o = vol.obb;
+        const cs = this.cellSize;
+        const ix0 = Math.floor(o.minX / cs), ix1 = Math.floor(o.maxX / cs);
+        const iz0 = Math.floor(o.minZ / cs), iz1 = Math.floor(o.maxZ / cs);
+        for (let ix = ix0; ix <= ix1; ix++) {
+          for (let iz = iz0; iz <= iz1; iz++) {
+            const k = ix + ',' + iz;
+            const bucket = this.cells.get(k);
+            if (!bucket) continue;
+            const bi = bucket.indexOf(vol);
+            if (bi >= 0) bucket.splice(bi, 1);
+            if (!bucket.length) this.cells.delete(k);
+          }
+        }
+        removed = true;
+      }
+      return removed;
+    }
+
+    queryAABB(minX, maxX, minZ, maxZ, layer, fn) {
+      const cs = this.cellSize;
+      const ix0 = Math.floor(minX / cs), ix1 = Math.floor(maxX / cs);
+      const iz0 = Math.floor(minZ / cs), iz1 = Math.floor(maxZ / cs);
+      this._qStamp = (this._qStamp + 1) | 0;
+      if (this._qStamp <= 0) this._qStamp = 1;
+      const stamp = this._qStamp;
+      for (let ix = ix0; ix <= ix1; ix++) {
+        for (let iz = iz0; iz <= iz1; iz++) {
+          const bucket = this.cells.get(ix + ',' + iz);
+          if (!bucket) continue;
+          for (let i = 0; i < bucket.length; i++) {
+            const v = bucket[i];
+            if (v.__mpQStamp === stamp) continue;
+            v.__mpQStamp = stamp;
+            if (layer && v.layer !== layer) continue;
+            const o = v.obb;
+            if (o.maxX < minX || o.minX > maxX || o.maxZ < minZ || o.minZ > maxZ) continue;
+            if (fn(v) === false) return false;
+          }
+        }
+      }
+      return true;
+    }
+
     queryOBB(obb, layers, pad, ignoreId) {
       const p = pad || 0;
       const cs = this.cellSize;
       const ix0 = Math.floor((obb.minX - p) / cs), ix1 = Math.floor((obb.maxX + p) / cs);
       const iz0 = Math.floor((obb.minZ - p) / cs), iz1 = Math.floor((obb.maxZ + p) / cs);
-      const seen = new Set();
+      this._qStamp = (this._qStamp + 1) | 0;
+      if (this._qStamp <= 0) this._qStamp = 1;
+      const stamp = this._qStamp;
       const hits = [];
       for (let ix = ix0; ix <= ix1; ix++) {
         for (let iz = iz0; iz <= iz1; iz++) {
@@ -307,8 +366,8 @@
           if (!bucket) continue;
           for (let i = 0; i < bucket.length; i++) {
             const v = bucket[i];
-            if (seen.has(v)) continue;
-            seen.add(v);
+            if (v.__mpQStamp === stamp) continue;
+            v.__mpQStamp = stamp;
             if (ignoreId && v.id === ignoreId) continue;
             if (layers && layers.indexOf(v.layer) === -1) continue;
             if (obbOverlaps3D(obb, v.obb, p)) hits.push(v);
@@ -323,7 +382,9 @@
       const cs = this.cellSize;
       const ix0 = Math.floor((x - p) / cs), ix1 = Math.floor((x + p) / cs);
       const iz0 = Math.floor((z - p) / cs), iz1 = Math.floor((z + p) / cs);
-      const seen = new Set();
+      this._qStamp = (this._qStamp + 1) | 0;
+      if (this._qStamp <= 0) this._qStamp = 1;
+      const stamp = this._qStamp;
       const hits = [];
       for (let ix = ix0; ix <= ix1; ix++) {
         for (let iz = iz0; iz <= iz1; iz++) {
@@ -331,8 +392,8 @@
           if (!bucket) continue;
           for (let i = 0; i < bucket.length; i++) {
             const v = bucket[i];
-            if (seen.has(v)) continue;
-            seen.add(v);
+            if (v.__mpQStamp === stamp) continue;
+            v.__mpQStamp = stamp;
             if (layers && layers.indexOf(v.layer) === -1) continue;
             if (pointInOBB(x, z, v.obb, p)) hits.push(v);
           }

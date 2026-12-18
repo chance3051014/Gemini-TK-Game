@@ -50,6 +50,7 @@ function charGLBLoad(url) {
   if (_gltfPending.has(url)) return _gltfPending.get(url);
   if (_gltfFailed.has(url)) return Promise.reject(new Error('GLB previously failed: ' + url));
   if (!_gltfLoader) {
+    _gltfFailed.add(url);
     console.warn('[chars] GLTFLoader unavailable — characters stay primitive');
     return Promise.reject(new Error('GLTFLoader unavailable'));
   }
@@ -87,9 +88,7 @@ function preloadCharacters() {
     warmupLoadedCharacters([...seen]);
   });
 }
-if (!(typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE)) {
-  preloadCharacters();
-}
+preloadCharacters();
 
 // Upload textures for loaded models and run ONE batched compile while still
 // on the title screen. Never run full-scene renderer.compile(scene, camera)
@@ -321,6 +320,292 @@ const CHAR_CLIP_ALIAS = {
   rogue_hooded:  { attack: 'walk' },
 };
 
+// ---------- velocity-driven humanoid locomotion engine ----------
+// Shared across enemy troops (enemies.js), sidewalk strollers / townsfolk
+// (settlement.js), and intro walkers (intro.js). Eliminates fixed-timer
+// frantic shuffling, standing leg jitter, and threshold chattering by:
+//   1. Clamping delta time (LOCO_CFG.dtMax) against GC/tab-switch spikes
+//   2. Filtering measured horizontal displacement speed (removes 60Hz/120Hz
+//      Cannon substep 0x/2x velocity ripple and wall-grinding false runs)
+//   3. Enforcing Schmitt-trigger hysteresis between idle, relaxed long-stride
+//      walk (patrol), and sprint/run (pursuit)
+//   4. Advancing stride phase strictly from ground speed / stride length
+//   5. Exponentially lerping every limb joint and heading yaw
+const LOCO_CFG = {
+  dtMax: 0.05,          // max clamped dt (s) for animation & phase integration
+  walkEnter: 0.30,      // m/s: idle -> walk
+  walkExit:  0.16,      // m/s: walk -> idle (hysteresis)
+  runEnter:  2.65,      // m/s: walk -> run  (above patrol speeds ~1.55–2.2 m/s)
+  runExit:   2.25,      // m/s: run  -> walk (hysteresis)
+  walkCycleDist: 1.95,  // m per full 2-step relaxed patrol walk cycle (~0.975 m/step)
+  runCycleDist:  2.75,  // m per full 2-step pursuit sprint cycle (~1.375 m/step)
+  walkRefSpd: 2.15,     // m/s at which GLB walk clip plays at 1.0x
+  runRefSpd:  3.55,     // m/s at which GLB run clip plays at 1.0x
+  velSmoothHz:  8.5,    // low-pass smoothing rate on horizontal ground speed
+  gaitBlendHz:  6.5,    // smooth idle/walk/run kinematic weight blending
+  jointLerpHz: 11.5,    // smooth exponential lerp for leg/arm/knee/elbow/torso joints
+  yawLerpHz:    9.0,    // smooth angular damping for heading yaw
+};
+
+function locoClampDt(dt) {
+  if (!Number.isFinite(dt) || dt <= 0) return 1 / 60;
+  return dt > LOCO_CFG.dtMax ? LOCO_CFG.dtMax : dt;
+}
+
+function locoLerpYaw(cur, target, dt, rateHz) {
+  if (!Number.isFinite(target)) return Number.isFinite(cur) ? cur : 0;
+  const c = Number.isFinite(cur) ? cur : target;
+  const h = locoClampDt(dt);
+  let diff = target - c;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  const a = 1 - Math.exp(-(rateHz || LOCO_CFG.yawLerpHz) * h);
+  return c + diff * a;
+}
+
+function locoCreateState(x, z, seed) {
+  const ph = Number.isFinite(seed) ? seed : Math.random() * Math.PI * 2;
+  return {
+    prevX: Number.isFinite(x) ? x : null,
+    prevZ: Number.isFinite(z) ? z : null,
+    rawSpd: 0,
+    smoothSpd: 0,
+    fwdDot: 1,
+    rightDot: 0,
+    moveDir: 'forward', // 'forward' | 'backward' | 'strafe'
+    state: 'idle', // 'idle' | 'walk' | 'run'
+    walkWeight: 0,
+    runWeight: 0,
+    phase: ph % (Math.PI * 2),
+    idleT: ph,
+    legL: 0, legR: 0,
+    legLZ: 0, legRZ: 0,
+    kneeL: 0, kneeR: 0,
+    armL: 0, armR: 0,
+    elbowL: 0, elbowR: 0,
+    torsoX: 0, torsoZ: 0,
+    headX: 0, headZ: 0,
+    bobY: 0,
+  };
+}
+
+function locoResetState(loco, x, z, armRRest) {
+  if (!loco) return;
+  loco.prevX = Number.isFinite(x) ? x : null;
+  loco.prevZ = Number.isFinite(z) ? z : null;
+  loco.rawSpd = 0;
+  loco.smoothSpd = 0;
+  loco.fwdDot = 1;
+  loco.rightDot = 0;
+  loco.moveDir = 'forward';
+  loco.state = 'idle';
+  loco.walkWeight = 0;
+  loco.runWeight = 0;
+  loco.legL = 0; loco.legR = 0;
+  loco.legLZ = 0; loco.legRZ = 0;
+  loco.kneeL = 0; loco.kneeR = 0;
+  loco.armL = 0; loco.armR = armRRest || 0;
+  loco.elbowL = 0; loco.elbowR = 0;
+  loco.torsoX = 0; loco.torsoZ = 0;
+  loco.headX = 0; loco.headZ = 0;
+  loco.bobY = 0;
+}
+
+// Advance velocity-driven locomotion state from actual horizontal world position (x, z).
+// opts: { grounded, forceIdle, noRun, strideScale, maxSpd, walkEnter, walkExit, runEnter, runExit, facingYaw }
+function locoStep(loco, x, z, dt, opts) {
+  if (!loco) return null;
+  const h = locoClampDt(dt);
+  const grounded = !(opts && opts.grounded === false);
+  const maxSpd = (opts && opts.maxSpd) || 8.0;
+
+  let instSpd = 0;
+  let stepDx = 0;
+  let stepDz = 0;
+  let stepDist = 0;
+  if (loco.prevX !== null && Number.isFinite(x) && Number.isFinite(z)) {
+    stepDx = x - loco.prevX;
+    stepDz = z - loco.prevZ;
+    stepDist = Math.hypot(stepDx, stepDz);
+    // Reject single-frame teleports (> 1.5m in one clamped frame) so respawns never spike speed
+    if (grounded && stepDist < 1.5) {
+      instSpd = Math.min(maxSpd, stepDist / h);
+    }
+  }
+  if (Number.isFinite(x)) loco.prevX = x;
+  if (Number.isFinite(z)) loco.prevZ = z;
+  loco.rawSpd = instSpd;
+
+  // Exponential low-pass filter eliminates 60Hz/120Hz physics substep ripple
+  const vRate = grounded ? LOCO_CFG.velSmoothHz : 14.0;
+  const vAlpha = 1 - Math.exp(-vRate * h);
+  loco.smoothSpd += (instSpd - loco.smoothSpd) * vAlpha;
+  if (loco.smoothSpd < 0.005 && instSpd === 0) loco.smoothSpd = 0;
+
+  // Dot product between horizontal facing vector (+Z rotated by yaw) and actual movement velocity
+  let targetFwd = 1;
+  let targetRight = 0;
+  const hasYaw = opts && Number.isFinite(opts.facingYaw);
+  if (grounded && hasYaw && stepDist > 1e-4 && stepDist < 1.5 && instSpd > 0.08) {
+    const yaw = opts.facingYaw;
+    const fx = Math.sin(yaw), fz = Math.cos(yaw);
+    const rx = Math.cos(yaw), rz = -Math.sin(yaw);
+    const vx = stepDx / stepDist, vz = stepDz / stepDist;
+    targetFwd = Math.max(-1, Math.min(1, vx * fx + vz * fz));
+    targetRight = Math.max(-1, Math.min(1, vx * rx + vz * rz));
+  }
+  const dAlpha = 1 - Math.exp(-10.5 * h);
+  loco.fwdDot = (Number.isFinite(loco.fwdDot) ? loco.fwdDot : 1) + (targetFwd - (Number.isFinite(loco.fwdDot) ? loco.fwdDot : 1)) * dAlpha;
+  loco.rightDot = (Number.isFinite(loco.rightDot) ? loco.rightDot : 0) + (targetRight - (Number.isFinite(loco.rightDot) ? loco.rightDot : 0)) * dAlpha;
+  if (loco.fwdDot < -0.20) loco.moveDir = 'backward';
+  else if (Math.abs(loco.rightDot) > Math.abs(loco.fwdDot) + 0.15 && Math.abs(loco.rightDot) > 0.35) loco.moveDir = 'strafe';
+  else loco.moveDir = 'forward';
+
+  // Schmitt-trigger hysteresis between idle, relaxed walk, and sprint/run.
+  // Never allow forward sprint ('run') when backpedaling or pure lateral strafing!
+  const v = loco.smoothSpd;
+  const walkEnter = (opts && opts.walkEnter) || LOCO_CFG.walkEnter;
+  const walkExit  = (opts && opts.walkExit)  || LOCO_CFG.walkExit;
+  const runEnter  = (opts && opts.runEnter)  || LOCO_CFG.runEnter;
+  const runExit   = (opts && opts.runExit)   || LOCO_CFG.runExit;
+  const allowRun  = !(opts && opts.noRun) && loco.fwdDot >= 0.25;
+
+  let st = loco.state || 'idle';
+  if (!grounded || (opts && opts.forceIdle)) {
+    st = 'idle';
+  } else if (st === 'idle') {
+    if (allowRun && v >= runEnter) st = 'run';
+    else if (v >= walkEnter) st = 'walk';
+  } else if (st === 'walk') {
+    if (v <= walkExit) st = 'idle';
+    else if (allowRun && v >= runEnter) st = 'run';
+  } else if (st === 'run') {
+    if (v <= walkExit) st = 'idle';
+    else if (!allowRun || v <= runExit) st = 'walk';
+  }
+  loco.state = st;
+
+  // Smooth kinematic envelope weights (no abrupt pose snaps on start/stop/sprint)
+  const bAlpha = 1 - Math.exp(-LOCO_CFG.gaitBlendHz * h);
+  const wantMove = st === 'idle' ? 0
+    : Math.min(1, Math.max(0.32, (v - walkExit) / Math.max(0.35, 1.35 - walkExit)));
+  const wantRun = st === 'run' ? 1 : 0;
+  loco.walkWeight += (wantMove - loco.walkWeight) * bAlpha;
+  loco.runWeight  += (wantRun - loco.runWeight) * bAlpha;
+  if (loco.walkWeight < 0.002 && wantMove === 0) loco.walkWeight = 0;
+  if (loco.runWeight < 0.002 && wantRun === 0) loco.runWeight = 0;
+
+  // Advance stride phase strictly proportional to horizontal ground distance travelled,
+  // reversing smoothly when backpedaling (fwdDot < -0.15) so legs never run forward while moving backward.
+  const strideScale = (opts && opts.strideScale) || 1.0;
+  const cycleDist = (LOCO_CFG.walkCycleDist + (LOCO_CFG.runCycleDist - LOCO_CFG.walkCycleDist) * loco.runWeight) * strideScale;
+  if (grounded && v > 0.04 && loco.walkWeight > 0.01) {
+    const rawDPhase = (v * h / Math.max(0.5, cycleDist)) * Math.PI * 2;
+    const phaseSign = loco.fwdDot < -0.15
+      ? -Math.max(0.45, Math.min(1, -loco.fwdDot))
+      : (Math.abs(loco.fwdDot) < 0.25 && Math.abs(loco.rightDot) > 0.35 ? 0.72 : 1.0);
+    const tau = Math.PI * 2;
+    loco.phase = (((loco.phase + rawDPhase * phaseSign) % tau) + tau) % tau;
+  }
+  loco.idleT += h;
+  return loco;
+}
+
+// Apply smoothed velocity-driven stride & idle pose onto a humanoid rig's joints.
+// opts: { legSign, legAmpScale, armAmpScale, rightArmRest, skipRightArm, skipUpper, bobScale }
+function locoApplyRig(loco, rig, dt, opts) {
+  if (!loco || !rig) return;
+  const h = locoClampDt(dt);
+  const jAlpha = 1 - Math.exp(-LOCO_CFG.jointLerpHz * h);
+  const legSign = (opts && opts.legSign != null) ? opts.legSign : 1;
+  const legScale = (opts && opts.legAmpScale != null) ? opts.legAmpScale : 1;
+  const armScale = (opts && opts.armAmpScale != null) ? opts.armAmpScale : 1;
+  const armRRest = (opts && opts.rightArmRest != null) ? opts.rightArmRest : 0;
+  const bobScale = (opts && opts.bobScale != null) ? opts.bobScale : 1;
+
+  const wMove = loco.walkWeight;
+  const wRun = loco.runWeight;
+  const ph = loco.phase;
+  const sw = Math.sin(ph);
+  const fwdDot = Number.isFinite(loco.fwdDot) ? loco.fwdDot : 1;
+  const rightDot = Number.isFinite(loco.rightDot) ? loco.rightDot : 0;
+  const isBack = fwdDot < -0.15;
+  const latMag = Math.min(1, Math.abs(rightDot));
+  const fwdMag = Math.min(1, Math.abs(fwdDot));
+
+  // Directional stride scaling: shorter controlled step when backpedaling,
+  // attenuated forward pitch + lateral abduction when sidestepping/strafing.
+  const pitchBlend = isBack ? (0.68 + 0.16 * fwdMag) : Math.max(0.32, fwdMag + 0.25 * (1 - latMag));
+  const legAmp = (0.56 + 0.30 * wRun) * wMove * legScale * pitchBlend;
+  const armAmp = (0.36 + 0.34 * wRun) * wMove * armScale * (isBack ? 0.65 : Math.max(0.45, pitchBlend));
+  const idleW = 1 - wMove;
+  const idleBreathe = Math.sin(loco.idleT * 1.55) * 0.032 * idleW;
+
+  const tLegL = legSign * sw * legAmp;
+  const tLegR = -legSign * sw * legAmp;
+  // Lateral strafe leg swing when sidestepping relative to facing direction
+  const strafeLegAmp = latMag * 0.24 * wMove * legScale;
+  const tLegLZ = sw * strafeLegAmp;
+  const tLegRZ = -sw * strafeLegAmp;
+  // Trailing-leg knee flexion peaks during swing-through, relaxes cleanly to ~0 at idle
+  const kPhaseL = legSign > 0 ? (ph - 0.85) : (-ph - 0.85);
+  const kPhaseR = legSign > 0 ? (-ph - 0.85) : (ph - 0.85);
+  const kneeAmp = (0.46 + 0.32 * wRun) * wMove * (isBack ? 0.72 : 1.0);
+  const tKneeL = (0.04 + Math.max(0, Math.sin(kPhaseL)) * kneeAmp) * wMove;
+  const tKneeR = (0.04 + Math.max(0, Math.sin(kPhaseR)) * kneeAmp) * wMove;
+
+  // Arms swing opposite to legs; at idle, subtle calm breathing sway (zero leg movement)
+  const tArmL = -legSign * sw * armAmp + idleBreathe;
+  const tArmR = legSign * sw * armAmp + armRRest - idleBreathe;
+  const elbBase = (0.18 + 0.36 * wRun) * wMove;
+  const elbDyn = (0.14 + 0.22 * wRun) * wMove;
+  const tElbowL = -(elbBase + Math.max(0, -legSign * sw) * elbDyn);
+  const tElbowR = -(elbBase + Math.max(0, legSign * sw) * elbDyn);
+
+  const tTorsoX = (isBack ? -0.045 : (0.045 + 0.115 * wRun) * Math.max(0.25, fwdDot)) * wMove;
+  const tTorsoZ = Math.sin(loco.idleT * 0.65) * 0.018 * idleW + sw * 0.025 * wMove - rightDot * 0.055 * wMove;
+  const tHeadX = (-0.03 - 0.06 * wRun) * wMove + Math.sin(loco.idleT * 0.48) * 0.028 * idleW;
+  const tHeadZ = Math.sin(loco.idleT * 0.72) * 0.042 * idleW;
+  const tBobY = Math.abs(sw) * (0.024 + 0.024 * wRun) * wMove * bobScale;
+
+  // Smooth exponential lerp on every joint (eliminates snapping & micro-jitter)
+  loco.legL   += (tLegL   - loco.legL)   * jAlpha;
+  loco.legR   += (tLegR   - loco.legR)   * jAlpha;
+  loco.legLZ  = (loco.legLZ || 0) + (tLegLZ - (loco.legLZ || 0)) * jAlpha;
+  loco.legRZ  = (loco.legRZ || 0) + (tLegRZ - (loco.legRZ || 0)) * jAlpha;
+  loco.kneeL  += (tKneeL  - loco.kneeL)  * jAlpha;
+  loco.kneeR  += (tKneeR  - loco.kneeR)  * jAlpha;
+  loco.armL   += (tArmL   - loco.armL)   * jAlpha;
+  loco.armR   += (tArmR   - loco.armR)   * jAlpha;
+  loco.elbowL += (tElbowL - loco.elbowL) * jAlpha;
+  loco.elbowR += (tElbowR - loco.elbowR) * jAlpha;
+  loco.torsoX += (tTorsoX - loco.torsoX) * jAlpha;
+  loco.torsoZ += (tTorsoZ - loco.torsoZ) * jAlpha;
+  loco.headX  += (tHeadX  - loco.headX)  * jAlpha;
+  loco.headZ  += (tHeadZ  - loco.headZ)  * jAlpha;
+  loco.bobY   += (tBobY   - loco.bobY)   * jAlpha;
+
+  if (rig.legL) { rig.legL.rotation.x = loco.legL; rig.legL.rotation.z = loco.legLZ; }
+  if (rig.legR) { rig.legR.rotation.x = loco.legR; rig.legR.rotation.z = loco.legRZ; }
+  if (rig.kneeL) rig.kneeL.rotation.x = loco.kneeL;
+  if (rig.kneeR) rig.kneeR.rotation.x = loco.kneeR;
+  if (!opts || !opts.skipUpper) {
+    if (rig.armL) rig.armL.rotation.x = loco.armL;
+    if (rig.armR && !(opts && opts.skipRightArm)) rig.armR.rotation.x = loco.armR;
+    if (rig.elbowL) rig.elbowL.rotation.x = loco.elbowL;
+    if (rig.elbowR && !(opts && opts.skipRightArm)) rig.elbowR.rotation.x = loco.elbowR;
+    if (rig.torso) {
+      rig.torso.rotation.x = loco.torsoX;
+      rig.torso.rotation.z = loco.torsoZ;
+      rig.torso.scale.y = 1 + Math.sin(loco.idleT * 1.9) * 0.010 * idleW;
+    }
+    if (rig.headG) {
+      rig.headG.rotation.x = loco.headX;
+      rig.headG.rotation.z = loco.headZ;
+    }
+  }
+}
+
 function charGLBSetAnim(c, want, fade) {
   if (!c) return null;
   const alias = c.alias && c.alias[want];
@@ -342,9 +627,11 @@ function charGLBSetAnim(c, want, fade) {
   const fDur = fade != null ? fade
     : (want === 'hit' || want === 'shoot' || want === 'attack') ? 0.10
     : (want === 'death') ? 0.14
-    : 0.24;
+    : 0.28;
+  const prevState = c._wantState;
+  const prev = c.current;
   c._wantState = want;
-  if (c.current === act) {
+  if (prev === act) {
     if (once && !act.isRunning()) act.reset().play();
     if (!c._speedDriven) act.timeScale = ts;
     return act;
@@ -352,25 +639,51 @@ function charGLBSetAnim(c, want, fade) {
   act.setLoop(once ? THREE.LoopOnce : THREE.LoopRepeat, once ? 1 : Infinity);
   act.clampWhenFinished = once;
   act.timeScale = ts;
-  if (c.current) c.current.fadeOut(fDur);
-  act.reset().fadeIn(fDur).play();
+  // Phase-matched walk <-> run crossfade prevents mid-stride foot popping
+  const isLocoSwap = (prevState === 'walk' && want === 'run') || (prevState === 'run' && want === 'walk');
+  if (prev) prev.fadeOut(fDur);
+  act.reset();
+  if (isLocoSwap && prev) {
+    const prevClip = prev.getClip && prev.getClip();
+    const nextClip = act.getClip && act.getClip();
+    if (prevClip && nextClip && prevClip.duration > 0.01 && nextClip.duration > 0.01) {
+      const norm = (((prev.time % prevClip.duration) + prevClip.duration) % prevClip.duration) / prevClip.duration;
+      act.time = norm * nextClip.duration;
+    }
+  }
+  act.fadeIn(fDur).play();
   c.current = act;
   return act;
 }
 
-// Speed-matched locomotion: scales walk/run clip playback rate to actual
-// world ground speed so feet plant cleanly without ice-skating.
-function charGLBSetSpeed(c, want, speed, dt) {
+// Speed-matched directional locomotion: scales walk/run clip playback rate to actual
+// horizontal ground speed and reverses walk playback cleanly when backpedaling (fwdDot < -0.15)
+// so GLB characters never play a forward run cycle while moving backwards.
+function charGLBSetSpeed(c, want, speed, dt, fwdDot, rightDot) {
   if (!c || !c.current) return;
   const alias = c.alias && c.alias[want];
   if (alias) { c._speedDriven = false; return; }
   if (want === 'walk' || want === 'run') {
-    const refSpd = want === 'run' ? 4.2 : 1.75;
-    const minTs = want === 'run' ? 0.72 : 0.55;
-    const maxTs = want === 'run' ? 1.50 : 1.55;
-    const target = Math.max(minTs, Math.min(maxTs, (speed || refSpd) / refSpd));
-    const cur = c.current.timeScale || 1;
-    c.current.timeScale = cur + (target - cur) * Math.min(1, (dt || 0.016) * 10);
+    const h = locoClampDt(dt);
+    const fd = Number.isFinite(fwdDot) ? fwdDot : 1;
+    const rd = Number.isFinite(rightDot) ? rightDot : 0;
+    const isBack = fd < -0.15;
+    const isStrafe = !isBack && Math.abs(fd) < 0.35 && Math.abs(rd) > 0.40;
+    const refSpd = (want === 'run' && !isBack) ? LOCO_CFG.runRefSpd : LOCO_CFG.walkRefSpd;
+    const minTs = (want === 'run' && !isBack) ? 0.78 : 0.48;
+    const maxTs = isBack ? 0.98 : isStrafe ? 0.85 : (want === 'run' ? 1.35 : 1.22);
+    const spd = Number.isFinite(speed) ? Math.max(0, speed) : refSpd;
+    let target = Math.max(minTs, Math.min(maxTs, spd / refSpd));
+    if (isBack) {
+      target = -target;
+      const clip = c.current.getClip && c.current.getClip();
+      if (clip && clip.duration > 0.01 && c.current.time <= 0.002) {
+        c.current.time = clip.duration - 0.002;
+      }
+    }
+    const cur = Number.isFinite(c.current.timeScale) ? c.current.timeScale : (isBack ? -0.7 : 1);
+    const alpha = 1 - Math.exp(-8.5 * h);
+    c.current.timeScale = cur + (target - cur) * alpha;
     c._speedDriven = true;
   } else {
     c._speedDriven = false;
@@ -378,7 +691,7 @@ function charGLBSetSpeed(c, want, speed, dt) {
 }
 
 function charGLBUpdate(c, dt) {
-  if (c && c.mixer) c.mixer.update(dt);
+  if (c && c.mixer) c.mixer.update(locoClampDt(dt));
 }
 
 // Lazy cache of common humanoid bones for procedural secondary motion
@@ -490,21 +803,30 @@ function charGLBApplyFlinch(c, dt, fwdObj) {
   if (b.head) charGLBBoneRot(b.head, _lkRight, -f * 0.35);
 }
 
-// Organic mid-air struggle when seized or pinned by Telekinesis
+// Damped mid-air struggle when seized or pinned by Telekinesis — constrained within
+// anatomical limb angles with low-frequency sway instead of wild un-damped flailing.
 function charGLBTkFlail(c, dt, time) {
   const b = _charMotionBones(c);
   if (!b) return;
-  const t = (time || 0) * 9.5 + (c._flailSeed || (c._flailSeed = Math.random() * 10));
-  const s1 = Math.sin(t), s2 = Math.cos(t * 1.27), s3 = Math.sin(t * 0.73);
-  if (b.chest) { b.chest.rotation.z += s3 * 0.16; b.chest.rotation.x += s2 * 0.14; }
-  if (b.uaL) { b.uaL.rotation.x += -0.65 + s1 * 0.45; b.uaL.rotation.z += -0.35 + s2 * 0.25; }
-  if (b.uaR) { b.uaR.rotation.x += -0.65 - s1 * 0.45; b.uaR.rotation.z +=  0.35 - s2 * 0.25; }
-  if (b.faL) b.faL.rotation.x += -0.45 + s2 * 0.3;
-  if (b.faR) b.faR.rotation.x += -0.45 - s2 * 0.3;
-  if (b.ulL) b.ulL.rotation.x += 0.28 + s2 * 0.42;
-  if (b.ulR) b.ulR.rotation.x += 0.28 - s2 * 0.42;
-  if (b.llL) b.llL.rotation.x += 0.45 + Math.max(0, -s2) * 0.45;
-  if (b.llR) b.llR.rotation.x += 0.45 + Math.max(0,  s2) * 0.45;
+  const h = locoClampDt(dt);
+  const t = (time || 0) * 4.2 + (c._flailSeed || (c._flailSeed = Math.random() * 10));
+  const s1 = Math.sin(t), s2 = Math.cos(t * 1.13), s3 = Math.sin(t * 0.68);
+  const k = 1 - Math.exp(-7.5 * h);
+  c._fChestZ = (c._fChestZ || 0) + (s3 * 0.10 - (c._fChestZ || 0)) * k;
+  c._fChestX = (c._fChestX || 0) + (s2 * 0.08 - (c._fChestX || 0)) * k;
+  c._fArmL = (c._fArmL || 0) + ((-0.42 + s1 * 0.24) - (c._fArmL || 0)) * k;
+  c._fArmR = (c._fArmR || 0) + ((-0.42 - s1 * 0.24) - (c._fArmR || 0)) * k;
+  c._fLegL = (c._fLegL || 0) + ((0.18 + s2 * 0.22) - (c._fLegL || 0)) * k;
+  c._fLegR = (c._fLegR || 0) + ((0.18 - s2 * 0.22) - (c._fLegR || 0)) * k;
+  if (b.chest) { b.chest.rotation.z += c._fChestZ; b.chest.rotation.x += c._fChestX; }
+  if (b.uaL) { b.uaL.rotation.x += c._fArmL; b.uaL.rotation.z += -0.22 + s2 * 0.10; }
+  if (b.uaR) { b.uaR.rotation.x += c._fArmR; b.uaR.rotation.z +=  0.22 - s2 * 0.10; }
+  if (b.faL) b.faL.rotation.x += -0.32 + s2 * 0.14;
+  if (b.faR) b.faR.rotation.x += -0.32 - s2 * 0.14;
+  if (b.ulL) b.ulL.rotation.x += c._fLegL;
+  if (b.ulR) b.ulR.rotation.x += c._fLegR;
+  if (b.llL) b.llL.rotation.x += 0.28 + Math.max(0, -s2) * 0.22;
+  if (b.llR) b.llR.rotation.x += 0.28 + Math.max(0,  s2) * 0.22;
 }
 
 // Additive world-space yaw (about +Y) layered onto a bone's local
@@ -616,6 +938,7 @@ function charGLBAimPose(c, dt, target, fwdObj) {
 // Re-solve the weapon's local rotation each frame so its +Z (barrel) stays
 // level with the character's facing and +Y stays up; the bone still owns
 // position, so the weapon rides the hand while aiming like a shouldered arm.
+const _wpQ2 = new THREE.Quaternion();
 function charGLBAimWeapon(c, weaponGroup, fwdObj) {
   if (!c || !weaponGroup || !fwdObj || !weaponGroup.parent) return;
   fwdObj.updateWorldMatrix(true, false);
@@ -626,10 +949,10 @@ function charGLBAimWeapon(c, weaponGroup, fwdObj) {
   _wpY.set(0, 1, 0);
   _wpX.crossVectors(_wpY, _wpZ).normalize();
   _wpM.makeBasis(_wpX, _wpY, _wpZ);
-  const dq = new THREE.Quaternion().setFromRotationMatrix(_wpM);
+  _wpQ2.setFromRotationMatrix(_wpM);
   const par = weaponGroup.parent;
   par.updateWorldMatrix(true, false);
-  par.getWorldQuaternion(_wpQ).invert().multiply(dq);
+  par.getWorldQuaternion(_wpQ).invert().multiply(_wpQ2);
   weaponGroup.quaternion.copy(_wpQ);
 }
 
@@ -676,7 +999,6 @@ function charGLBSupportArm(c, weaponGroup, fwdObj, active, dt) {
   // Wrist pulled back 2cm so the palm wraps the forend.
   _ikT.set(0, -0.02, 0.10);
   weaponGroup.localToWorld(_ikT);
-  const _ikRaw = _ikT.clone();
   _ikB.set(0, 0, 1).applyQuaternion(weaponGroup.getWorldQuaternion(_ikQ));
   _ikT.addScaledVector(_ikB, -0.02);
   B.ua.getWorldPosition(_ikS);
@@ -773,9 +1095,6 @@ function charGLBSupportArm(c, weaponGroup, fwdObj, active, dt) {
       B.sh.getWorldPosition(_ikW);
       if (_ikW.distanceTo(_ikT) < 0.008) break;
     }
-  }
-  if (typeof window !== 'undefined') {
-    c._ikDbg = { S: _ikS.clone(), E: _ikE.clone(), T: _ikT.clone(), raw: _ikRaw, L1, L2, D };
   }
 }
 

@@ -16,6 +16,8 @@ function init() {
   if (typeof buildMasterPlanCity === 'function') buildMasterPlanCity();
   initLighting();
   initEnvironment();
+  if (typeof initEnemies === 'function') initEnemies();
+  if (typeof initEnforcerVehicles === 'function') initEnforcerVehicles();
   initPlayer();
   initTK();
   initInventory();
@@ -43,10 +45,16 @@ const clock = new THREE.Clock();
 // during active play so every real playtest hitch can be inspected afterward.
 const TK_PROF_SESSION = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
 let TK_PROF = (typeof location !== 'undefined' && location.search.indexOf('prof') >= 0) ? {} : null;
-const TK_PROF_REMOTE = true; // always record hitches + 5s session summaries to prof_log.jsonl
+const TK_PROF_REMOTE = !!TK_PROF; // only stream telemetry & 5s memory walks when ?prof is enabled
 let TK_FRAME_MAX = 0;        // worst single-frame ms (gap or work) in current 1s window
 let TK_FRAME_WORK_MAX = 0;   // worst inside-rAF work ms in current 1s window
 let TK_HITCH_PEAK = null;    // worst single-frame hitch snapshot awaiting HUD display
+
+let _hitStopT = 0;
+function triggerHitStop(dur) {
+  if (!Number.isFinite(dur) || dur <= 0) return;
+  _hitStopT = Math.min(0.075, Math.max(_hitStopT, dur));
+}
 
 // Rolling 5-second session summary accumulator (zero extra perf.now() calls)
 const TK_SUM = {
@@ -437,7 +445,7 @@ function profEndFrame(active, time, dt) {
       sid: TK_PROF_SESSION,
       t: Date.now(),
       up: +time.toFixed(1),
-      gfx: typeof GFX_QUALITY !== 'undefined' ? GFX_QUALITY : 'medium',
+      gfx: typeof gfxTierName === 'function' ? gfxTierName() : 'medium',
       ms: +effectiveMs.toFixed(1),
       work: +workMs.toFixed(1),
       gap: +gapMs.toFixed(1),
@@ -449,7 +457,7 @@ function profEndFrame(active, time, dt) {
     };
     if (asyncSnap) rec.async = asyncSnap;
     if (rm) rec.mem = { g: rm.geometries, t: rm.textures };
-    if (effectiveMs >= 200) {
+    if (effectiveMs >= 200 && (TK_PROF || TK_PROF_REMOTE)) {
       const ms = sampleMemoryStats(false);
       if (ms.ram) rec.ram = ms.ram;
       if (ms.vram) rec.vram = { totalMB: ms.vram.totalMB, texMB: ms.vram.texMB, geoMB: ms.vram.geoMB, rtMB: ms.vram.rtMB, dupTex: ms.vram.dupTex };
@@ -460,8 +468,8 @@ function profEndFrame(active, time, dt) {
     profQueueSend(rec, effectiveMs >= 150);
   }
 
-  // Emit a compact 5-second rolling session summary during active play
-  if (now - TK_SUM.start >= 5000 && TK_SUM.frames > 0) {
+  // Emit a compact 5-second rolling session summary when profiler/telemetry is active
+  if ((TK_PROF || TK_PROF_REMOTE) && now - TK_SUM.start >= 5000 && TK_SUM.frames > 0) {
     const durS = (now - TK_SUM.start) / 1000;
     const ri = (typeof renderer !== 'undefined' && renderer && renderer.info) ? renderer.info.render : null;
     const rm = (typeof renderer !== 'undefined' && renderer && renderer.info) ? renderer.info.memory : null;
@@ -476,7 +484,7 @@ function profEndFrame(active, time, dt) {
       sid: TK_PROF_SESSION,
       t: Date.now(),
       up: +time.toFixed(1),
-      gfx: typeof GFX_QUALITY !== 'undefined' ? GFX_QUALITY : 'medium',
+      gfx: typeof gfxTierName === 'function' ? gfxTierName() : 'medium',
       fps: Math.round(TK_SUM.frames / durS),
       maxGap: +TK_SUM.maxGap.toFixed(1),
       maxWork: +TK_SUM.maxWork.toFixed(1),
@@ -511,14 +519,19 @@ function profEndFrame(active, time, dt) {
 
 function loop() {
   requestAnimationFrame(loop);
-  const dt = Math.min(clock.getDelta(), 0.05);
+  const rawDt = Math.min(clock.getDelta(), 0.05);
   const time = clock.elapsedTime;
+  let dt = rawDt;
 
   _frameStart = _profT = performance.now();
   _inFrame = true;
   _resetFrameBuf();
   const active = uiStartedFlag() && !isPaused();
   if (active) {
+    if (_hitStopT > 0) {
+      _hitStopT = Math.max(0, _hitStopT - rawDt);
+      dt = rawDt * 0.06;
+    }
     updatePlayer(dt, time);
     profMark('player');
     updateTK(dt, time);
@@ -542,6 +555,7 @@ function loop() {
     updateEnemies(dt, time, player.pos);
     profMark('enemies');
     if (typeof updateAxes === 'function') updateAxes(dt);
+    if (typeof carsUpdate === 'function' && typeof cars !== 'undefined' && cars.length) carsUpdate(dt, time);
     updateCamps(dt);
     if (typeof updateIceGiants === 'function') updateIceGiants(dt, time, player.pos);
     updateEnvironment(dt, time);
@@ -557,12 +571,12 @@ function loop() {
     if (typeof updateBrutalistUtilityPoles === 'function') updateBrutalistUtilityPoles(dt, time);
     if (typeof updatePhCulling === 'function') updatePhCulling(player.pos.x, player.pos.z, dt);
     profMark('lightProps');
-    updateFX(dt);
-    updateDamageNumbers(dt);
+    updateFX(rawDt);
+    updateDamageNumbers(rawDt);
     if (typeof audioUpdateAmbience === 'function') {
       const heldMass = (typeof tk !== 'undefined' && tk.held && tk.held.rec) ? (tk.held.rec.mass || 20) : 0;
       const rainF = (typeof weather !== 'undefined' && weather) ? (weather.rainF || 0) : 0;
-      audioUpdateAmbience(dt, rainF, Math.hypot(player.vel.x, player.vel.z), !!player.hover, heldMass);
+      audioUpdateAmbience(rawDt, rainF, Math.hypot(player.vel.x, player.vel.z), !!player.hover, heldMass);
     }
     profMark('fx');
   } else if (typeof audioUpdateAmbience === 'function') {
@@ -605,7 +619,14 @@ function resetWorld() {
   if (typeof purgeAllWorldMeshes === 'function') purgeAllWorldMeshes();
   if (typeof MASTER_PLANNER !== 'undefined') MASTER_PLANNER.evaluateGlobalPlan({ force: true });
   if (typeof buildMasterPlanCity === 'function') buildMasterPlanCity();
+  if (typeof resetEnemies === 'function') resetEnemies();
+  if (typeof resetEnforcerVehicles === 'function') resetEnforcerVehicles();
+  if (typeof sentryStandDown === 'function') sentryStandDown();
+  if (typeof occupationResetAlert === 'function') occupationResetAlert();
   if (typeof resetShockwaves === 'function') resetShockwaves();
+  if (typeof resetFX === 'function') resetFX();
+  if (typeof resetDamageNumbers === 'function') resetDamageNumbers();
+  _hitStopT = 0;
   uiToast('WORLD RESET', 'master plan city restored');
 }
 

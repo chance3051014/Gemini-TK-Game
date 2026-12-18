@@ -18,11 +18,12 @@
 //   surge spawning · strongpoint liberation · per-frame update ·
 //   init (garrison spawn)
 
+let _occSimT = 0;
 function occState() {
   if (!prog.occ) prog.occ = { alert: 0, liberated: [], surgeT: 0, blipT: 0, lastLevel: 0, lastCrimeT: -99 };
   return prog.occ;
 }
-function occNow() { return performance.now() / 1000; }
+function occNow() { return _occSimT; }
 
 // ---------- alert / levels ----------
 function occupationLevel() {
@@ -48,6 +49,7 @@ function occupationAlert(n) {
 // world resets and player death both stand the occupation down
 function occupationResetAlert() {
   const s = occState();
+  _occSimT = 0;
   s.alert = 0; s.lastCrimeT = -99; s.surgeT = 0; s.lastLevel = 0;
 }
 
@@ -63,12 +65,16 @@ function occupationBlockDestroyed(block) {
   // troops respond to property damage near them — the occupation
   // doesn't wait for a body count to call in the rifles
   const p = block.body && block.body.position;
+  let witnessed = false;
   if (p && typeof provokeCombine === 'function' && typeof enemies !== 'undefined') {
     for (const e of enemies) {
       if (e.dead || e.faction !== 'combine' || e.provoked) continue;
       const dx = e.body.position.x - p.x, dz = e.body.position.z - p.z;
-      if (dx * dx + dz * dz < 900) provokeCombine(e);
+      if (dx * dx + dz * dz < 900) { provokeCombine(e); witnessed = true; }
     }
+  }
+  if (witnessed && typeof wantedReportCrime === 'function' && typeof WANTED !== 'undefined') {
+    wantedReportCrime(WANTED.tkHeat || 14, 'property_destroyed', p);
   }
 }
 
@@ -155,6 +161,7 @@ function initOccupation() {
 
 let _occSiteT = 0, _occBlipT = 0;
 function updateOccupation(dt) {
+  _occSimT += Math.min(0.05, Math.max(0, dt || 0));
   const s = occState();
   const now = occNow();
 

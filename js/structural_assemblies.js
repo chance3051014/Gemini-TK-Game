@@ -20,9 +20,10 @@
   'use strict';
 
   const GRAVITY = 9.82;
-  const MAX_DYNAMIC_BODIES = 190;
-  const MAX_JOINT_REBAR_STUBS = 140;
-  const MAX_FRACTURED_DEBRIS = 140;
+  const MAX_DYNAMIC_BODIES = 110;   // caps active loose collapsed building panels/columns/slabs
+  const MAX_FRACTURED_DEBRIS = 48;  // caps active fractured concrete rubble chunks
+  const RUBBLE_FADE_DUR = 1.0;      // smooth shrink/fade duration (s) before despawn
+  const RUBBLE_MAX_AGE = 36.0;      // settled loose rubble auto-cleanup age when excess builds up
 
   // Physics settling & damping constants for jitter-free collapsed piles
   const COMP_SLEEP_SPEED = 0.44;
@@ -33,21 +34,22 @@
   const _assemblies = [];           // per-building modular structural assembly
   const _assemblyById = new Map();  // buildingId -> assembly
   const _dynamicComps = [];         // currently active dynamic Cannon.js structural components
+  const _fadingComps = [];          // settled excess components smoothly shrinking out before despawn
   const _pendingCollapses = [];     // staggered pancake release entries { comp, releaseAt, vel, angVel }
   const _pendingImpacts = [];       // Cannon.js collide events queued for safe post-step shattering
-  const _jointRebarStubs = [];      // exposed mangled rebar stubs left behind at torn joints (THREE.Group[])
-  const _rebarPickables = [];       // TK-grabbable exposed rebar bundle records (kind: 'struct_rebar')
+  const _jointRebarStubs = [];      // kept empty (legacy decorative rebar stubs removed)
+  const _rebarPickables = [];       // kept empty (legacy decorative rebar pickables removed)
   const _debrisPickables = [];      // TK-grabbable fractured concrete debris records (kind: 'struct_debris')
+  const _fadingDebris = [];         // excess old fractured debris chunks smoothly fading & disposing
 
-  let _pools = null;                // 7 GPU-InstancedMesh pools for all 196 buildings
-  let _dynRoot = null;              // root group for torn joint rebar stubs / fractured concrete debris
-  let _rebarMat = null;
+  let _pools = null;                // 5 GPU-InstancedMesh pools for all modular city buildings
+  let _dynRoot = null;              // root group for dynamic fractured concrete debris
   let _debrisMat = null;
   let _debrisGeo = null;
   let _compSeq = 1;
   let _jointSeq = 1;
-  let _rebarSeq = 1;
   let _debrisSeq = 1;
+  let _simTime = 0;                 // pause-safe accumulated simulation clock (s)
 
   // Reusable scratch math objects (zero per-frame GC)
   const _m4 = new THREE.Matrix4();
@@ -60,7 +62,17 @@
   const _up = new THREE.Vector3(0, 1, 0);
 
   function _now() {
-    return (typeof performance !== 'undefined' && performance.now) ? performance.now() / 1000 : Date.now() / 1000;
+    return _simTime;
+  }
+
+  function _evictBuildingSpatial(asm) {
+    if (!asm || asm._spatialEvicted) return;
+    asm._spatialEvicted = true;
+    if (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER && MASTER_PLANNER.spatial &&
+        typeof MASTER_PLANNER.spatial.remove === 'function') {
+      const id = asm.buildingId || (asm.building && asm.building.id);
+      if (id) MASTER_PLANNER.spatial.remove(id);
+    }
   }
 
   function _hash(n) {
@@ -171,70 +183,6 @@
     // Sealed solid recessed window pane (visible from exterior & interior without backface holes)
     _pushUnitBox(b, 0, 0.06, -0.08, 0.61, 0.53, 0.12, 1.0);
     return _finalizeGeo(b);
-  }
-
-  // Unit internal rusted steel rebar skeleton for a concrete column:
-  // 4 longitudinal vertical corner rebar bars extending ±0.08 beyond concrete ends (splice dowels!)
-  // plus 4 horizontal rectangular stirrup tie hoops wrapping the cage
-  function _buildColumnRebarSkeletonGeometry() {
-    const b = _createGeoBuilder();
-    const r = 0.065; // normalized rod thickness inside unit column (at 0.58m col -> ~3.8cm bar bundle)
-    const off = 0.30;
-    // 4 vertical longitudinal rebar bars protruding slightly at top/bottom splice joints
-    for (const sx of [-1, 1]) {
-      for (const sz of [-1, 1]) {
-        _pushUnitBox(b, sx * off, 0, sz * off, r, 1.16, r, 1.0);
-      }
-    }
-    // 4 horizontal tie stirrup frames
-    const ys = [-0.38, -0.13, 0.13, 0.38];
-    const span = off * 2 + r;
-    const st = 0.04;
-    for (let i = 0; i < ys.length; i++) {
-      const y = ys[i];
-      _pushUnitBox(b, 0, y,  off, span, st, st, 1.0);
-      _pushUnitBox(b, 0, y, -off, span, st, st, 1.0);
-      _pushUnitBox(b,  off, y, 0, st, st, span, 1.0);
-      _pushUnitBox(b, -off, y, 0, st, st, span, 1.0);
-    }
-    return _finalizeGeo(b);
-  }
-
-  // Unit internal rusted steel rebar grid skeleton for floor slabs & exterior wall panels:
-  // Criss-crossing longitudinal & transverse steel rods extending slightly past concrete edges
-  // so whenever a slab or wall panel separates, tilts, or shears, rusted rebar visibly protrudes!
-  function _buildSlabWallRebarGridGeometry() {
-    const b = _createGeoBuilder();
-    const t = 0.028;
-    // Longitudinal bars along X (protruding 6% past left/right edges into adjacent joints)
-    const zs = [-0.36, -0.12, 0.12, 0.36];
-    for (let i = 0; i < zs.length; i++) {
-      _pushUnitBox(b, 0, 0, zs[i], 1.10, 0.16, t, 1.0);
-    }
-    // Transverse bars along Z (protruding 6% past front/back edges)
-    const xs = [-0.36, -0.12, 0.12, 0.36];
-    for (let i = 0; i < xs.length; i++) {
-      _pushUnitBox(b, xs[i], 0, 0, t, 0.16, 1.10, 1.0);
-    }
-    return _finalizeGeo(b);
-  }
-
-  // Rusted oxidized reinforcing steel PBR material (matte rust + dark mill scale, FrontSide)
-  function _getRustedRebarMaterial() {
-    if (_rebarMat) return _rebarMat;
-    let roughMap = null;
-    if (typeof MASTER_PLANNER_BUILDER !== 'undefined' && MASTER_PLANNER_BUILDER && MASTER_PLANNER_BUILDER.getRoughnessMap) {
-      roughMap = MASTER_PLANNER_BUILDER.getRoughnessMap('steelRough');
-    }
-    _rebarMat = new THREE.MeshStandardMaterial({
-      roughnessMap: roughMap,
-      color: 0x6b3a24,
-      roughness: 0.76,
-      metalness: 0.52,
-      envMapIntensity: 0.38,
-      side: THREE.FrontSide,
-    });
-    return _rebarMat;
   }
 
   // Matte weathered fractured concrete material for spawned structural debris chunks (strict FrontSide)
@@ -429,9 +377,6 @@
         poolKey: opts.poolKey,
         instIdx: -1,
         glazeIdx: -1,
-        rebarPoolKey: opts.rebarPoolKey,
-        rebarIdx: -1,
-        hasRebar: true,
         hp: opts.maxHp,
         maxHp: opts.maxHp,
         mass: opts.mass,
@@ -479,7 +424,7 @@
       const colW = (fl === 0) ? 0.62 : 0.54;
       const floorShade = 0.84 + 0.16 * (fl / Math.max(1, floors - 1));
 
-      // A. Load-Bearing Perimeter & Interior Concrete Columns (with embedded rusted rebar cages)
+      // A. Load-Bearing Perimeter & Interior Concrete Columns
       for (let ci = 0; ci < colSlots.length; ci++) {
         const cs = colSlots[ci];
         const isPerim = cs.role === 'column_perimeter';
@@ -493,7 +438,6 @@
           colorHex: pal.col,
           shade: isPerim ? floorShade : floorShade * 0.82,
           poolKey: 'columns',
-          rebarPoolKey: 'rebarCol',
           maxHp: fl === 0 ? 48 : 38,
           mass: 11.2,
           seizeMass: 11.2, // Lv 1 TK (12 kg cap) can pull individual columns free to trigger collapse!
@@ -520,7 +464,7 @@
           lx: midX, ly: wallCenterY, lz: wallOffsetZ, localYaw: 0,
           dx: span, dy: wallH, dz: wallT,
           colorHex: pal.wall, shade: floorShade,
-          poolKey: wallPoolKey, rebarPoolKey: 'rebarSlab',
+          poolKey: wallPoolKey,
           maxHp: 26, mass: 9.0, seizeMass: 9.0, loadWeight: 0.28,
         });
         // -Z exterior face (localYaw = PI -> panel +Z faces -Z)
@@ -529,7 +473,7 @@
           lx: midX, ly: wallCenterY, lz: -wallOffsetZ, localYaw: Math.PI,
           dx: span, dy: wallH, dz: wallT,
           colorHex: pal.wall, shade: floorShade * 0.94,
-          poolKey: wallPoolKey, rebarPoolKey: 'rebarSlab',
+          poolKey: wallPoolKey,
           maxHp: 26, mass: 9.0, seizeMass: 9.0, loadWeight: 0.28,
         });
       }
@@ -545,7 +489,7 @@
           lx: wallOffsetX, ly: wallCenterY, lz: midZ, localYaw: Math.PI * 0.5,
           dx: span, dy: wallH, dz: wallT,
           colorHex: pal.wall, shade: floorShade * 0.97,
-          poolKey: wallPoolKey, rebarPoolKey: 'rebarSlab',
+          poolKey: wallPoolKey,
           maxHp: 26, mass: 9.0, seizeMass: 9.0, loadWeight: 0.28,
         });
         // -X exterior face (localYaw = -PI/2 -> panel +Z faces -X)
@@ -554,12 +498,12 @@
           lx: -wallOffsetX, ly: wallCenterY, lz: midZ, localYaw: -Math.PI * 0.5,
           dx: span, dy: wallH, dz: wallT,
           colorHex: pal.wall, shade: floorShade * 0.91,
-          poolKey: wallPoolKey, rebarPoolKey: 'rebarSlab',
+          poolKey: wallPoolKey,
           maxHp: 26, mass: 9.0, seizeMass: 9.0, loadWeight: 0.28,
         });
       }
 
-      // C. Reinforced Concrete Floor Slab / Roof Slab Bays (with embedded rusted steel rebar grid)
+      // C. Reinforced Concrete Floor Slab / Roof Slab Bays
       const isRoof = (fl === floors - 1);
       for (let sx = 0; sx < slabNX; sx++) {
         for (let sz = 0; sz < slabNZ; sz++) {
@@ -574,7 +518,6 @@
             colorHex: isRoof ? 0x454648 : pal.slab,
             shade: isRoof ? 0.92 : floorShade * 0.96,
             poolKey: 'slabs',
-            rebarPoolKey: 'rebarSlab',
             maxHp: 90,
             mass: 24.0,
             seizeMass: 11.6, // standard TK grab can also rip free individual concrete floor/roof slabs
@@ -755,10 +698,6 @@
         _pools.glazing.setMatrixAt(comp.glazeIdx, _m4);
         _pools.glazing.instanceMatrix.needsUpdate = true;
       }
-      if (comp.rebarIdx >= 0 && _pools[comp.rebarPoolKey]) {
-        _pools[comp.rebarPoolKey].setMatrixAt(comp.rebarIdx, _m4);
-        _pools[comp.rebarPoolKey].instanceMatrix.needsUpdate = true;
-      }
       return;
     }
 
@@ -776,7 +715,8 @@
       else { comp._lastValidDims.x = comp.dims.x; comp._lastValidDims.y = comp.dims.y; comp._lastValidDims.z = comp.dims.z; }
     }
 
-    _scale.set(comp.dims.x, comp.dims.y, comp.dims.z);
+    const fs = (comp.fadeScale !== undefined && comp.fadeScale > 0 && comp.fadeScale < 1) ? comp.fadeScale : 1.0;
+    _scale.set(comp.dims.x * fs, comp.dims.y * fs, comp.dims.z * fs);
     _m4.compose(comp.pos, comp.quat, _scale);
     pool.setMatrixAt(comp.instIdx, _m4);
     pool.instanceMatrix.needsUpdate = true;
@@ -784,21 +724,6 @@
     if (comp.glazeIdx >= 0 && _pools.glazing) {
       _pools.glazing.setMatrixAt(comp.glazeIdx, _m4);
       _pools.glazing.instanceMatrix.needsUpdate = true;
-    }
-
-    // Internal rusted steel rebar skeleton moves synchronously inside its concrete body!
-    if (comp.rebarIdx >= 0 && _pools[comp.rebarPoolKey]) {
-      if (comp.role === 'wall_panel') {
-        // Wall panel rebar lies embedded in the concrete spandrel/frame plane (XZ grid rotated upright)
-        _m4.compose(comp.pos, comp.quat, _scale.set(comp.dims.x * 0.94, comp.dims.y * 0.24, comp.dims.z * 0.65));
-      } else if (comp.role === 'slab' || comp.role === 'roof_slab') {
-        _m4.compose(comp.pos, comp.quat, _scale.set(comp.dims.x * 0.98, comp.dims.y * 0.55, comp.dims.z * 0.98));
-      } else {
-        // Concrete column rusted rebar skeleton: spans full height + splice dowel ends
-        _m4.compose(comp.pos, comp.quat, _scale.set(comp.dims.x * 0.88, comp.dims.y * 0.98, comp.dims.z * 0.88));
-      }
-      _pools[comp.rebarPoolKey].setMatrixAt(comp.rebarIdx, _m4);
-      _pools[comp.rebarPoolKey].instanceMatrix.needsUpdate = true;
     }
   }
 
@@ -813,7 +738,7 @@
     if (pool.instanceColor) pool.instanceColor.needsUpdate = true;
   }
 
-  // Build all 196 modular structural building assemblies in exactly 7 InstancedMesh draw calls
+  // Build all modular structural building assemblies in 5 InstancedMesh draw calls
   function buildCityAssemblies(plan, root, helpers) {
     disposeStructuralAssemblies();
 
@@ -827,8 +752,6 @@
       wallsMasonry: 0,
       wallsBrick: 0,
       glazing: 0,
-      rebarCol: 0,
-      rebarSlab: 0,
     };
 
     const styleCounts = { prewar_limestone: 0, brick_loft: 0, brutalist_tower: 0, urban_brownstone: 0 };
@@ -846,7 +769,6 @@
         const c = asm.components[ci];
         counts[c.poolKey]++;
         if (c.role === 'wall_panel') counts.glazing++;
-        counts[c.rebarPoolKey]++;
       }
 
       // Single lightweight static Cannon.js proxy collider while building is completely intact
@@ -869,8 +791,7 @@
       }
     }
 
-    // Pass 2: Allocate the 7 GPU-InstancedMesh pools (strict FrontSide, matte concrete/brick/rusted steel PBR)
-    const rebarMat = _getRustedRebarMaterial();
+    // Pass 2: Allocate the 5 GPU-InstancedMesh pools (strict FrontSide, matte concrete/brick/glazing PBR)
     const makePool = (geo, mat, count, name, castShad, poolRole) => {
       const n = Math.max(1, count);
       // Clone material without vertexColors since InstancedMesh uses instanceColor
@@ -893,8 +814,6 @@
     const slabGeo = _buildSlabGeometry();
     const wallGeo = _buildSculptedWallPanelGeometry();
     const glazeGeo = _buildWallGlazingGeometry();
-    const rebarColGeo = _buildColumnRebarSkeletonGeometry();
-    const rebarSlabGeo = _buildSlabWallRebarGridGeometry();
 
     _pools = {
       columns: makePool(colGeo, getMat('bldgConcrete'), counts.columns, 'EXT_MP_STRUCT_COLUMNS', true, 'column'),
@@ -902,12 +821,10 @@
       wallsMasonry: makePool(wallGeo, getMat('bldgLimestone'), counts.wallsMasonry, 'EXT_MP_STRUCT_WALLS_MASONRY', true, 'wall_panel'),
       wallsBrick: makePool(wallGeo, getMat('bldgBrick'), counts.wallsBrick, 'EXT_MP_STRUCT_WALLS_BRICK', true, 'wall_panel'),
       glazing: makePool(glazeGeo, getMat('bldgGlazing'), counts.glazing, 'EXT_MP_STRUCT_GLAZING', false, 'wall_glazing'),
-      rebarCol: makePool(rebarColGeo, rebarMat, counts.rebarCol, 'EXT_MP_STRUCT_REBAR_COLUMNS', false, 'rebar_column'),
-      rebarSlab: makePool(rebarSlabGeo, rebarMat, counts.rebarSlab, 'EXT_MP_STRUCT_REBAR_SLABS', false, 'rebar_slab'),
     };
 
     // Pass 3: Populate instance matrices & per-component colors
-    const cursors = { columns: 0, slabs: 0, wallsMasonry: 0, wallsBrick: 0, glazing: 0, rebarCol: 0, rebarSlab: 0 };
+    const cursors = { columns: 0, slabs: 0, wallsMasonry: 0, wallsBrick: 0, glazing: 0 };
     const white = new THREE.Color(0xffffff);
 
     for (let a = 0; a < _assemblies.length; a++) {
@@ -919,8 +836,6 @@
           comp.glazeIdx = cursors.glazing++;
           _pools.glazing.setColorAt(comp.glazeIdx, white);
         }
-        comp.rebarIdx = cursors[comp.rebarPoolKey]++;
-        _pools[comp.rebarPoolKey].setColorAt(comp.rebarIdx, white);
 
         _writeComponentInstance(comp);
         _tintComponentInstance(comp, 1.0);
@@ -928,8 +843,7 @@
     }
 
     const poolList = [
-      _pools.columns, _pools.slabs, _pools.wallsMasonry, _pools.wallsBrick,
-      _pools.glazing, _pools.rebarCol, _pools.rebarSlab,
+      _pools.columns, _pools.slabs, _pools.wallsMasonry, _pools.wallsBrick, _pools.glazing,
     ];
     for (let i = 0; i < poolList.length; i++) {
       poolList[i].instanceMatrix.needsUpdate = true;
@@ -1048,7 +962,9 @@
       body.updateMassProperties();
       body.linearDamping = 0.12;
       body.angularDamping = 0.16;
-      body.allowSleep = true;
+      // Keep Cannon's native auto-sleep disabled so airborne/arc-apex blocks NEVER freeze mid-air;
+      // _dampAndSleepBody explicitly calls body.sleep() ONLY after grounded/supported settling.
+      body.allowSleep = false;
       body.sleepSpeedLimit = COMP_SLEEP_SPEED;
       body.sleepTimeLimit = SETTLE_SLEEP_TIME;
       if (body.userData) body.userData.isCollapseDebris = true;
@@ -1067,56 +983,119 @@
       }
     }
 
+    comp.settleTime = 0;
+    comp._dynAge = 0;
+    comp._syncedSleeping = false;
     if (_dynamicComps.indexOf(comp) < 0) _dynamicComps.push(comp);
-    _enforceDynamicBodyCap();
+    if (!arguments[3]) _enforceDynamicBodyCap();
     return body;
   }
 
+  function _wakeNeighborsAround(pos, halfExtents, excludeBody) {
+    if (!pos || typeof wakeNearbyDynamicBodies !== 'function') return;
+    const hr = halfExtents ? Math.max(halfExtents.x || 1, halfExtents.y || 1, halfExtents.z || 1) : 1.2;
+    wakeNearbyDynamicBodies(pos.x, pos.y, pos.z, hr + 1.5, excludeBody, halfExtents);
+  }
+
+  function _startFadeComp(comp, skipWake) {
+    if (!comp || comp.state === 'broken' || comp.fadingOut) return;
+    comp.fadingOut = true;
+    comp.fadeT = 0;
+    comp.fadeScale = 1.0;
+    const prevBody = comp.body;
+    if (prevBody) {
+      if (!skipWake) _wakeNeighborsAround(comp.pos, comp.halfExtents, prevBody);
+      if (typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+        try { PHYS_WORLD.removeBody(prevBody); } catch (_) {}
+      }
+      comp.body = null;
+    }
+    const di = _dynamicComps.indexOf(comp);
+    if (di >= 0) _dynamicComps.splice(di, 1);
+    if (_fadingComps.indexOf(comp) < 0) _fadingComps.push(comp);
+  }
+
+  function _startFadeDebris(db) {
+    if (!db || db.dead || db.fadingOut) return;
+    db.fadingOut = true;
+    db.fadeT = 0;
+    db.dead = true;
+    const prevBody = db.body;
+    if (prevBody) {
+      _wakeNeighborsAround(db.pos, db.halfExtents, prevBody);
+      if (typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+        try { PHYS_WORLD.removeBody(prevBody); } catch (_) {}
+      }
+      db.body = null;
+    }
+    const di = _debrisPickables.indexOf(db);
+    if (di >= 0) _debrisPickables.splice(di, 1);
+    if (db.mesh && db.mesh.material && typeof db.mesh.material.clone === 'function') {
+      db._fadeMat = db.mesh.material.clone();
+      db._fadeMat.transparent = true;
+      db.mesh.material = db._fadeMat;
+    }
+    db._baseScale = db.mesh ? db.mesh.scale.clone() : new THREE.Vector3(1, 1, 1);
+    _fadingDebris.push(db);
+  }
+
+  function _hasDynamicAbove(comp) {
+    if (!comp || !comp.pos) return false;
+    const cx = comp.pos.x, cy = comp.pos.y, cz = comp.pos.z;
+    const rx = (comp.halfExtents ? comp.halfExtents.x : 1.0) + 0.65;
+    const rz = (comp.halfExtents ? comp.halfExtents.z : 1.0) + 0.65;
+    for (let j = 0; j < _dynamicComps.length; j++) {
+      const o = _dynamicComps[j];
+      if (!o || o === comp || !o.body) continue;
+      if (o.pos.y <= cy + 0.12 || o.pos.y > cy + 4.2) continue;
+      if (Math.abs(o.pos.x - cx) < rx && Math.abs(o.pos.z - cz) < rz) return true;
+    }
+    return false;
+  }
+
   function _enforceDynamicBodyCap() {
-    const hardCap = MAX_DYNAMIC_BODIES + 60;
+    const hardCap = MAX_DYNAMIC_BODIES + 64;
     while (_dynamicComps.length > MAX_DYNAMIC_BODIES) {
-      // ONLY freeze a dynamic body to STATIC if it is genuinely sleeping AND supported on ground/rubble!
-      // NEVER freeze an unsupported or mid-air falling base/lower structural body!
-      let freezeIdx = -1;
+      // Peel excess settled rubble from top/outer pieces that have nothing resting on top
+      // so culling old debris NEVER yanks support out from under an actively settling pile!
+      let cullIdx = -1;
       for (let i = 0; i < _dynamicComps.length; i++) {
         const c = _dynamicComps[i];
-        if (!c.body) { freezeIdx = i; break; }
+        if (!c.body) { cullIdx = i; break; }
         const held = (typeof tk !== 'undefined' && tk && tk.held && tk.held.rec === c);
         if (held) continue;
         const isSleeping = (c.body.sleepState === CANNON.Body.SLEEPING);
-        if (!isSleeping) continue;
+        if (!isSleeping && (c.settleTime || 0) < SETTLE_SLEEP_TIME) continue;
+        if (_hasDynamicAbove(c)) continue;
         const gv = (typeof validateBodyGravitySupport === 'function')
           ? validateBodyGravitySupport(c.body)
           : { supported: true, outOfBounds: false };
         if (gv.supported && !gv.outOfBounds) {
-          freezeIdx = i;
+          cullIdx = i;
           break;
         }
       }
-      if (freezeIdx >= 0) {
-        const old = _dynamicComps.splice(freezeIdx, 1)[0];
-        if (old.body) {
-          old.body.velocity.set(0, 0, 0);
-          old.body.angularVelocity.set(0, 0, 0);
-          old.body.type = CANNON.Body.STATIC;
-          old.body.mass = 0;
-          old.body.updateMassProperties();
-        }
+      if (cullIdx >= 0) {
+        _startFadeComp(_dynamicComps[cullIdx], true);
         continue;
       }
-      // If no grounded sleeper exists, keep active falling bodies dynamic up to hardCap;
-      // past hardCap, cleanly despawn the oldest non-held body rather than freezing it mid-air!
+      // If active falling bodies exceed hardCap across simultaneous demolitions, fade oldest unblocked/non-held
       if (_dynamicComps.length > hardCap) {
         let dropIdx = -1;
+        let fallbackDrop = -1;
         for (let i = 0; i < _dynamicComps.length; i++) {
           const c = _dynamicComps[i];
           const held = (typeof tk !== 'undefined' && tk && tk.held && tk.held.rec === c);
-          if (!held) { dropIdx = i; break; }
+          if (held) continue;
+          if (fallbackDrop < 0) fallbackDrop = i;
+          if (!_hasDynamicAbove(c)) { dropIdx = i; break; }
         }
         if (dropIdx >= 0) {
-          const victim = _dynamicComps[dropIdx];
-          if (victim.body) despawnBody(victim.body);
-          else _dynamicComps.splice(dropIdx, 1);
+          _startFadeComp(_dynamicComps[dropIdx], true);
+          continue;
+        }
+        if (fallbackDrop >= 0) {
+          _startFadeComp(_dynamicComps[fallbackDrop], false);
           continue;
         }
       }
@@ -1124,320 +1103,9 @@
     }
   }
 
-  // Spawn visible mangled rusted steel rebar stubs protruding from the broken concrete joint
-  // left behind when a column, slab, or wall panel is torn away — registered as TK-grabbable!
-  function _spawnExposedJointRebarStubs(comp) {
-    const root = _ensureDynRoot();
-    if (!root) return null;
-    const grp = new THREE.Group();
-    const id = 'SRB_' + (_rebarSeq++);
-    grp.name = 'EXPOSED_JOINT_REBAR_' + comp.id + '_' + id;
-
-    const mat = _getRustedRebarMaterial();
-    const isCol = (comp.role === 'column_perimeter' || comp.role === 'column_interior');
-    const rodCount = isCol ? 4 : 5;
-    const halfH = comp.dims.y * 0.5;
-    const halfW = comp.dims.x * 0.42;
-
-    // Position the rebar bundle centered around the exposed joint edge so raycast & grab pivot naturally
-    const localAnchorY = isCol ? (halfH * 0.65) : (halfH * 0.72);
-    const anchorWorld = new THREE.Vector3(0, localAnchorY, 0).applyQuaternion(comp.initQuat).add(comp.initPos);
-    grp.position.copy(anchorWorld);
-    grp.quaternion.copy(comp.initQuat);
-
-    for (let i = 0; i < rodCount; i++) {
-      const len = 0.34 + _hash(i * 19 + comp.instIdx) * 0.34;
-      const geo = new THREE.CylinderGeometry(0.018, 0.022, len, 5);
-      const rod = new THREE.Mesh(geo, mat);
-      rod.userData.tkGrabbable = true;
-      if (isCol) {
-        const sx = (i & 1) ? 1 : -1;
-        const sz = (i & 2) ? 1 : -1;
-        rod.position.set(sx * comp.dims.x * 0.26, (_hash(i * 23) - 0.5) * 0.14, sz * comp.dims.z * 0.26);
-        rod.rotation.set((_hash(i * 7 + 1) - 0.5) * 0.48, 0, (_hash(i * 11 + 3) - 0.5) * 0.48);
-      } else {
-        const ux = -halfW * 0.65 + (i / Math.max(1, rodCount - 1)) * (halfW * 1.30);
-        rod.position.set(ux, (_hash(i * 29) - 0.5) * 0.12, (_hash(i * 13) - 0.5) * 0.09);
-        rod.rotation.set((_hash(i * 5 + 2) - 0.5) * 0.55, 0, (_hash(i * 17 + 4) - 0.5) * 0.45);
-      }
-      grp.add(rod);
-    }
-
-    const bx = isCol ? Math.max(0.45, comp.dims.x * 0.85) : Math.max(0.75, Math.min(2.2, comp.dims.x * 0.70));
-    const by = 0.62;
-    const bz = isCol ? Math.max(0.45, comp.dims.z * 0.85) : Math.max(0.36, comp.dims.z * 1.15);
-
-    const rec = {
-      id,
-      kind: 'struct_rebar',
-      tkGrabbable: true,
-      tkTag: 'rebar',
-      buildingId: comp.buildingId,
-      assembly: comp.assembly,
-      mesh: grp,
-      pos: anchorWorld.clone(),
-      quat: comp.initQuat.clone(),
-      dims: { x: bx, y: by, z: bz },
-      halfExtents: { x: bx * 0.5, y: by * 0.5, z: bz * 0.5 },
-      mass: 4.5,
-      seizeMass: 4.5,
-      state: 'attached', // 'attached' | 'dynamic'
-      isBentSheared: false,
-      rodCount,
-      bentAngleRad: 0.35,
-      originBuildingId: comp.buildingId,
-      settleTime: 0,
-      body: null,
-      dead: false,
-      lastHitT: -10,
-    };
-    grp.userData = {
-      tkGrabbable: true,
-      tkKind: 'struct_rebar',
-      tkTag: 'rebar',
-      structRebar: rec,
-      originBuildingId: comp.buildingId,
-    };
-
-    root.add(grp);
-    _jointRebarStubs.push(grp);
-    _rebarPickables.push(rec);
-
-    while (_rebarPickables.length > MAX_JOINT_REBAR_STUBS) {
-      const old = _rebarPickables.shift();
-      old.dead = true;
-      if (old.body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
-        try { PHYS_WORLD.removeBody(old.body); } catch (_) {}
-        old.body = null;
-      }
-      const gi = _jointRebarStubs.indexOf(old.mesh);
-      if (gi >= 0) _jointRebarStubs.splice(gi, 1);
-      if (old.mesh && old.mesh.parent) old.mesh.parent.remove(old.mesh);
-      if (old.mesh) old.mesh.traverse((o) => { if (o.geometry) try { o.geometry.dispose(); } catch (_) {} });
-    }
-    return rec;
-  }
-
-  // Spawn exposed internal rusted steel rebar that is VISIBLY BENT & SHEARED right at the break
-  // point when a concrete panel or column shatters above its stress threshold!
-  function _spawnExposedBentRebarBreak(comp, hitPoint, impactDir, stress) {
-    const root = _ensureDynRoot();
-    if (!root) return null;
-
-    const grp = new THREE.Group();
-    const id = 'SRB_' + (_rebarSeq++);
-    grp.name = 'SHEARED_REBAR_' + comp.id + '_' + id;
-    grp.position.copy(comp.pos);
-    grp.quaternion.copy(comp.quat);
-
-    const mat = _getRustedRebarMaterial();
-    const isCol = (comp.role === 'column_perimeter' || comp.role === 'column_interior');
-    const invQ = comp.quat.clone().invert();
-    const localImpact = impactDir ? impactDir.clone().normalize().applyQuaternion(invQ) : new THREE.Vector3(0, 0, 1);
-    const localHit = hitPoint ? hitPoint.clone().sub(comp.pos).applyQuaternion(invQ) : new THREE.Vector3(0, 0, 0);
-
-    const hx = comp.halfExtents.x;
-    const hy = comp.halfExtents.y;
-    const hz = comp.halfExtents.z;
-    const bendStrength = Math.min(0.88, 0.36 + Math.max(0, (stress || 12) - 8) * 0.032);
-    let rodCount = 0;
-    let maxBentAngle = 0;
-
-    // Helper: add a two-segment kinked/sheared rebar rod (straight anchored root + bent sheared tip)
-    const addBentRod = (ax, ay, az, dirX, dirY, dirZ, rootLen, tipLen, bendDirX, bendDirY, bendDirZ, bendAng, radius) => {
-      const r = radius || 0.020;
-      const baseDir = new THREE.Vector3(dirX, dirY, dirZ).normalize();
-      const kinkDir = baseDir.clone().addScaledVector(
-        new THREE.Vector3(bendDirX, bendDirY, bendDirZ).normalize(),
-        Math.tan(bendAng)
-      ).normalize();
-
-      // Straight anchored section
-      const g1 = new THREE.CylinderGeometry(r, r * 1.08, rootLen, 5);
-      const m1 = new THREE.Mesh(g1, mat);
-      m1.userData.tkGrabbable = true;
-      m1.position.set(
-        ax + baseDir.x * rootLen * 0.5,
-        ay + baseDir.y * rootLen * 0.5,
-        az + baseDir.z * rootLen * 0.5
-      );
-      m1.quaternion.setFromUnitVectors(_up, baseDir);
-      grp.add(m1);
-
-      // Bent / sheared tip segment continuing from the kink elbow
-      const ex = ax + baseDir.x * rootLen;
-      const ey = ay + baseDir.y * rootLen;
-      const ez = az + baseDir.z * rootLen;
-      const g2 = new THREE.CylinderGeometry(r * 0.72, r, tipLen, 5); // tapered sheared tip
-      const m2 = new THREE.Mesh(g2, mat);
-      m2.userData.tkGrabbable = true;
-      m2.position.set(
-        ex + kinkDir.x * tipLen * 0.5,
-        ey + kinkDir.y * tipLen * 0.5,
-        ez + kinkDir.z * tipLen * 0.5
-      );
-      m2.quaternion.setFromUnitVectors(_up, kinkDir);
-      grp.add(m2);
-
-      rodCount++;
-      if (bendAng > maxBentAngle) maxBentAngle = bendAng;
-    };
-
-    if (isCol) {
-      // Shattered concrete column: 4 bottom anchored rebar bars + 4 top hanging rebar bars,
-      // bent & sheared outward along impactDir around the break height, plus 2 warped stirrup ties!
-      const breakY = Math.max(-hy * 0.45, Math.min(hy * 0.45, localHit.y));
-      const offX = hx * 0.56, offZ = hz * 0.56;
-      const corners = [[-1, -1], [1, -1], [-1, 1], [1, 1]];
-      for (let i = 0; i < corners.length; i++) {
-        const sx = corners[i][0], sz = corners[i][1];
-        const seed = comp.instIdx * 13 + i * 7;
-        const angBot = bendStrength * (0.85 + _hash(seed + 1) * 0.35);
-        const angTop = bendStrength * (0.80 + _hash(seed + 2) * 0.35);
-        const bdx = localImpact.x + sx * 0.42 + (_hash(seed + 3) - 0.5) * 0.25;
-        const bdz = localImpact.z + sz * 0.42 + (_hash(seed + 4) - 0.5) * 0.25;
-        const botRoot = Math.max(0.28, (breakY + hy) * 0.58);
-        const topRoot = Math.max(0.28, (hy - breakY) * 0.58);
-        addBentRod(sx * offX, -hy, sz * offZ, 0, 1, 0, botRoot, 0.36 + _hash(seed + 5) * 0.24, bdx, 0.15, bdz, angBot, 0.022);
-        addBentRod(sx * offX,  hy, sz * offZ, 0, -1, 0, topRoot, 0.34 + _hash(seed + 6) * 0.24, bdx, -0.15, bdz, angTop, 0.022);
-      }
-      // 2 twisted rectangular stirrup tie remnants clinging near the ends
-      const tieYs = [-hy * 0.58, hy * 0.58];
-      for (let t = 0; t < tieYs.length; t++) {
-        const tieGeo = new THREE.BoxGeometry(offX * 2.15, 0.024, offZ * 2.15);
-        const tie = new THREE.Mesh(tieGeo, mat);
-        tie.position.set(localImpact.x * 0.06, tieYs[t], localImpact.z * 0.06);
-        tie.rotation.set(localImpact.z * 0.28, 0.12 * (t ? 1 : -1), -localImpact.x * 0.28);
-        tie.userData.tkGrabbable = true;
-        grp.add(tie);
-      }
-    } else {
-      // Shattered exterior wall panel or slab: horizontal & vertical steel rebar mesh protruding from
-      // the remaining perimeter concrete frame, bent & sheared outward along impactDir!
-      const hRows = [-hy * 0.52, -hy * 0.10, hy * 0.34];
-      for (let r = 0; r < hRows.length; r++) {
-        const seed = comp.instIdx * 17 + r * 11;
-        const y = hRows[r];
-        const ang = bendStrength * (0.85 + _hash(seed + 1) * 0.35);
-        const stubLen = Math.min(0.65, hx * 0.42);
-        // Left jamb protruding rebar bent along impactDir
-        addBentRod(-hx, y, 0, 1, 0, 0, stubLen * 0.55, stubLen * 0.65, localImpact.x * 0.2, (_hash(seed + 2) - 0.5) * 0.4, localImpact.z + 0.35, ang, 0.019);
-        // Right jamb protruding rebar bent along impactDir
-        addBentRod( hx, y, 0, -1, 0, 0, stubLen * 0.55, stubLen * 0.65, localImpact.x * 0.2, (_hash(seed + 3) - 0.5) * 0.4, localImpact.z + 0.35, ang, 0.019);
-      }
-      const vCols = [-hx * 0.55, 0, hx * 0.55];
-      for (let c = 0; c < vCols.length; c++) {
-        const seed = comp.instIdx * 23 + c * 13;
-        const x = vCols[c];
-        const ang = bendStrength * (0.80 + _hash(seed + 4) * 0.35);
-        const stubLen = Math.min(0.62, hy * 0.36);
-        addBentRod(x, -hy, 0, 0, 1, 0, stubLen * 0.52, stubLen * 0.62, (_hash(seed + 5) - 0.5) * 0.35, 0.1, localImpact.z + 0.38, ang, 0.019);
-        addBentRod(x,  hy, 0, 0, -1, 0, stubLen * 0.52, stubLen * 0.62, (_hash(seed + 6) - 0.5) * 0.35, -0.1, localImpact.z + 0.38, ang, 0.019);
-      }
-    }
-
-    const bx = Math.max(0.50, Math.min(2.4, comp.dims.x * 0.85));
-    const by = Math.max(0.65, Math.min(2.8, comp.dims.y * 0.85));
-    const bz = Math.max(0.45, Math.min(1.4, comp.dims.z * 1.4));
-
-    const rec = {
-      id,
-      kind: 'struct_rebar',
-      tkGrabbable: true,
-      tkTag: 'rebar',
-      isBentSheared: true,
-      rodCount,
-      bentAngleRad: maxBentAngle,
-      buildingId: comp.buildingId,
-      originBuildingId: comp.buildingId,
-      sourceCompId: comp.id,
-      assembly: comp.assembly,
-      mesh: grp,
-      pos: comp.pos.clone(),
-      quat: comp.quat.clone(),
-      _lastValidPos: comp.pos.clone(),
-      _lastValidQuat: comp.quat.clone(),
-      dims: { x: bx, y: by, z: bz },
-      halfExtents: { x: bx * 0.5, y: by * 0.5, z: bz * 0.5 },
-      mass: 5.5,
-      seizeMass: 5.5,
-      state: 'attached',
-      settleTime: 0,
-      body: null,
-      dead: false,
-      lastHitT: -10,
-    };
-    grp.userData = {
-      tkGrabbable: true,
-      tkKind: 'struct_rebar',
-      tkTag: 'rebar',
-      isBentSheared: true,
-      structRebar: rec,
-      originBuildingId: comp.buildingId,
-    };
-
-    root.add(grp);
-    _jointRebarStubs.push(grp);
-    _rebarPickables.push(rec);
-
-    while (_rebarPickables.length > MAX_JOINT_REBAR_STUBS) {
-      const old = _rebarPickables.shift();
-      old.dead = true;
-      if (old.body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
-        try { PHYS_WORLD.removeBody(old.body); } catch (_) {}
-        old.body = null;
-      }
-      const gi = _jointRebarStubs.indexOf(old.mesh);
-      if (gi >= 0) _jointRebarStubs.splice(gi, 1);
-      if (old.mesh && old.mesh.parent) old.mesh.parent.remove(old.mesh);
-      if (old.mesh) old.mesh.traverse((o) => { if (o.geometry) try { o.geometry.dispose(); } catch (_) {} });
-    }
-    return rec;
-  }
-
-  // Tear an exposed rebar stub bundle free from a broken concrete joint into a dynamic rigid body
-  function ripRebarBundle(rec, hitPoint, hitNormal) {
-    if (!rec || rec.dead) return null;
-    if (!rec.body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD && typeof CANNON !== 'undefined') {
-      const body = new CANNON.Body({
-        mass: rec.mass,
-        material: typeof PHYS_MAT_PROP !== 'undefined' ? PHYS_MAT_PROP : undefined,
-      });
-      body.addShape(new CANNON.Box(new CANNON.Vec3(
-        Math.max(0.14, rec.halfExtents.x * 0.85),
-        Math.max(0.14, rec.halfExtents.y * 0.85),
-        Math.max(0.14, rec.halfExtents.z * 0.85)
-      )));
-      body.position.set(rec.pos.x, rec.pos.y, rec.pos.z);
-      body.quaternion.set(rec.quat.x, rec.quat.y, rec.quat.z, rec.quat.w);
-      body.type = CANNON.Body.DYNAMIC;
-      body.collisionFilterGroup = 1;
-      body.collisionFilterMask = -1;
-      body.linearDamping = 0.30;
-      body.angularDamping = 0.38;
-      body.allowSleep = true;
-      body.sleepSpeedLimit = DEBRIS_SLEEP_SPEED;
-      body.sleepTimeLimit = SETTLE_SLEEP_TIME;
-      body.userData = {
-        structRebar: rec,
-        originBuildingId: rec.buildingId,
-        isCollapseDebris: true,
-        tkGrabbable: true,
-      };
-      if (hitNormal) {
-        body.velocity.set(hitNormal.x * 2.4, Math.max(0.8, hitNormal.y * 2.4 + 0.8), hitNormal.z * 2.4);
-      }
-      PHYS_WORLD.addBody(body);
-      rec.body = body;
-      rec.state = 'dynamic';
-      rec.settleTime = 0;
-      if (hitPoint && typeof fxSparks === 'function') fxSparks(hitPoint.x, hitPoint.y, hitPoint.z);
-      if (typeof audioBreak === 'function') audioBreak();
-    } else if (rec.body) {
-      rec.body.wakeUp();
-      rec.settleTime = 0;
-    }
-    return rec;
+  // Decorative static rebar stubs removed so broken joints/thrown buildings leave zero frozen floating lines
+  function ripRebarBundle() {
+    return null;
   }
 
   // Spawn jagged matte concrete fractured debris chunks (individually TK-grabbable dynamic rigid bodies
@@ -1504,10 +1172,10 @@
         body.type = CANNON.Body.DYNAMIC;
         body.collisionFilterGroup = 1;
         body.collisionFilterMask = -1;
-        // Higher momentum damping + clean sleep thresholds so shattered debris settles without jitter
+        // Higher momentum damping + gravity-validated sleeping via _dampAndSleepBody (never sleep mid-air)
         body.linearDamping = 0.36;
         body.angularDamping = 0.44;
-        body.allowSleep = true;
+        body.allowSleep = false;
         body.sleepSpeedLimit = DEBRIS_SLEEP_SPEED;
         body.sleepTimeLimit = SETTLE_SLEEP_TIME;
         // Bleed spall energy on fracture so debris scatters realistically without triggering neighboring collapses
@@ -1578,13 +1246,7 @@
         if (!held) { dropIdx = i; break; }
       }
       if (dropIdx < 0) break;
-      const old = _debrisPickables.splice(dropIdx, 1)[0];
-      old.dead = true;
-      if (old.body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
-        try { PHYS_WORLD.removeBody(old.body); } catch (_) {}
-        old.body = null;
-      }
-      if (old.mesh && old.mesh.parent) old.mesh.parent.remove(old.mesh);
+      _startFadeDebris(_debrisPickables[dropIdx]);
     }
     return spawned;
   }
@@ -1731,6 +1393,7 @@
       if (criticalSupportLoss || eccentricOverturn) {
         triggeredFloor = fl;
         asm.collapsed = true;
+        _evictBuildingSpatial(asm);
         if (asm.collapseFloor < 0 || fl < asm.collapseFloor) asm.collapseFloor = fl;
 
         // Overturning lean vector points AWAY from remaining Center of Support toward undermined side
@@ -1847,8 +1510,10 @@
 
     // Hide the shattered component's concrete/glazing/embedded-rebar instances and remove its collider
     comp.state = 'broken';
-    if (comp.body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
-      try { PHYS_WORLD.removeBody(comp.body); } catch (_) {}
+    const prevBody = comp.body;
+    _wakeNeighborsAround(comp.pos, comp.halfExtents, prevBody);
+    if (prevBody && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+      try { PHYS_WORLD.removeBody(prevBody); } catch (_) {}
       comp.body = null;
     }
     const dynIdx = _dynamicComps.indexOf(comp);
@@ -1863,9 +1528,6 @@
     const chunkCount = isCol ? 6 : (comp.role === 'wall_panel' ? 7 : 8);
     const debris = _spawnFracturedDebrisChunks(comp, hitPoint || comp.pos, dir, chunkCount, { shatter: true });
 
-    // Leave internal rusted steel rebar exposed, bent, and sheared right at the break point!
-    const shearedRebar = _spawnExposedBentRebarBreak(comp, hitPoint || comp.pos, dir, stress || comp.stressThreshold);
-
     const pt = hitPoint || comp.pos;
     if (typeof fxDebris === 'function') fxDebris(pt.x, pt.y, pt.z, 0x706a64, 16);
     if (typeof fxSparks === 'function') fxSparks(pt.x, pt.y, pt.z);
@@ -1879,7 +1541,7 @@
       stress: stress || comp.stressThreshold,
       component: comp,
       debris,
-      rebar: shearedRebar,
+      rebar: null,
       stability,
     };
   }
@@ -2173,7 +1835,6 @@
         }
 
         _breakComponentJoints(comp);
-        _spawnExposedJointRebarStubs(comp);
         const outDir = impulseVec ? impulseVec.clone().normalize() : new THREE.Vector3(0, 1, 0);
         _spawnFracturedDebrisChunks(comp, hitPoint || comp.pos, outDir, 2);
         const vel = impulseVec ? impulseVec.clone() : new THREE.Vector3(0, 1.5, 0);
@@ -2208,10 +1869,10 @@
   // Called by LMB TK Grab when player seizes an individual column, wall panel, or slab!
   function ripComponent(comp, hitPoint, hitNormal) {
     if (!comp || comp.state === 'broken') return null;
+    _wakeNeighborsAround(comp.pos, comp.halfExtents, comp.body);
     if (comp.state === 'supported') {
       comp.hp = 0;
       _breakComponentJoints(comp);
-      _spawnExposedJointRebarStubs(comp);
       _spawnFracturedDebrisChunks(comp, hitPoint || comp.pos, hitNormal, 3);
       const pop = hitNormal ? hitNormal.clone().multiplyScalar(1.6) : new THREE.Vector3(0, 1.2, 0);
       _activateComponentDynamic(comp, pop, new THREE.Vector3(0.4, 0.3, 0.4));
@@ -2246,6 +1907,9 @@
         asm.brokenJointCount++;
       }
     }
+
+    // Evict lifted building from Master Planner spatial registry so no invisible wall remains
+    _evictBuildingSpatial(asm);
 
     // Remove coarse static proxy & individual static colliders while carried as a root rigid body
     if (asm.proxyBody && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
@@ -2413,6 +2077,7 @@
     asm.physicsPromoted = true;
     asm.collapsed = true;
     asm.collapseFloor = 0;
+    _evictBuildingSpatial(asm);
 
     for (let fi = 0; fi < asm.floorBuckets.length; fi++) {
       asm.floorBuckets[fi].collapsed = true;
@@ -2435,21 +2100,22 @@
       const jitter = (_hash(c.instIdx * 19 + i) - 0.5) * 0.55;
       const compVel = new THREE.Vector3(
         lv.x + rotV.x + jitter,
-        lv.y + rotV.y - 0.4,
+        lv.y + rotV.y - (lv.y > 0.5 ? 0 : 0.4),
         lv.z + rotV.z - jitter
       );
+      if (compVel.length() > 18.0) compVel.setLength(18.0);
       const compAng = new THREE.Vector3(
         av.x + jitter * 0.45,
         av.y + jitter * 0.30,
         av.z - jitter * 0.45
       );
-      _activateComponentDynamic(c, compVel, compAng);
+      _activateComponentDynamic(c, compVel, compAng, true);
       releasedCount++;
     }
+    _enforceDynamicBodyCap();
 
-    // Spawn a few fractured debris chunks & exposed rebar at the base tear line
+    // Spawn a few fractured concrete debris chunks at the live base tear line
     if (members.length > 0) {
-      _spawnExposedJointRebarStubs(members[0].comp);
       _spawnFracturedDebrisChunks(members[0].comp, new THREE.Vector3(rootPos.x, asm.gy + 1.2, rootPos.z), new THREE.Vector3(0, 1, 0), 3);
     }
     if (typeof fxDebris === 'function') fxDebris(rootPos.x, Math.max(asm.gy + 1.5, rootPos.y * 0.6), rootPos.z, 0x6f6a64, 24);
@@ -2470,6 +2136,7 @@
     promoteAssemblyToPhysics(asm);
     asm.collapsed = true;
     asm.collapseFloor = 0;
+    _evictBuildingSpatial(asm);
     asm.leanWorld.copy(dir);
     asm.tiltAxis.crossVectors(_up, dir).normalize();
 
@@ -2505,7 +2172,6 @@
     }
 
     if (asm.components.length > 0) {
-      _spawnExposedJointRebarStubs(asm.components[0]);
       _spawnFracturedDebrisChunks(asm.components[0], hitPoint || new THREE.Vector3(b.x, asm.gy + 2.0, b.z), dir, 3);
     }
     if (typeof fxDebris === 'function') fxDebris(b.x, asm.gy + 2.5, b.z, 0x6f6a64, 26);
@@ -2559,7 +2225,6 @@
           _tintComponentInstance(comp, Math.max(0.58, 0.60 + 0.40 * Math.max(0, comp.hp / comp.maxHp)));
           if (comp.hp <= 0) {
             _breakComponentJoints(comp);
-            _spawnExposedJointRebarStubs(comp);
             if ((comp.instIdx & 1) === 0) {
               _spawnFracturedDebrisChunks(comp, comp.pos, new THREE.Vector3(dx * invD, 0.4, dz * invD), 2);
             }
@@ -2847,16 +2512,24 @@
       return true;
     }
 
-    // Continuous downward validation for bodies already in SLEEPING: if support underneath
-    // disappeared (e.g. lower slab/column shattered or ripped away), restore active gravity!
+    // Keep Cannon's native sleep timer disabled so thrown blocks cannot freeze at an arc apex;
+    // explicit body.sleep() below is the sole sleep transition once grounded/supported.
+    if (body.allowSleep) body.allowSleep = false;
+
+    // Periodic downward validation for bodies already in SLEEPING (staggered every 12 frames;
+    // _wakeNeighborsAround also wakes sleepers immediately whenever a neighbor is removed/grabbed).
     if (body.sleepState === CANNON.Body.SLEEPING) {
+      rec._dynAge = (rec._dynAge || 0) + stepDt;
       if (hasValidator) {
+        rec._sleepChk = ((rec._sleepChk || 0) + 1) % 12;
+        if (rec._sleepChk !== 0) return false;
         const gv = validateBodyGravitySupport(body);
         if (gv.outOfBounds) return true;
         if (!gv.supported) {
           body.wakeUp();
           body.timeLastSleepy = 0;
           rec.settleTime = 0;
+          rec._syncedSleeping = false;
           if (body.velocity.y > -0.15) body.velocity.y = Math.min(body.velocity.y, -0.35);
         } else {
           return false;
@@ -2866,6 +2539,7 @@
       }
     }
 
+    rec._syncedSleeping = false;
     body.velocity.x *= airDrag;
     body.velocity.z *= airDrag;
     body.angularVelocity.scale(spinDrag, body.angularVelocity);
@@ -2917,7 +2591,7 @@
     const linSp = Math.hypot(body.velocity.x, body.velocity.y, body.velocity.z);
     const angSp = Math.hypot(body.angularVelocity.x, body.angularVelocity.y, body.angularVelocity.z);
 
-    if (linSp < sleepSpeed * 2.1 && angSp < sleepSpeed * 2.6) {
+    if (linSp < sleepSpeed * 2.1 && angSp < sleepSpeed * 2.6 && Math.abs(body.velocity.y) < 0.35) {
       const gv = (!onGround && hasValidator) ? validateBodyGravitySupport(body) : { supported: onGround, outOfBounds: false };
       if (gv.outOfBounds) return true;
 
@@ -2935,6 +2609,7 @@
             body.angularVelocity.set(0, 0, 0);
             body.force.set(0, 0, 0);
             body.torque.set(0, 0, 0);
+            rec._sleepChk = (rec.id ? (rec.id.length * 7) : 1) % 12;
             if (typeof body.sleep === 'function') body.sleep();
           }
         } else {
@@ -2942,10 +2617,11 @@
         }
       } else {
         // Suspended above terrain with no downward support -> prevent sleeping & keep active gravity!
+        // Do NOT kill upward arc velocity when rising toward apex; only nudge if stalled near 0.
         rec.settleTime = 0;
         body.timeLastSleepy = 0;
         body.sleepState = CANNON.Body.AWAKE;
-        if (body.velocity.y > -0.15) body.velocity.y = Math.min(body.velocity.y, -0.35);
+        if (body.velocity.y <= 0.05 && body.velocity.y > -0.15) body.velocity.y = -0.35;
       }
     } else {
       rec.settleTime = Math.max(0, (rec.settleTime || 0) - stepDt * 2.0);
@@ -2960,6 +2636,7 @@
     if (ud.structComp) {
       const comp = ud.structComp;
       comp.state = 'broken';
+      _wakeNeighborsAround(comp.pos, comp.halfExtents, comp.body);
       if (comp.body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
         try { PHYS_WORLD.removeBody(comp.body); } catch (_) {}
       }
@@ -2972,6 +2649,7 @@
     if (ud.structDebris) {
       const db = ud.structDebris;
       db.dead = true;
+      _wakeNeighborsAround(db.pos, db.halfExtents, db.body);
       if (db.body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
         try { PHYS_WORLD.removeBody(db.body); } catch (_) {}
       }
@@ -2999,8 +2677,9 @@
   }
 
   function updateStructuralAssemblies(dt) {
-    const now = _now();
     const stepDt = Math.min(0.05, Math.max(0.001, dt || 0.016));
+    _simTime += stepDt;
+    const now = _simTime;
 
     // 7.0. Process queued high-stress Cannon.js collision impacts safely post-step
     _processPendingImpacts();
@@ -3011,15 +2690,18 @@
     }
 
     // 7a. Release staggered upper-floor pancake collapse components on schedule
+    let releasedScheduled = false;
     for (let i = _pendingCollapses.length - 1; i >= 0; i--) {
       const p = _pendingCollapses[i];
       if (now >= p.releaseAt) {
         _pendingCollapses.splice(i, 1);
         if (p.comp.state === 'supported') {
-          _activateComponentDynamic(p.comp, p.vel, p.angVel);
+          _activateComponentDynamic(p.comp, p.vel, p.angVel, true);
+          releasedScheduled = true;
         }
       }
     }
+    if (releasedScheduled) _enforceDynamicBodyCap();
 
     // 7b. Sync dynamic Cannon.js structural bodies back into the InstancedMesh pools
     const compAirDrag = Math.exp(-stepDt * 0.12);
@@ -3060,9 +2742,19 @@
         continue;
       }
 
+      // Skip redundant GPU instance-matrix upload when body is already sleeping & synced
+      const isSleeping = (body.sleepState === CANNON.Body.SLEEPING);
+      if (isSleeping && comp._syncedSleeping) {
+        if (_dynamicComps.length > 48 && (comp._dynAge || 0) > RUBBLE_MAX_AGE && !_hasDynamicAbove(comp)) {
+          const held = (typeof tk !== 'undefined' && tk && tk.held && tk.held.rec === comp);
+          if (!held) { _startFadeComp(comp, true); continue; }
+        }
+        continue;
+      }
       comp.pos.set(bp.x, bp.y, bp.z);
       comp.quat.set(bq.x, bq.y, bq.z, bq.w);
       _writeComponentInstance(comp);
+      comp._syncedSleeping = isSleeping;
     }
 
     // 7c. Sync dynamic exposed rebar bundles (when torn free by TK)
@@ -3139,11 +2831,52 @@
         despawnBody(body);
         continue;
       }
+      if (body.sleepState === CANNON.Body.SLEEPING && _debrisPickables.length > 20 && (db._dynAge || 0) > RUBBLE_MAX_AGE * 0.7) {
+        const held = (typeof tk !== 'undefined' && tk && tk.held && tk.held.rec === db);
+        if (!held) { _startFadeDebris(db); continue; }
+      }
       db.pos.set(bp.x, bp.y, bp.z);
       db.quat.set(bq.x, bq.y, bq.z, bq.w);
       if (db.mesh) {
         db.mesh.position.copy(db.pos);
         db.mesh.quaternion.copy(db.quat);
+      }
+    }
+
+    // 7e. Gracefully fade/shrink excess old loose rubble & debris out of the world
+    if (_dynamicComps.length > MAX_DYNAMIC_BODIES) _enforceDynamicBodyCap();
+    for (let i = _fadingComps.length - 1; i >= 0; i--) {
+      const comp = _fadingComps[i];
+      comp.fadeT = (comp.fadeT || 0) + stepDt;
+      const frac = Math.min(1, comp.fadeT / RUBBLE_FADE_DUR);
+      if (frac >= 1) {
+        comp.state = 'broken';
+        comp.fadingOut = false;
+        comp.fadeScale = 1.0;
+        _writeComponentInstance(comp);
+        _fadingComps.splice(i, 1);
+      } else {
+        comp.fadeScale = Math.max(0.03, 1 - frac * 0.97);
+        _writeComponentInstance(comp);
+      }
+    }
+    for (let i = _fadingDebris.length - 1; i >= 0; i--) {
+      const db = _fadingDebris[i];
+      db.fadeT = (db.fadeT || 0) + stepDt;
+      const frac = Math.min(1, db.fadeT / RUBBLE_FADE_DUR);
+      if (frac >= 1) {
+        if (db.mesh && db.mesh.parent) db.mesh.parent.remove(db.mesh);
+        if (db._fadeMat) {
+          try { db._fadeMat.dispose(); } catch (_) {}
+          db._fadeMat = null;
+        }
+        _fadingDebris.splice(i, 1);
+      } else {
+        const s = Math.max(0.05, 1 - frac * 0.65);
+        if (db.mesh && db._baseScale) {
+          db.mesh.scale.set(db._baseScale.x * s, db._baseScale.y * s, db._baseScale.z * s);
+        }
+        if (db._fadeMat) db._fadeMat.opacity = Math.max(0, 1 - frac);
       }
     }
   }
@@ -3175,9 +2908,18 @@
       if (db.mesh && db.mesh.parent) db.mesh.parent.remove(db.mesh);
     }
     _debrisPickables.length = 0;
+
+    for (let i = 0; i < _fadingDebris.length; i++) {
+      const db = _fadingDebris[i];
+      if (db.mesh && db.mesh.parent) db.mesh.parent.remove(db.mesh);
+      if (db._fadeMat) { try { db._fadeMat.dispose(); } catch (_) {} db._fadeMat = null; }
+    }
+    _fadingDebris.length = 0;
+    _fadingComps.length = 0;
   }
 
   function disposeStructuralAssemblies() {
+    _simTime = 0;
     if (typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
       for (let a = 0; a < _assemblies.length; a++) {
         const asm = _assemblies[a];
@@ -3205,12 +2947,52 @@
     if (_dynRoot && _dynRoot.parent) _dynRoot.parent.remove(_dynRoot);
     _dynRoot = null;
 
+    // Cleanly dispose every InstancedMesh pool geometry and cloned material
+    if (_pools) {
+      const disposedGeos = new Set();
+      const disposedMats = new Set();
+      const poolKeys = Object.keys(_pools);
+      for (let i = 0; i < poolKeys.length; i++) {
+        const p = _pools[poolKeys[i]];
+        if (!p) continue;
+        if (p.parent) p.parent.remove(p);
+        if (p.geometry && !disposedGeos.has(p.geometry)) {
+          disposedGeos.add(p.geometry);
+          if (typeof p.geometry.dispose === 'function') {
+            try { p.geometry.dispose(); } catch (_) {}
+          }
+        }
+        const mats = Array.isArray(p.material) ? p.material : [p.material];
+        for (let mi = 0; mi < mats.length; mi++) {
+          const m = mats[mi];
+          if (m && !disposedMats.has(m)) {
+            disposedMats.add(m);
+            if (typeof m.dispose === 'function') {
+              try { m.dispose(); } catch (_) {}
+            }
+          }
+        }
+        if (typeof p.dispose === 'function') {
+          try { p.dispose(); } catch (_) {}
+        }
+      }
+      _pools = null;
+    }
+
+    if (_debrisGeo) {
+      try { _debrisGeo.dispose(); } catch (_) {}
+      _debrisGeo = null;
+    }
+    if (_debrisMat) {
+      try { _debrisMat.dispose(); } catch (_) {}
+      _debrisMat = null;
+    }
+
     _assemblies.length = 0;
     _assemblyById.clear();
     _dynamicComps.length = 0;
     _pendingCollapses.length = 0;
     _pendingImpacts.length = 0;
-    _pools = null;
   }
 
   function resetStructuralAssemblies() {
@@ -3237,6 +3019,9 @@
           }
           c.state = 'supported';
           c.shattered = false;
+          c.fadingOut = false;
+          c.fadeT = 0;
+          c.fadeScale = 1.0;
           c.settleTime = 0;
           c.hp = c.maxHp;
           c.pos.copy(c.initPos);

@@ -63,6 +63,7 @@ const TK = {
   shoveRangeBase: 6,
   shoveRangePerLevel: 2,
   shoveDamage: 10,
+  heavyGrabRadius: 10,     // meters — heavy grab captures all valid targets within this radius
 };
 
 // ---- Urban Master Plan bounds & civic plaza spawn ----
@@ -301,19 +302,58 @@ const SENTRY = {
   rebelTtl: 30,         // minimap blip lifetime for a marked rebel
   tkMass: 18,           // kg for TK carry/throw math
 };
-// wanted/heat — GTA-style: crimes vs Combine raise heat; it decays
-// with time, faster when far from the road net ("lost them")
+// wanted/heat — GTA-style: units start in peaceful patrol and treat the player
+// as a civilian until a unit is damaged or TK is used inside an unobstructed
+// sight cone; breaking LOS behind buildings enters a flashing searching cooldown.
 const WANTED = {
   maxLevel: 3,
-  crimeHeat: 30,        // heat per provoked Combine unit
-  killHeat: 15,         // extra heat per Combine kill
-  decayNear: 2.2,       // heat/sec decay near roads
-  decayFar: 6.0,        // heat/sec decay beyond farDist of any road
+  crimeHeat: 32,          // heat for damaging/attacking a unit
+  killHeat: 22,           // extra heat per unit kill / vehicle destruction
+  tkWitnessHeat: 26,      // heat when grab/push/throw is witnessed in sight cone
+  heavyTkWitnessHeat: 40, // heat when heavy grab / heavy throw is witnessed
+  decayNear: 2.2,         // heat/sec decay near roads
+  decayFar: 6.0,          // heat/sec decay beyond farDist of any road
   farDist: 120,
-  graceT: 4,            // no decay for this long after the last crime
-  responseHeat: 45,     // wanted level 2+ spawns response units
-  responseCd: 26,       // seconds between response spawns
-  responseMax: 4,       // max live 'response'-tagged units
+  graceT: 4,              // legacy decay grace timer
+  losGraceT: 2.0,         // seconds without LOS before switching pursuit -> searching
+  searchTimeBase: 10.0,   // base searching cooldown duration (seconds) at Wanted Lv1
+  searchTimePerLv: 4.5,   // extra searching cooldown seconds per higher wanted level
+  troopSightRange: 34,    // unobstructed sight-cone range for foot troops (m)
+  troopSightHalfFov: 1.08,// ~62 deg half-angle (124 deg forward sight cone)
+  vehicleSightRange: 44,  // unobstructed sight-cone range for enforcer vehicles (m)
+  vehicleSightHalfFov: 0.96, // ~55 deg half-angle (110 deg forward sight cone)
+  closeAwarenessR: 2.8,   // 360-deg close personal-space awareness radius (m)
+  responseHeat: 45,       // wanted level 2+ spawns response units
+  responseCd: 26,         // seconds between response spawns
+  responseMax: 4,         // max live 'response'-tagged units
+};
+
+// ---- Enemy-driven Combine Enforcer patrol vehicles ----
+// Street loops aligned to the Master Planner arterial/collector road grid
+// (x, z in {-180, -90, 0, 90, 180}) with lane offsets so cruisers drive cleanly
+// down open avenues and steer around buildings during pursuit.
+const ENFORCER_VEHICLES = {
+  patrolSpeed: 10.5,      // m/s calm street patrol speed
+  searchSpeed: 13.5,      // m/s searching sweep speed
+  pursueSpeedBase: 15.5,  // m/s active pursuit base speed (+per wanted level)
+  pursueSpeedMax: 21.0,   // hard speed cap for smooth building avoidance
+  steerRate: 2.6,         // rad/s max steering turn rate
+  respawnTime: 35,        // seconds before a destroyed cruiser respawns on route
+  hp: 260,
+  routes: [
+    // 1. Civic Core Loop bordering Central Civic Plaza (visible right from spawn)
+    { id: 'cruiser_civic', startIdx: 0, pts: [[3, 2], [87, 2], [87, 87], [3, 87]] },
+    // 2. West Midtown Ring
+    { id: 'cruiser_west',  startIdx: 1, pts: [[-87, 3], [-3, 3], [-3, 87], [-87, 87]] },
+    // 3. North Boulevard Loop
+    { id: 'cruiser_north', startIdx: 0, pts: [[-87, -87], [87, -87], [87, -3], [-87, -3]] },
+    // 4. Primary North-South Arterial Spine
+    { id: 'cruiser_ns',    startIdx: 0, pts: [[3, -162], [3, 162], [-3, 162], [-3, -162]] },
+    // 5. Primary East-West Arterial Spine
+    { id: 'cruiser_ew',    startIdx: 1, pts: [[-162, 3], [162, 3], [162, -3], [-162, -3]] },
+    // 6. South District Loop
+    { id: 'cruiser_south', startIdx: 2, pts: [[-87, 93], [87, 93], [87, 174], [-87, 174]] },
+  ],
 };
 
 // ---- Ground enemies (small health pool, weak to fast TK-thrown props) ----
@@ -362,7 +402,32 @@ const ENEMY_KINDS = {
 // Spider spit — every `every`-th attack lobs a slow arcing glob (not a
 // prop: no body, no TK target). `range` is the max engage distance.
 const SPIDER_SPIT = { range: 15, every: 3, minSpeed: 3, maxSpeed: 11, arc: 0.95, hitR: 0.95, life: 4.5 };
-const ENEMY_SPAWNS = [];
+const ENEMY_SPAWNS = [
+  // Central Civic Plaza & primary arterial patrols (grouped for multi-target heavy grabs)
+  { x: 4,   z: 8,   type: 'enforcer' },
+  { x: 9,   z: 5,   type: 'cop' },
+  { x: 6,   z: 12,  type: 'rifleman' },
+
+  { x: -10, z: 22,  type: 'rebel' },
+  { x: -14, z: 26,  type: 'rebel_rifle' },
+  { x: -8,  z: 28,  type: 'rebel' },
+
+  { x: 28,  z: -6,  type: 'cop' },
+  { x: 33,  z: -4,  type: 'enforcer' },
+  { x: 30,  z: -11, type: 'rifleman' },
+
+  { x: 52,  z: 26,  type: 'rebel' },
+  { x: 56,  z: 22,  type: 'rebel_rifle' },
+
+  { x: 22,  z: 62,  type: 'cop' },
+  { x: 26,  z: 66,  type: 'enforcer' },
+
+  { x: -34, z: -8,  type: 'rifleman' },
+  { x: -38, z: -4,  type: 'cop' },
+
+  { x: -18, z: -42, type: 'rebel' },
+  { x: -14, z: -46, type: 'rebel_rifle' },
+];
 
 const CAMP = {
   x: 0, z: 0,

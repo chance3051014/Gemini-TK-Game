@@ -307,27 +307,42 @@ function updateIntro(dt, time) {
     rig.group.rotation.y += dyaw * Math.min(1, dt * 5);
     if (rig.chest) rig.chest.rotation.y += (turn * 0.5 - rig.chest.rotation.y) * Math.min(1, dt * 4);
     if (rig.neck) rig.neck.rotation.y += (turn * 0.35 - rig.neck.rotation.y) * Math.min(1, dt * 4);
-    // walk cycle — he keeps pace with the player
-    d.phase += dt * 7.2;
-    const sw = Math.sin(d.phase) * 0.5;
-    rig.legL.rotation.x = sw;
-    rig.legR.rotation.x = -sw;
-    rig.armL.rotation.x = -sw * 0.7;
-    // right arm gestures while he talks
-    rig.armR.rotation.x = speaking
-      ? -0.5 + Math.sin(time * 5) * 0.18
-      : sw * 0.7 - 0.15;
-    rig.group.position.y = gy + Math.abs(Math.sin(d.phase)) * 0.04;
+    // Velocity-driven walk cycle with clamped dt and smooth joint lerping
+    const adt = (typeof locoClampDt === 'function') ? locoClampDt(dt) : Math.min(0.05, Math.max(0.0001, dt || 1 / 60));
+    if (!d.loco && typeof locoCreateState === 'function') d.loco = locoCreateState(d.x, d.z, d.phase);
+    if (d.loco && typeof locoStep === 'function') {
+      locoStep(d.loco, d.x, d.z, adt, { grounded: true, noRun: true });
+      d.phase = d.loco.phase;
+      locoApplyRig(d.loco, rig, adt, { legSign: 1, rightArmRest: -0.15, skipRightArm: speaking });
+      if (speaking) {
+        const tgtArmR = -0.5 + Math.sin(time * 4.2) * 0.16;
+        const jA = 1 - Math.exp(-10 * adt);
+        d.loco.armR += (tgtArmR - d.loco.armR) * jA;
+        rig.armR.rotation.x = d.loco.armR;
+      }
+      rig.group.position.y = gy + d.loco.bobY;
+    } else {
+      d.phase += adt * 4.5;
+      const sw = Math.sin(d.phase) * 0.5;
+      rig.legL.rotation.x = sw;
+      rig.legR.rotation.x = -sw;
+      rig.armL.rotation.x = -sw * 0.7;
+      rig.armR.rotation.x = speaking ? -0.5 + Math.sin(time * 4.2) * 0.16 : sw * 0.7 - 0.15;
+      rig.group.position.y = gy + Math.abs(Math.sin(d.phase)) * 0.03;
+    }
     if (rig.gltf) {
-      charGLBSetAnim(rig.gltf, 'walk');
-      rig.gltf.mixer.update(dt);
+      const dState = d.loco ? d.loco.state : 'walk';
+      const dSpd = d.loco ? d.loco.smoothSpd : 1.75;
+      charGLBSetAnim(rig.gltf, dState);
+      if (typeof charGLBSetSpeed === 'function') charGLBSetSpeed(rig.gltf, dState, dSpd, adt);
+      rig.gltf.mixer.update(adt);
       // same layered glance the chest/neck pivots gave the primitive
       // enforcer rig: 50% spine twist + 35% neck lead, exponentially
       // smoothed, applied to the bones after the mixer writes them
       const g = rig.gltf;
       if (g._spineB) {
-        g._yawC = (g._yawC || 0) + (turn * 0.35 - (g._yawC || 0)) * Math.min(1, dt * 4);
-        g._yawN = (g._yawN || 0) + (turn * 0.2 - (g._yawN || 0)) * Math.min(1, dt * 4);
+        g._yawC = (g._yawC || 0) + (turn * 0.35 - (g._yawC || 0)) * (1 - Math.exp(-4 * adt));
+        g._yawN = (g._yawN || 0) + (turn * 0.2 - (g._yawN || 0)) * (1 - Math.exp(-4 * adt));
         charGLBBoneYaw(g._spineB, g._yawC);
         if (g._neckB) charGLBBoneYaw(g._neckB, g._yawN);
       }
@@ -335,6 +350,7 @@ function updateIntro(dt, time) {
   }
 
   // ---- pedestrians: southbound townsfolk on the road edges ----
+  const pedDt = (typeof locoClampDt === 'function') ? locoClampDt(dt) : Math.min(0.05, Math.max(0.0001, dt || 1 / 60));
   for (let i = INTRO.peds.length - 1; i >= 0; i--) {
     const p = INTRO.peds[i];
     if (!p.rig.gltf && p.rig.gltfWant) {
@@ -345,14 +361,27 @@ function updateIntro(dt, time) {
         p.rig.gltf = glb;
       }
     }
-    p.z += p.v * dt;
-    p.rig.group.position.set(p.x, heightAt(p.x, p.z), p.z);
+    if (!p.loco && typeof locoCreateState === 'function') p.loco = locoCreateState(p.x, p.z, p.rig.phase);
+    p.z += p.v * pedDt;
+    if (p.loco && typeof locoStep === 'function') {
+      locoStep(p.loco, p.x, p.z, pedDt, { grounded: true, noRun: true });
+      p.rig.phase = p.loco.phase;
+      locoApplyRig(p.loco, p.rig, pedDt, { legSign: 1 });
+    } else {
+      p.rig.phase += (Math.abs(p.v) * pedDt / 1.95) * Math.PI * 2;
+      const sw = Math.sin(p.rig.phase) * 0.5;
+      p.rig.legL.rotation.x = sw;
+      p.rig.legR.rotation.x = -sw;
+    }
+    p.rig.group.position.set(p.x, heightAt(p.x, p.z) + (p.loco ? p.loco.bobY : 0), p.z);
     p.rig.group.rotation.y = Math.PI; // facing +z (south, toward spawn)
-    p.rig.phase += dt * 7;
-    const sw = Math.sin(p.rig.phase) * 0.5;
-    p.rig.legL.rotation.x = sw;
-    p.rig.legR.rotation.x = -sw;
-    if (p.rig.gltf) { charGLBSetAnim(p.rig.gltf, 'walk'); p.rig.gltf.mixer.update(dt); }
+    if (p.rig.gltf) {
+      const pState = p.loco ? p.loco.state : 'walk';
+      const pSpd = p.loco ? p.loco.smoothSpd : Math.abs(p.v);
+      charGLBSetAnim(p.rig.gltf, pState);
+      if (typeof charGLBSetSpeed === 'function') charGLBSetSpeed(p.rig.gltf, pState, pSpd, pedDt);
+      p.rig.gltf.mixer.update(pedDt);
+    }
     if (p.z > 668) { scene.remove(p.rig.group); INTRO.peds.splice(i, 1); }
   }
 

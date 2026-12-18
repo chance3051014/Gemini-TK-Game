@@ -6,6 +6,19 @@
 let AC = null, masterGain = null, muted = false;
 let _amb = null;
 let _lastRubbleT = -99;
+let _activeVoices = 0;
+const MAX_AUDIO_VOICES = 24;
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (!AC) return;
+    if (document.visibilityState === 'hidden') {
+      if (AC.state === 'running') AC.suspend().catch(() => {});
+    } else if (!muted && AC.state === 'suspended') {
+      AC.resume().catch(() => {});
+    }
+  });
+}
 
 function _makeNoiseBuffer(seconds, pink) {
   const len = Math.floor(AC.sampleRate * seconds);
@@ -125,7 +138,8 @@ function audioUpdateAmbience(dt, rainF, speed, hoverOn, heldMass) {
 }
 
 function tone(o) {
-  if (!AC || muted) return;
+  if (!AC || muted || _activeVoices >= MAX_AUDIO_VOICES) return;
+  _activeVoices++;
   const t0 = AC.currentTime + (o.when || 0);
   const osc = AC.createOscillator();
   const g = AC.createGain();
@@ -136,11 +150,13 @@ function tone(o) {
   g.gain.exponentialRampToValueAtTime(o.vol || 0.2, t0 + (o.attack || 0.01));
   g.gain.exponentialRampToValueAtTime(0.0001, t0 + o.dur);
   osc.connect(g); g.connect(masterGain);
+  osc.onended = () => { _activeVoices = Math.max(0, _activeVoices - 1); };
   osc.start(t0); osc.stop(t0 + o.dur + 0.05);
 }
 let noiseBuf = null;
 function noise(o) {
-  if (!AC || muted) return;
+  if (!AC || muted || _activeVoices >= MAX_AUDIO_VOICES) return;
+  _activeVoices++;
   if (!noiseBuf) noiseBuf = _makeNoiseBuffer(1.0, false);
   const t0 = AC.currentTime + (o.when || 0);
   const src = AC.createBufferSource();
@@ -155,6 +171,7 @@ function noise(o) {
   g.gain.exponentialRampToValueAtTime(o.vol || 0.2, t0 + (o.attack || 0.008));
   g.gain.exponentialRampToValueAtTime(0.0001, t0 + o.dur);
   src.connect(f); f.connect(g); g.connect(masterGain);
+  src.onended = () => { _activeVoices = Math.max(0, _activeVoices - 1); };
   src.start(t0); src.stop(t0 + o.dur + 0.05);
 }
 
@@ -177,8 +194,35 @@ function audioBreak() {
   tone({ f0: 190, f1: 55, dur: 0.1, type: 'square', vol: 0.12 });
 }
 function audioShoot() {
-  noise({ dur: 0.09, f0: 2400, f1: 500, ftype: 'bandpass', q: 0.7, vol: 0.22 });
-  tone({ f0: 160, f1: 60, dur: 0.08, type: 'square', vol: 0.09 });
+  noise({ dur: 0.095, f0: 2600, f1: 420, ftype: 'bandpass', q: 0.65, vol: 0.26 });
+  noise({ dur: 0.045, f0: 4200, f1: 1100, ftype: 'highpass', q: 0.9, vol: 0.14 });
+  tone({ f0: 175, f1: 52, dur: 0.085, type: 'square', vol: 0.11 });
+  // crisp metallic slide-blowback snap
+  tone({ f0: 1280, f1: 680, dur: 0.032, type: 'triangle', vol: 0.045, when: 0.045 });
+}
+function audioClubSwing() {
+  noise({ dur: 0.19, f0: 260, f1: 1150, ftype: 'bandpass', q: 1.5, vol: 0.16 });
+  tone({ f0: 185, f1: 88, dur: 0.14, type: 'triangle', vol: 0.065, when: 0.03 });
+}
+function audioClubHit(heavy) {
+  noise({ dur: 0.14, f0: heavy ? 850 : 1200, f1: 180, ftype: 'bandpass', q: 0.8, vol: heavy ? 0.30 : 0.22 });
+  tone({ f0: heavy ? 130 : 165, f1: 42, dur: 0.12, type: 'triangle', vol: heavy ? 0.24 : 0.16 });
+  tone({ f0: 620, f1: 240, dur: 0.045, type: 'square', vol: 0.05 });
+}
+function audioWeaponEquip(kind) {
+  if (kind === 'gun') {
+    // metallic slide-rack / holster draw click
+    noise({ dur: 0.07, f0: 1800, f1: 900, ftype: 'bandpass', q: 1.4, vol: 0.09 });
+    tone({ f0: 920, f1: 1380, dur: 0.045, type: 'triangle', vol: 0.055, when: 0.04 });
+    tone({ f0: 1180, f1: 760, dur: 0.04, type: 'triangle', vol: 0.05, when: 0.10 });
+  } else if (kind === 'club') {
+    // heavy wood/steel grip draw thump
+    noise({ dur: 0.11, f0: 520, f1: 260, ftype: 'bandpass', q: 1.1, vol: 0.10 });
+    tone({ f0: 210, f1: 115, dur: 0.08, type: 'triangle', vol: 0.07, when: 0.03 });
+  } else {
+    // crisp holster stow rustle
+    noise({ dur: 0.09, f0: 950, f1: 380, ftype: 'lowpass', q: 0.9, vol: 0.075 });
+  }
 }
 function audioEnemyShot(dist) {
   if (!AC || muted) return;

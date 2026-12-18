@@ -113,7 +113,7 @@ function updateShockwaves(dt) {
     const r = waveRadius(w);
     w.mesh.scale.set(r, 1, r); // ring geometry is pre-rotated into XZ
     w.mesh.material.opacity = (1 - k) * 0.85;
-    applyShockwave(w, r);
+    applyShockwave(w, r, dt);
     if (k >= 1) {
       w.active = false;
       w.mesh.visible = false;
@@ -121,7 +121,8 @@ function updateShockwaves(dt) {
   }
 }
 
-function applyShockwave(w, radius) {
+function applyShockwave(w, radius, dt) {
+  const stepDt = Math.min(0.05, Math.max(0.001, dt || 0.016));
   const ox = w.ox, oy = w.oy, oz = w.oz;
   const inBand = (y) => y > oy - 1.4 && y < oy + 4.4;
 
@@ -229,11 +230,39 @@ function applyShockwave(w, radius) {
       const fall = Math.max(0, 1 - dist / w.maxR);
       const dirx = dist > 0.05 ? dx / dist : 0;
       const dirz = dist > 0.05 ? dz / dist : 0;
-      // the player's push hurts — flat TK damage to every enemy it catches
-      if (w.dmg && typeof damageEnemy === 'function') damageEnemy(e, w.dmg, p);
-      e.kbx = (e.kbx || 0) + dirx * (9 + 14 * fall);
-      e.kbz = (e.kbz || 0) + dirz * (9 + 14 * fall);
-      e.kbT = 0.7;
+      // Route through enemyPush so radial push triggers 'push' TK state + physics tumble
+      const pushSpd = 9 + 14 * fall;
+      if (typeof enemyPush === 'function') {
+        enemyPush(e, dirx * pushSpd, 3.0 + 3.2 * fall, dirz * pushSpd, w.dmg || 0, p);
+      } else {
+        if (w.dmg && typeof damageEnemy === 'function') damageEnemy(e, w.dmg, p);
+        e.kbx = (e.kbx || 0) + dirx * pushSpd;
+        e.kbz = (e.kbz || 0) + dirz * pushSpd;
+        e.kbT = 0.7;
+      }
+    }
+  }
+
+  // enforcer vehicles — shockwaves jolt and damage cruisers within radius
+  if (typeof cars !== 'undefined' && Array.isArray(cars)) {
+    for (const c of cars) {
+      if (!c || c.dead || c.held || w.affected.has(c) || !c.body) continue;
+      const p = c.body.position;
+      if (!inBand(p.y)) continue;
+      const dx = p.x - ox, dz = p.z - oz;
+      const dist = Math.sqrt(dx * dx + dz * dz);
+      if (dist > radius) continue;
+      w.affected.add(c);
+      const fall = Math.max(0, 1 - dist / w.maxR);
+      const dirx = dist > 0.05 ? dx / dist : 0;
+      const dirz = dist > 0.05 ? dz / dist : 0;
+      const power = (6 + 9 * fall);
+      c.body.velocity.x += dirx * power;
+      c.body.velocity.y = Math.max(c.body.velocity.y || 0, 2.2 + 2.6 * fall);
+      c.body.velocity.z += dirz * power;
+      c.flying = true;
+      c.flyT = 0;
+      if (w.dmg && typeof damageCar === 'function') damageCar(c, w.dmg * (1.2 + fall), p);
     }
   }
 
@@ -258,9 +287,9 @@ function applyShockwave(w, radius) {
   // modular physics-driven Master Planner structural assemblies (columns, slabs, exterior wall panels)
   if (typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES &&
       STRUCTURAL_ASSEMBLIES.getAssemblies && STRUCTURAL_ASSEMBLIES.getAssemblies().length > 0) {
-    STRUCTURAL_ASSEMBLIES.applyRadialForce(ox, oy, oz, radius, w.maxR, 'shockwave', 0.016, w);
+    STRUCTURAL_ASSEMBLIES.applyRadialForce(ox, oy, oz, radius, w.maxR, 'shockwave', stepDt, w);
   } else if (typeof VORONOI_FRACTURE !== 'undefined' && VORONOI_FRACTURE && VORONOI_FRACTURE.applyRadialForce) {
-    VORONOI_FRACTURE.applyRadialForce(ox, oy, oz, radius, w.maxR, 'shockwave', 0.016, w);
+    VORONOI_FRACTURE.applyRadialForce(ox, oy, oz, radius, w.maxR, 'shockwave', stepDt, w);
   }
 }
 
@@ -395,6 +424,20 @@ function applyTractor(w, dt) {
       e.kbz = a.z / al * spd;
       e.vy = a.y / al * spd;
       e.kbT = Math.max(e.kbT || 0, w.dur - w.t);
+    }
+  }
+
+  // enforcer vehicles — pull cruisers toward the gravity well
+  if (typeof cars !== 'undefined' && Array.isArray(cars)) {
+    for (const c of cars) {
+      if (!c || c.dead || c.held || !c.body) continue;
+      const p = c.body.position;
+      const a = tractorAccel(w, p.x, p.y, p.z);
+      if (!a) continue;
+      c.body.velocity.x += a.x * dt * 0.42;
+      c.body.velocity.y += Math.max(0, a.y * dt * 0.35 + 1.4 * dt);
+      c.body.velocity.z += a.z * dt * 0.42;
+      c.flying = true;
     }
   }
 

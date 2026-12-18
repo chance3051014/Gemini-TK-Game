@@ -1033,8 +1033,9 @@ function _dressStreetFurniture(rng) {
 }
 
 // Public entry point — called once after initSettlement() finishes
-function initWorldDressing() {
-  if (typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE) return;
+function initWorldDressing(opts) {
+  const force = opts === true || !!(opts && opts.force);
+  if (!force && typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE) return;
   if (_mpInitialized) return;
   _mpInitialized = true;
   const rng = makeRng(20260417);

@@ -23,10 +23,15 @@ function initUI() {
     confirmNo: document.getElementById('confirmNoBtn'),
     crossDot: document.getElementById('crossDot'),
     crossRing: document.getElementById('crossRing'),
+    hitMarker: document.getElementById('hitMarker'),
     dmgDir: document.getElementById('dmgDir'),
     energyFill: document.getElementById('energyFill'),
     energyWrap: document.getElementById('energyWrap'),
     hpFill: document.getElementById('hpFill'),
+    hpWrap: document.getElementById('hpWrap'),
+    hpGodBadge: document.getElementById('hpGodBadge'),
+    godToggleBtn: document.getElementById('godToggleBtn'),
+    godPauseBtn: document.getElementById('godPauseBtn'),
     coords: document.getElementById('coords'),
     powerTag: document.getElementById('powerTag'),
     resourceTag: document.getElementById('resourceTag'),
@@ -104,15 +109,31 @@ function initUI() {
   });
   uiSyncQualityBtns();
 
+  if (refs.godToggleBtn) {
+    refs.godToggleBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      audioInit();
+      if (typeof toggleGodMode === 'function') toggleGodMode();
+    });
+  }
+  if (refs.godPauseBtn) {
+    refs.godPauseBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      audioInit();
+      if (typeof toggleGodMode === 'function') toggleGodMode();
+    });
+  }
+  uiSyncGodMode();
+
   window.addEventListener('keydown', (e) => {
-    if (e.code === 'KeyH') refs.help.classList.toggle('hidden');
+    if (e.code === 'KeyH' && !e.repeat) refs.help.classList.toggle('hidden');
     if (e.code === 'KeyP' && !e.repeat && typeof toggleProf === 'function') toggleProf();
     if (e.code === 'KeyG' && !e.repeat && typeof applyGraphicsQuality === 'function') {
       const order = ['low', 'medium', 'high'];
       const cur = typeof gfxTierName === 'function' ? gfxTierName() : 'medium';
       applyGraphicsQuality(order[(order.indexOf(cur) + 1) % order.length]);
     }
-    if (e.code === 'KeyM') {
+    if (e.code === 'KeyM' && !e.repeat) {
       const m = audioMute();
       refs.muteTag.textContent = m ? 'MUTED [M]' : '';
     }
@@ -123,8 +144,25 @@ function initUI() {
 function uiSyncQualityBtns() {
   const cur = typeof gfxTierName === 'function' ? gfxTierName() : 'medium';
   document.querySelectorAll('.gfx-btn').forEach(btn => {
+    if (!btn.dataset.gfx) return;
     btn.classList.toggle('active', btn.dataset.gfx === cur);
   });
+}
+
+let _lastGodUi = null;
+function uiSyncGodMode() {
+  const on = typeof player !== 'undefined' && !!player.god;
+  _lastGodUi = on;
+  if (refs.godToggleBtn) {
+    refs.godToggleBtn.classList.toggle('active', on);
+    refs.godToggleBtn.textContent = on ? 'GOD: ON [U]' : 'GOD: OFF [U]';
+  }
+  if (refs.godPauseBtn) {
+    refs.godPauseBtn.classList.toggle('active', on);
+    refs.godPauseBtn.textContent = on ? 'GOD MODE: ON [U / ~]' : 'GOD MODE: OFF [U / ~]';
+  }
+  if (refs.hpWrap) refs.hpWrap.classList.toggle('god', on);
+  if (refs.hpGodBadge) refs.hpGodBadge.classList.toggle('hidden', !on);
 }
 
 function resetCharacter() {
@@ -179,6 +217,15 @@ function uiSetEnergy(frac) {
   refs.energyWrap.classList.toggle('low', frac < 0.25);
 }
 function uiDamageFlash() { dmgFlash = 0.6; }
+let _hitMarkT = 0, _hitMarkKill = false;
+function uiHitMarker(isKill) {
+  _hitMarkT = isKill ? 0.24 : 0.14;
+  _hitMarkKill = !!isKill;
+  if (refs.hitMarker) {
+    refs.hitMarker.classList.toggle('kill', _hitMarkKill);
+    refs.hitMarker.style.opacity = '1';
+  }
+}
 function uiDeath() { refs.death.style.display = 'flex'; }
 function uiRespawned() { refs.death.style.display = 'none'; }
 
@@ -255,14 +302,24 @@ function uiUpdate(dt) {
   }
 
   dmgFlash = Math.max(0, dmgFlash - dt * 1.8);
+  const isGod = typeof player !== 'undefined' && !!player.god;
+  if (isGod !== _lastGodUi) uiSyncGodMode();
   const hpFrac = Math.max(0, player.hp / PLAYER.hpMax);
   refs.hpFill.style.width = (hpFrac * 100).toFixed(1) + '%';
-  refs.hpFill.style.background = hpFrac < 0.3 ? '#ff5566' : '#59d98c';
+  refs.hpFill.style.background = isGod
+    ? 'linear-gradient(90deg, #e0a82e, #ffe066)'
+    : (hpFrac < 0.3 ? '#ff5566' : '#59d98c');
 
   // vignette: damage flash + low-hp pulse
   let vig = dmgFlash * 0.55;
   if (hpFrac < 0.3 && !player.dead) vig = Math.max(vig, 0.18 + 0.12 * Math.sin(performance.now() / 180));
   refs.vignette.style.opacity = vig.toFixed(2);
+
+  // hitmarker / kill-confirm fade
+  if (_hitMarkT > 0 && refs.hitMarker) {
+    _hitMarkT = Math.max(0, _hitMarkT - dt);
+    refs.hitMarker.style.opacity = (_hitMarkT / (_hitMarkKill ? 0.24 : 0.14)).toFixed(2);
+  }
 
   // damage-direction arc — fades over ~0.9s, rotated toward the attacker
   const hAge = player.hurtT ? now / 1000 - player.hurtT : 99;
@@ -287,29 +344,77 @@ function uiUpdate(dt) {
       (prog.points ? ` · PTS ${prog.points}` : '') +
       (typeof natureConceal === 'function' && natureConceal(player.pos.x, player.pos.z) > 0.4 ? ' · HIDING' : '');
     const pull = typeof tk !== 'undefined' && tk.pullMode;
-    const heavy = typeof tk !== 'undefined' && (tk.heavyGrab || (tk.held && tk.held.kind === 'struct_root'));
+    const heavy = typeof tk !== 'undefined' && (tk.heavyGrab || (tk.held && (tk.held.kind === 'struct_root' || tk.held.kind === 'heavy_group' || tk.held.heavyPull)));
     const tether = typeof tk !== 'undefined' && (tk.tetherSrc || (tk.held && tk.held.tether));
     const seismic = typeof tk !== 'undefined' && tk.held && tk.held.cluster && tk.held.cluster.blocks.length > 1;
-    refs.modeTag.textContent = seismic ? 'TK SEISMIC' : heavy ? 'TK HEAVY' : tether ? 'TK TETHER' : pull ? 'TK PULL' : 'TK PUSH';
-    refs.modeTag.className = seismic || heavy || tether || pull ? 'pull' : 'push';
+    const wpActive = (typeof fpWeapon !== 'undefined' && fpWeapon && fpWeapon.active !== 'none' && fpWeapon.equipW > 0.45 && fpWeapon.tkTuck < 0.45)
+      ? fpWeapon.active : null;
+    if (seismic || heavy || tether || (typeof tk !== 'undefined' && tk.held)) {
+      refs.modeTag.textContent = seismic ? 'TK SEISMIC' : heavy ? 'TK HEAVY' : tether ? 'TK TETHER' : pull ? 'TK PULL' : 'TK HOLD';
+      refs.modeTag.className = 'pull';
+    } else if (wpActive === 'gun') {
+      refs.modeTag.textContent = 'SIDEARM [6/X]';
+      refs.modeTag.className = 'push';
+    } else if (wpActive === 'club') {
+      refs.modeTag.textContent = 'WAR CLUB [7/X]';
+      refs.modeTag.className = 'push';
+    } else {
+      refs.modeTag.textContent = pull ? 'TK PULL' : 'TK PUSH · [6]GUN [7]CLUB';
+      refs.modeTag.className = pull ? 'pull' : 'push';
+    }
     drawMinimap(player.pos, player.yaw);
   }
 
-  // wanted/"spotted"/occupation indicator — Combine heat level, live
-  // drone sighting, and the city-wide occupation alert tier
+  // wanted/"spotted"/occupation indicator — cached DOM key avoids per-frame innerHTML rebuilds
   if (typeof wantedLevel === 'function' && refs.alertTag) {
     const wl = wantedLevel();
+    const wState = typeof wantedState === 'function' ? wantedState() : (wl > 0 ? 'pursuit' : 'peaceful');
+    const sFrac = typeof wantedSearchFrac === 'function' ? wantedSearchFrac() : 0;
     const sp = typeof sentrySpotted === 'function' && sentrySpotted();
     const ol = typeof occupationLevel === 'function' ? occupationLevel() : 0;
     if (wl > 0 || sp || ol > 0) {
-      refs.alertTag.classList.remove('hidden');
-      let html = '';
-      if (ol > 0) html += `<span class="pips">${'▲'.repeat(ol)}</span> ALERT`;
-      if (wl > 0) html += (html ? '<br>' : '') + `<span class="pips">${'▲'.repeat(wl)}</span> WANTED`;
-      if (sp) html += (html ? '<br>' : '') + '◉ SPOTTED';
-      refs.alertTag.innerHTML = html;
-      refs.alertTag.classList.toggle('spotted', sp);
-    } else refs.alertTag.classList.add('hidden');
+      const alertKey = wl + '|' + wState + '|' + (sp ? 1 : 0) + '|' + ol;
+      if (refs._lastAlertKey !== alertKey) {
+        refs._lastAlertKey = alertKey;
+        refs.alertTag.classList.remove('hidden');
+        let html = '';
+        if (wl > 0) {
+          const maxLv = (typeof WANTED !== 'undefined' && WANTED.maxLevel) ? WANTED.maxLevel : 3;
+          const filled = '★'.repeat(wl);
+          const empty = '☆'.repeat(Math.max(0, maxLv - wl));
+          html += `<span class="pips">${filled}<span class="pips-dim">${empty}</span></span> WANTED`;
+          if (wState === 'searching') {
+            html += `<div class="wanted-sub searching-lbl">SEARCHING · EVADE</div>`;
+            html += `<div class="search-bar"><div class="search-fill"></div></div>`;
+          } else {
+            html += `<div class="wanted-sub pursuit-lbl">${sp ? '◉ SPOTTED · PURSUIT' : 'PURSUIT ACTIVE'}</div>`;
+          }
+        } else if (ol > 0) {
+          html += `<span class="pips">${'▲'.repeat(ol)}</span> ALERT`;
+        }
+        if (wl > 0 && ol > 0) {
+          html += `<div class="wanted-occ"><span class="pips">${'▲'.repeat(ol)}</span> CITY ALERT</div>`;
+        }
+        refs.alertTag.innerHTML = html;
+        refs._searchFillEl = refs.alertTag.querySelector('.search-fill');
+        refs.alertTag.classList.toggle('pursuit', wl > 0 && wState === 'pursuit');
+        refs.alertTag.classList.toggle('searching', wl > 0 && wState === 'searching');
+        refs.alertTag.classList.toggle('spotted', sp && wState !== 'searching');
+      }
+      if (wl > 0 && wState === 'searching' && refs._searchFillEl) {
+        const pct = Math.max(0, Math.min(100, sFrac * 100)).toFixed(1) + '%';
+        if (refs._lastSearchPct !== pct) {
+          refs._lastSearchPct = pct;
+          refs._searchFillEl.style.width = pct;
+        }
+      }
+    } else if (refs._lastAlertKey !== 'none') {
+      refs._lastAlertKey = 'none';
+      refs._searchFillEl = null;
+      refs._lastSearchPct = '';
+      refs.alertTag.classList.add('hidden');
+      refs.alertTag.classList.remove('pursuit', 'searching', 'spotted');
+    }
   }
 
   // boss healthbar — nearest living boss within 30 m, hysteresis to 35 m

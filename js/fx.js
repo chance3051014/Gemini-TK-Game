@@ -26,26 +26,44 @@ function makePool(additive, size, opacity) {
     maxLife: new Float32Array(PMAX),
     grav: new Float32Array(PMAX),
     head: 0,
+    dirty: false,
   };
 }
 let poolAdd, poolSoft;
+const _fxCol = new THREE.Color();
 function initFX() {
   poolAdd = makePool(true, 0.32, 0.95);
   poolSoft = makePool(false, 0.55, 0.55);
   for (let i = 0; i < PMAX; i++) { poolAdd.pos[i * 3 + 1] = -9999; poolSoft.pos[i * 3 + 1] = -9999; }
+  poolAdd.pts.geometry.attributes.position.needsUpdate = true;
+  poolSoft.pts.geometry.attributes.position.needsUpdate = true;
+}
+
+function resetFX() {
+  for (const pool of [poolAdd, poolSoft]) {
+    if (!pool) continue;
+    pool.life.fill(0);
+    for (let i = 0; i < PMAX; i++) pool.pos[i * 3 + 1] = -9999;
+    pool.pts.geometry.attributes.position.needsUpdate = true;
+    pool.dirty = false;
+  }
 }
 
 function spawn(pool, x, y, z, vx, vy, vz, life, r, g, b, grav) {
+  if (!pool) return;
   const i = pool.head; pool.head = (pool.head + 1) % PMAX;
   pool.pos[i * 3] = x; pool.pos[i * 3 + 1] = y; pool.pos[i * 3 + 2] = z;
   pool.vel[i * 3] = vx; pool.vel[i * 3 + 1] = vy; pool.vel[i * 3 + 2] = vz;
   pool.col[i * 3] = r; pool.col[i * 3 + 1] = g; pool.col[i * 3 + 2] = b;
   pool.life[i] = pool.maxLife[i] = life;
   pool.grav[i] = grav;
+  pool.dirty = true;
 }
 function burst(pool, x, y, z, count, opt) {
+  if (!pool) return;
   const { speed = 4, up = 2, life = 0.7, color = 0xffffff, grav = 6, spread = 1, jitter = 0.3 } = opt;
-  const c = new THREE.Color(color);
+  _fxCol.set(color);
+  const cr = _fxCol.r, cg = _fxCol.g, cb = _fxCol.b;
   for (let i = 0; i < count; i++) {
     const a = Math.random() * Math.PI * 2;
     const e = (Math.random() - 0.35) * Math.PI * spread;
@@ -53,7 +71,7 @@ function burst(pool, x, y, z, count, opt) {
     spawn(pool, x + (Math.random() - 0.5) * jitter, y + (Math.random() - 0.5) * jitter, z + (Math.random() - 0.5) * jitter,
       Math.cos(a) * Math.cos(e) * s, Math.sin(e) * s + up, Math.sin(a) * Math.cos(e) * s,
       life * (0.6 + Math.random() * 0.7),
-      c.r * (0.7 + Math.random() * 0.5), c.g * (0.7 + Math.random() * 0.5), c.b * (0.7 + Math.random() * 0.5),
+      cr * (0.7 + Math.random() * 0.5), cg * (0.7 + Math.random() * 0.5), cb * (0.7 + Math.random() * 0.5),
       grav);
   }
 }
@@ -68,9 +86,10 @@ function fxImpact(x, y, z, impact) {
     burst(poolSoft, x, y + 0.1, z, 8, { speed: 3.8, up: 0.4, life: 0.75, color: 0x7a7062, grav: 2, spread: 1.4 });
   }
 }
-function fxDebris(x, y, z, colorHex) {
-  burst(poolSoft, x, y, z, 16, { speed: 4.5, up: 3.5, life: 0.9, color: colorHex, grav: 12, spread: 1 });
-  burst(poolAdd, x, y, z, 6, { speed: 3, up: 2, life: 0.25, color: 0xffddaa, grav: 4 });
+function fxDebris(x, y, z, colorHex, count) {
+  const n = count > 0 ? Math.min(32, count) : 16;
+  burst(poolSoft, x, y, z, n, { speed: 4.5, up: 3.5, life: 0.9, color: colorHex, grav: 12, spread: 1 });
+  burst(poolAdd, x, y, z, Math.max(3, Math.round(n * 0.35)), { speed: 3, up: 2, life: 0.25, color: 0xffddaa, grav: 4 });
 }
 function fxExplosion(x, y, z, small) {
   const k = small ? 0.4 : 1;
@@ -115,25 +134,30 @@ function fxDashTrail(x, y, z, dx, dz) {
 }
 
 function updateFX(dt) {
+  const fadeExp = Math.max(0.01, dt * 60);
   for (const pool of [poolAdd, poolSoft]) {
+    if (!pool || !pool.dirty) continue;
     const pos = pool.pos, vel = pool.vel, life = pool.life, grav = pool.grav;
     const attr = pool.pts.geometry.attributes.position;
     const colAttr = pool.pts.geometry.attributes.color;
+    let alive = 0;
     for (let i = 0; i < PMAX; i++) {
       if (life[i] <= 0) continue;
       life[i] -= dt;
       if (life[i] <= 0) { pos[i * 3 + 1] = -9999; continue; }
+      alive++;
       vel[i * 3 + 1] -= grav[i] * dt;
       pos[i * 3] += vel[i * 3] * dt;
       pos[i * 3 + 1] += vel[i * 3 + 1] * dt;
       pos[i * 3 + 2] += vel[i * 3 + 2] * dt;
-      // additive pool fades by darkening toward black
+      // additive pool fades smoothly toward black independent of frame rate
       if (pool === poolAdd) {
-        const f = 0.55 + 0.45 * (life[i] / pool.maxLife[i]);
+        const f = Math.pow(0.55 + 0.45 * (life[i] / pool.maxLife[i]), fadeExp);
         colAttr.array[i * 3] *= f; colAttr.array[i * 3 + 1] *= f; colAttr.array[i * 3 + 2] *= f;
       }
     }
     attr.needsUpdate = true;
     colAttr.needsUpdate = true;
+    pool.dirty = alive > 0;
   }
 }

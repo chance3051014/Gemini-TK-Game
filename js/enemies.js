@@ -17,31 +17,125 @@ const enemies = [];
 // capped FIFO. Visual only: no physics body, not in hit lists, not
 // TK-targetable. (clone() is unusable here — userData.enemy is circular.)
 const CORPSES = [];
-const CORPSE_MAX = 10;
+const CORPSE_MAX = 12;
+const CORPSE_LIFETIME = 5.0; // seconds resting on ground before despawn
+const CORPSE_FADE_DUR = 1.2; // final fade-out window before disposal
 const CORPSE_RIGS = { enforcer: buildEnforcerRig, cop: buildCopRig, rifleman: buildRiflemanRig,
   rebel: buildRebelMeleeRig, rebel_rifle: buildRebelGunRig };
-function makeCorpse(e) {
-  // GLB bodies leave a clone of their own model frozen in the death pose —
-  // the primitive rigs are only the fallback for unskinned kinds. The
-  // clone captures the bone pose at hide time (death clip's last frame,
-  // or mid-keel-over for clip-less models since tilt is still applied).
-  if (e.gltf && e.gltf.root && THREE.SkeletonUtils) {
-    const c = THREE.SkeletonUtils.clone(e.gltf.root);
-    e.gltf.root.updateWorldMatrix(true, false);
-    c.matrix.copy(e.gltf.root.matrixWorld).decompose(c.position, c.quaternion, c.scale);
-    scene.add(c);
-    CORPSES.push(c);
-    while (CORPSES.length > CORPSE_MAX) scene.remove(CORPSES.shift());
-    return;
+
+function _disposeCorpseEntry(entry) {
+  if (!entry) return;
+  const root = entry.root || entry;
+  if (root && typeof root.traverse === 'function') {
+    root.traverse((o) => {
+      if (o.isSkinnedMesh && o.skeleton && typeof o.skeleton.dispose === 'function') {
+        try { o.skeleton.dispose(); } catch (_) {}
+      }
+    });
   }
-  const build = CORPSE_RIGS[e.kind] || buildEnemyRig;
-  const rig = build();
-  rig.group.position.copy(e.mesh.position);
-  rig.group.rotation.y = e.mesh.rotation.y;
-  if (rig.tilt) rig.tilt.rotation.x = -1.45; // frozen mid-fall
-  scene.add(rig.group);
-  CORPSES.push(rig.group);
-  while (CORPSES.length > CORPSE_MAX) scene.remove(CORPSES.shift());
+  if (root && root.parent) root.parent.remove(root);
+  if (entry.fadeMats) {
+    for (let i = 0; i < entry.fadeMats.length; i++) {
+      try { entry.fadeMats[i].mat.dispose(); } catch (_) {}
+    }
+    entry.fadeMats.length = 0;
+  }
+}
+
+function _prepareCorpseFadeMats(root) {
+  const fadeMats = [];
+  if (!root || typeof root.traverse !== 'function') return fadeMats;
+  root.traverse((o) => {
+    if (!o.isMesh || !o.material) return;
+    if (Array.isArray(o.material)) {
+      o.material = o.material.map((m) => {
+        const cm = m && typeof m.clone === 'function' ? m.clone() : m;
+        if (cm) fadeMats.push({ mat: cm, baseOpacity: cm.opacity != null ? cm.opacity : 1 });
+        return cm;
+      });
+    } else if (typeof o.material.clone === 'function') {
+      const cm = o.material.clone();
+      o.material = cm;
+      fadeMats.push({ mat: cm, baseOpacity: cm.opacity != null ? cm.opacity : 1 });
+    }
+  });
+  return fadeMats;
+}
+
+function makeCorpse(e) {
+  let root = null;
+  if (e.gltf && e.gltf.root && THREE.SkeletonUtils) {
+    // Object3D.copy() clones userData via JSON.stringify, which throws on
+    // circular references (e.g. weaponGroup attached under gltf.root carrying
+    // userData.enemy / userData.axe). Temporarily swap to JSON-safe userData.
+    const savedUserData = [];
+    e.gltf.root.traverse((o) => {
+      if (o.userData && Object.keys(o.userData).length > 0) {
+        savedUserData.push([o, o.userData]);
+        o.userData = o.userData.assetClass ? { assetClass: o.userData.assetClass } : {};
+      }
+    });
+    let c = null;
+    try {
+      c = THREE.SkeletonUtils.clone(e.gltf.root);
+    } finally {
+      for (let i = 0; i < savedUserData.length; i++) {
+        savedUserData[i][0].userData = savedUserData[i][1];
+      }
+    }
+    if (c) {
+      e.gltf.root.updateWorldMatrix(true, false);
+      c.matrix.copy(e.gltf.root.matrixWorld).decompose(c.position, c.quaternion, c.scale);
+      root = c;
+    }
+  }
+  if (!root) {
+    const build = CORPSE_RIGS[e.kind] || buildEnemyRig;
+    const rig = build();
+    rig.group.position.copy(e.mesh.position);
+    rig.group.rotation.y = e.mesh.rotation.y;
+    if (rig.tilt) {
+      rig.tilt.rotation.set(e.tilt ? e.tilt.rotation.x : -1.45, e.tilt ? e.tilt.rotation.y : 0, e.tilt ? e.tilt.rotation.z : 0);
+      rig.tilt.position.set(e.tilt ? e.tilt.position.x : 0, e.tilt ? e.tilt.position.y : 0, e.tilt ? e.tilt.position.z : 0);
+    }
+    if (rig.legL && e.legL) rig.legL.rotation.copy(e.legL.rotation);
+    if (rig.legR && e.legR) rig.legR.rotation.copy(e.legR.rotation);
+    if (rig.armL && e.armL) rig.armL.rotation.copy(e.armL.rotation);
+    if (rig.armR && e.armR) rig.armR.rotation.copy(e.armR.rotation);
+    root = rig.group;
+  }
+  const fadeMats = _prepareCorpseFadeMats(root);
+  scene.add(root);
+  const entry = { root, age: 0, lifetime: CORPSE_LIFETIME, fadeDur: CORPSE_FADE_DUR, fadeMats, opacity: 1 };
+  CORPSES.push(entry);
+  while (CORPSES.length > CORPSE_MAX) _disposeCorpseEntry(CORPSES.shift());
+  return entry;
+}
+
+function updateCorpses(dt) {
+  if (!CORPSES.length) return;
+  const h = Math.min(0.05, Math.max(0.0001, dt || 1 / 60));
+  for (let i = CORPSES.length - 1; i >= 0; i--) {
+    const entry = CORPSES[i];
+    if (!entry) { CORPSES.splice(i, 1); continue; }
+    entry.age += h;
+    const fadeStart = entry.lifetime - entry.fadeDur;
+    if (entry.age >= entry.lifetime) {
+      _disposeCorpseEntry(entry);
+      CORPSES.splice(i, 1);
+      continue;
+    }
+    if (entry.age > fadeStart) {
+      const alpha = Math.max(0, Math.min(1, 1 - (entry.age - fadeStart) / Math.max(0.05, entry.fadeDur)));
+      entry.opacity = alpha;
+      for (let m = 0; m < entry.fadeMats.length; m++) {
+        const fm = entry.fadeMats[m];
+        fm.mat.transparent = true;
+        fm.mat.opacity = fm.baseOpacity * alpha;
+        fm.mat.depthWrite = alpha > 0.45;
+      }
+    }
+  }
 }
 
 // ---------- procedural death flop (ragdoll-lite) ----------
@@ -96,11 +190,32 @@ function ragdollMap(e) {
 // falls back to facing when there's no horizontal velocity. `stagger`
 // = survived-impact crumple that recovers; default = death crumple that
 // holds for the corpse clone.
+// Anatomical angular constraints (rad) for damped ragdoll limb integration
+const RAGDOLL_LIMITS = {
+  hips:  { minP: -0.25, maxP: 0.42 },
+  spine: { minP: -0.20, maxP: 0.36 },
+  neck:  { minP: -0.30, maxP: 0.50 },
+  head:  { minP: -0.35, maxP: 0.60 },
+  uaL:   { minP: -0.65, maxP: 0.78, minS: -0.92, maxS: 0.25 },
+  uaR:   { minP: -0.65, maxP: 0.78, minS: -0.25, maxS: 0.92 },
+  faL:   { minP:  0.00, maxP: 1.05 }, // elbows flex forward only
+  faR:   { minP:  0.00, maxP: 1.05 },
+  thL:   { minP: -0.35, maxP: 0.92, minS: -0.32, maxS: 0.15 },
+  thR:   { minP: -0.35, maxP: 0.92, minS: -0.15, maxS: 0.32 },
+  caL:   { minP: -1.02, maxP: 0.05 }, // knees bend backward only
+  caR:   { minP: -1.02, maxP: 0.05 },
+};
+
+function _clampRag(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
 function ragdollStart(e, dx, dz, stagger) {
   const m = ragdollMap(e);
   if (!m) return;
   let fx = dx || 0, fz = dz || 0;
   const fl = Math.hypot(fx, fz);
+  const impulseMag = Math.min(1.0, fl / 14);
   if (fl > 0.5) { fx /= fl; fz /= fl; }
   else { // crumple the way it faces — forward is mesh-local +Z
     const ry = e.mesh ? e.mesh.rotation.y : 0;
@@ -113,46 +228,87 @@ function ragdollStart(e, dx, dz, stagger) {
   push(m.neck); push(m.head);
   push(m.uaL); push(m.faL); push(m.uaR); push(m.faR);
   push(m.thL); push(m.caL); push(m.thR); push(m.caR);
-  e._flop = { t: 0, stagger: !!stagger, fx, fz, m, bones };
+
+  // Per-joint damped angular spring states (angle + angular velocity, zero wild sine flail)
+  const mkJ = (vp, vs) => ({ p: 0, vp: Math.max(-3.6, Math.min(3.6, vp || 0)), s: 0, vs: Math.max(-3.0, Math.min(3.0, vs || 0)) });
+  const k = 1.2 + impulseMag * 1.4;
+  const joints = {
+    hips:  mkJ(0.55 * k),
+    spine: mkJ(0.45 * k),
+    neck:  mkJ(0.75 * k),
+    head:  mkJ(0.95 * k),
+    uaL:   mkJ(0.60 * k, -1.10 * k),
+    uaR:   mkJ(-0.50 * k,  1.10 * k),
+    faL:   mkJ(0.85 * k),
+    faR:   mkJ(0.85 * k),
+    thL:   mkJ(1.05 * k, -0.35 * k),
+    thR:   mkJ(0.95 * k,  0.35 * k),
+    caL:   mkJ(-0.90 * k),
+    caR:   mkJ(-0.90 * k),
+  };
+  e._flop = { t: 0, stagger: !!stagger, fx, fz, m, bones, joints };
 }
 
 function ragdollTick(e, dt) {
   const f = e._flop;
   if (!f) return;
+  const h = Math.min(0.05, Math.max(0.0001, dt || 1 / 60));
   const m = f.m;
-  f.t += dt;
+  const j = f.joints;
+  f.t += h;
   const t = f.t;
-  let env, jenv;
+  let env;
   if (f.stagger) {
-    // fast attack, hold ~0.4 s, release — the unit visibly crumples then
-    // recovers instead of dying
-    env = Math.min(1, t * 10) * Math.max(0, 1 - Math.max(0, t - 0.5) / 0.8);
-    jenv = env;
-    if (t > 1.7) { e._flop = null; return; }
+    env = Math.min(1, t * 8) * Math.max(0, 1 - Math.max(0, t - 0.45) / 0.75);
+    if (t > 1.55) { e._flop = null; return; }
   } else {
-    // ramp to full crumple over ~0.75 s and hold — the corpse clone
-    // captures the settled pose
-    env = t < 0.15 ? (t / 0.15) * 0.6 : Math.min(1, 0.6 + (t - 0.15) / 0.6 * 0.4);
-    jenv = env * Math.exp(-t * 2.2); // dead-weight jiggle decays fast
+    env = Math.min(1, t / 0.55);
   }
   if (env <= 0.001) return;
-  // _rbP = up × fallDir — positive rotation tips a bone's +Y toward the
-  // fall direction; _rbF is the fall direction itself (arm/leg splay axis)
+
+  // Critically damped spring-damper integration per joint with strict anatomical angle limits
+  const settled = !!e._deadGrounded;
+  const omega = settled ? 9.0 : 6.8;
+  const dampRate = settled ? 14.5 : 10.5;
+  const stepJoint = (st, lim, targetP, targetS) => {
+    const tp = _clampRag(targetP * env, lim.minP, lim.maxP);
+    const accP = omega * omega * (tp - st.p) - dampRate * st.vp;
+    st.vp = Math.max(-4.2, Math.min(4.2, st.vp + accP * h));
+    st.p += st.vp * h;
+    if (st.p < lim.minP) { st.p = lim.minP; if (st.vp < 0) st.vp *= -0.12; }
+    else if (st.p > lim.maxP) { st.p = lim.maxP; if (st.vp > 0) st.vp *= -0.12; }
+    if (lim.minS !== undefined) {
+      const ts = _clampRag((targetS || 0) * env, lim.minS, lim.maxS);
+      const accS = omega * omega * (ts - st.s) - dampRate * st.vs;
+      st.vs = Math.max(-3.6, Math.min(3.6, st.vs + accS * h));
+      st.s += st.vs * h;
+      if (st.s < lim.minS) { st.s = lim.minS; if (st.vs < 0) st.vs *= -0.12; }
+      else if (st.s > lim.maxS) { st.s = lim.maxS; if (st.vs > 0) st.vs *= -0.12; }
+    }
+  };
+
+  stepJoint(j.hips,  RAGDOLL_LIMITS.hips,  0.28);
+  stepJoint(j.spine, RAGDOLL_LIMITS.spine, 0.22);
+  stepJoint(j.neck,  RAGDOLL_LIMITS.neck,  0.38);
+  stepJoint(j.head,  RAGDOLL_LIMITS.head,  0.48);
+  stepJoint(j.uaL,   RAGDOLL_LIMITS.uaL,   0.30, -0.68);
+  stepJoint(j.uaR,   RAGDOLL_LIMITS.uaR,  -0.25,  0.68);
+  stepJoint(j.faL,   RAGDOLL_LIMITS.faL,   0.52);
+  stepJoint(j.faR,   RAGDOLL_LIMITS.faR,   0.48);
+  stepJoint(j.thL,   RAGDOLL_LIMITS.thL,   0.72, -0.16);
+  stepJoint(j.thR,   RAGDOLL_LIMITS.thR,   0.68,  0.16);
+  stepJoint(j.caL,   RAGDOLL_LIMITS.caL,  -0.52);
+  stepJoint(j.caR,   RAGDOLL_LIMITS.caR,  -0.48);
+
   _rbF.set(f.fx, 0, f.fz).normalize();
   _rbP.crossVectors(_rbUp, _rbF).normalize();
-  // pass 1 — per bone: if the quaternion still equals our last output the
-  // mixer didn't rewrite it this frame (frozen/dead rig) so keep the
-  // stored un-flopped base; otherwise adopt the fresh pose as base.
-  // Then reset local rot to base so deltas never accumulate.
   for (const en of f.bones) {
     const bq = en.b.quaternion;
     if (!en.out || Math.abs(bq.dot(en.out)) < 0.9999) en.q.copy(bq);
     en.b.quaternion.copy(en.q);
   }
-  // world-axis delta conjugated into the parent bone's frame — same math
-  // as charGLBBoneRot, but applied onto the reset base
   const dRot = (bone, axis, ang) => {
-    if (!bone || !ang) return;
+    if (!bone || !ang || !Number.isFinite(ang)) return;
     const par = bone.parent;
     par.updateWorldMatrix(true, false);
     par.getWorldQuaternion(_rbPQ);
@@ -160,23 +316,21 @@ function ragdollTick(e, dt) {
     _rbQ.setFromAxisAngle(axis, ang).premultiply(_rbPQI).multiply(_rbPQ);
     bone.quaternion.premultiply(_rbQ);
   };
-  const jit = (bone, amp) => amp * Math.sin(t * 15 + bone.id * 1.71) * jenv;
-  if (m.hips) dRot(m.hips, _rbP, 0.30 * env);
-  for (let i = 0; i < m.spine.length; i++) dRot(m.spine[i], _rbP, (0.16 + 0.13 * i) * env);
-  if (m.neck) dRot(m.neck, _rbP, 0.45 * env);
-  if (m.head) dRot(m.head, _rbP, 0.60 * env);
-  // arms — splay about the fall axis, fling forward, flail jitter
-  if (m.uaL) { dRot(m.uaL, _rbF, -0.75 * env); dRot(m.uaL, _rbP, (0.35 + jit(m.uaL, 0.15)) * env); }
-  if (m.uaR) { dRot(m.uaR, _rbF,  0.75 * env); dRot(m.uaR, _rbP, (-0.35 + jit(m.uaR, 0.15)) * env); }
-  if (m.faL) dRot(m.faL, _rbP, (0.55 + jit(m.faL, 0.2)) * env);
-  if (m.faR) dRot(m.faR, _rbP, (0.55 + jit(m.faR, 0.2)) * env);
-  // legs buckle toward the fall, calves fold back
-  if (m.thL) { dRot(m.thL, _rbP, 0.85 * env); dRot(m.thL, _rbF, -0.18 * env); }
-  if (m.thR) { dRot(m.thR, _rbP, 0.85 * env); dRot(m.thR, _rbF,  0.18 * env); }
-  if (m.caL) dRot(m.caL, _rbP, -0.55 * env);
-  if (m.caR) dRot(m.caR, _rbP, -0.55 * env);
-  // remember this frame's output so next tick can tell "mixer rewrote"
-  // from "still holding our flop"
+  if (m.hips) dRot(m.hips, _rbP, j.hips.p);
+  for (let i = 0; i < m.spine.length; i++) {
+    const w = 0.75 + 0.25 * i;
+    dRot(m.spine[i], _rbP, _clampRag(j.spine.p * w, RAGDOLL_LIMITS.spine.minP, RAGDOLL_LIMITS.spine.maxP));
+  }
+  if (m.neck) dRot(m.neck, _rbP, j.neck.p);
+  if (m.head) dRot(m.head, _rbP, j.head.p);
+  if (m.uaL) { dRot(m.uaL, _rbF, j.uaL.s); dRot(m.uaL, _rbP, j.uaL.p); }
+  if (m.uaR) { dRot(m.uaR, _rbF, j.uaR.s); dRot(m.uaR, _rbP, j.uaR.p); }
+  if (m.faL) dRot(m.faL, _rbP, j.faL.p);
+  if (m.faR) dRot(m.faR, _rbP, j.faR.p);
+  if (m.thL) { dRot(m.thL, _rbP, j.thL.p); dRot(m.thL, _rbF, j.thL.s); }
+  if (m.thR) { dRot(m.thR, _rbP, j.thR.p); dRot(m.thR, _rbF, j.thR.s); }
+  if (m.caL) dRot(m.caL, _rbP, j.caL.p);
+  if (m.caR) dRot(m.caR, _rbP, j.caR.p);
   for (const en of f.bones) {
     if (!en.out) en.out = new THREE.Quaternion();
     en.out.copy(en.b.quaternion);
@@ -664,20 +818,106 @@ function buildEnforcerRig() {
   visor.position.set(0, 0.14, 0.19);
   neck.add(visor);
 
-  // baton — shaft + weighted tip; the tip is the melee "weapon"
-  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.045, 0.72, 6), _enfArmor);
-  shaft.position.set(0, -0.88, 0.16);
-  shaft.rotation.x = WEAPON_REST_X * 0.5;
+  // Upgraded multi-part tactical shock baton / club (procedural PBR scratched steel + polymer grip)
+  const wpMats = _getEnemyWeaponPbrMats();
+  const batonG = new THREE.Group();
+  batonG.position.set(0, -0.88, 0.16);
+  batonG.rotation.x = WEAPON_REST_X * 0.5;
+  armR.add(batonG);
+  const bPommel = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.030, 0.05, 8), wpMats.scratchedSteel);
+  bPommel.position.set(0, 0.30, 0);
+  batonG.add(bPommel);
+  const bGrip = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.034, 0.24, 8), wpMats.polymer);
+  bGrip.position.set(0, 0.16, 0);
+  batonG.add(bGrip);
+  const bCollar = new THREE.Mesh(new THREE.CylinderGeometry(0.044, 0.038, 0.05, 8), wpMats.scratchedSteel);
+  bCollar.position.set(0, 0.02, 0);
+  batonG.add(bCollar);
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.034, 0.048, 0.42, 8), wpMats.gunmetal);
+  shaft.position.set(0, -0.20, 0);
   shaft.castShadow = true;
-  armR.add(shaft);
-  const weapon = new THREE.Mesh(_enemyUnitGeo, _enfDark);
-  weapon.scale.set(0.13, 0.13, 0.34);
-  weapon.position.set(0, -1.24, 0.34);
-  weapon.rotation.x = WEAPON_REST_X * 0.5;
+  batonG.add(shaft);
+  const bBand = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.050, 0.06, 8), wpMats.scratchedSteel);
+  bBand.position.set(0, -0.34, 0);
+  batonG.add(bBand);
+  const weapon = new THREE.Mesh(new THREE.CylinderGeometry(0.054, 0.046, 0.18, 8), wpMats.scratchedSteel);
+  weapon.position.set(0, -0.46, 0);
   weapon.castShadow = true;
-  armR.add(weapon);
+  batonG.add(weapon);
 
-  return { group, tilt, chest, neck, legL, legR, armL, armR, weapon };
+  return { group, tilt, chest, neck, legL, legR, armL, armR, weapon, weaponGroup: batonG };
+}
+
+let _enemyWpPbrMats = null;
+function _getEnemyWeaponPbrMats() {
+  if (_enemyWpPbrMats) return _enemyWpPbrMats;
+  if (typeof _buildFpWeaponMaterials === 'function') {
+    _enemyWpPbrMats = _buildFpWeaponMaterials();
+    return _enemyWpPbrMats;
+  }
+  const mkTex = (drawFn, isColor) => {
+    const c = document.createElement('canvas');
+    c.width = c.height = 128;
+    const ctx = c.getContext('2d');
+    if (ctx) drawFn(ctx, 128);
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    if (isColor && typeof THREE.sRGBEncoding !== 'undefined') tex.encoding = THREE.sRGBEncoding;
+    tex.needsUpdate = true;
+    return tex;
+  };
+  const gmMap = mkTex((ctx, s) => {
+    ctx.fillStyle = '#313740'; ctx.fillRect(0, 0, s, s);
+    for (let y = 0; y < s; y += 2) {
+      ctx.fillStyle = (y % 4 === 0) ? 'rgba(205,218,232,0.09)' : 'rgba(12,14,18,0.12)';
+      ctx.fillRect(0, y, s, 1);
+    }
+  }, true);
+  const gmRough = mkTex((ctx, s) => {
+    ctx.fillStyle = '#5c5c5c'; ctx.fillRect(0, 0, s, s);
+    for (let y = 0; y < s; y += 3) {
+      ctx.fillStyle = (y % 6 === 0) ? '#444444' : '#787878';
+      ctx.fillRect(0, y, s, 1);
+    }
+  }, false);
+  const polyMap = mkTex((ctx, s) => {
+    ctx.fillStyle = '#1f2328'; ctx.fillRect(0, 0, s, s);
+    for (let y = 0; y < s; y += 6) {
+      for (let x = 0; x < s; x += 6) {
+        ctx.fillStyle = 'rgba(255,255,255,0.07)'; ctx.fillRect(x, y, 2, 2);
+      }
+    }
+  }, true);
+  const polyBump = mkTex((ctx, s) => {
+    ctx.fillStyle = '#707070'; ctx.fillRect(0, 0, s, s);
+    for (let y = 0; y < s; y += 6) {
+      for (let x = 0; x < s; x += 6) {
+        ctx.fillStyle = '#b4b4b4'; ctx.fillRect(x, y, 2, 2);
+      }
+    }
+  }, false);
+  const stMap = mkTex((ctx, s) => {
+    ctx.fillStyle = '#68707a'; ctx.fillRect(0, 0, s, s);
+    ctx.strokeStyle = 'rgba(220,230,240,0.4)';
+    for (let i = 0; i < 36; i++) {
+      const x = (i * 37) % s, y = (i * 53) % s;
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 24, y + ((i % 3) - 1) * 6); ctx.stroke();
+    }
+  }, true);
+  const wdMap = mkTex((ctx, s) => {
+    ctx.fillStyle = '#523620'; ctx.fillRect(0, 0, s, s);
+    for (let x = 0; x < s; x += 3) {
+      ctx.fillStyle = (x % 6 === 0) ? 'rgba(26,14,6,0.28)' : 'rgba(145,105,68,0.16)';
+      ctx.fillRect(x, 0, 1, s);
+    }
+  }, true);
+  _enemyWpPbrMats = {
+    gunmetal: new THREE.MeshStandardMaterial({ color: 0xffffff, map: gmMap, roughnessMap: gmRough, bumpMap: gmRough, bumpScale: 0.002, metalness: 0.86, roughness: 1.0, side: THREE.FrontSide }),
+    polymer: new THREE.MeshStandardMaterial({ color: 0xffffff, map: polyMap, bumpMap: polyBump, bumpScale: 0.003, metalness: 0.08, roughness: 0.84, side: THREE.FrontSide }),
+    scratchedSteel: new THREE.MeshStandardMaterial({ color: 0xffffff, map: stMap, bumpMap: stMap, bumpScale: 0.003, metalness: 0.84, roughness: 0.42, side: THREE.FrontSide }),
+    wood: new THREE.MeshStandardMaterial({ color: 0xffffff, map: wdMap, bumpMap: wdMap, bumpScale: 0.003, metalness: 0.04, roughness: 0.78, side: THREE.FrontSide }),
+  };
+  return _enemyWpPbrMats;
 }
 
 // Combine cop — ~1.8 m patrol officer. Navy uniform, cap, duty belt,
@@ -732,23 +972,40 @@ function buildCopRig() {
     tilt.add(eye);
   }
 
-  // pistol — slide + grip + muzzle; the muzzle is the melee "weapon" tip
+  // Upgraded multi-part tactical pistol — brushed gunmetal slide, polymer grip & frame,
+  // trigger guard, steel barrel, sights; the muzzle is the melee/fire "weapon" tip
+  const wpMats = _getEnemyWeaponPbrMats();
   const weaponG = new THREE.Group();
   weaponG.position.set(0, -0.56, 0.14);
   armR.add(weaponG);
-  const slide = new THREE.Mesh(_enemyUnitGeo, _weaponMat);
-  slide.scale.set(0.07, 0.09, 0.3);
-  slide.position.set(0, 0.02, 0.12);
+  const frame = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.036, 0.25), wpMats.polymer);
+  frame.position.set(0, -0.004, 0.10);
+  frame.castShadow = true;
+  weaponG.add(frame);
+  const slide = new THREE.Mesh(new THREE.BoxGeometry(0.060, 0.052, 0.27), wpMats.gunmetal);
+  slide.position.set(0, 0.036, 0.11);
   slide.castShadow = true;
   weaponG.add(slide);
-  const grip = new THREE.Mesh(_enemyUnitGeo, _enfDark);
-  grip.scale.set(0.06, 0.14, 0.08);
-  grip.position.set(0, -0.06, -0.02);
-  grip.rotation.x = 0.3;
+  const slideTop = new THREE.Mesh(new THREE.BoxGeometry(0.046, 0.014, 0.265), wpMats.gunmetal);
+  slideTop.position.set(0, 0.066, 0.11);
+  weaponG.add(slideTop);
+  const grip = new THREE.Mesh(new THREE.BoxGeometry(0.054, 0.15, 0.076), wpMats.polymer);
+  grip.position.set(0, -0.074, -0.018);
+  grip.rotation.x = 0.26;
   weaponG.add(grip);
-  const weapon = new THREE.Mesh(_enemyUnitGeo, _weaponMat);
-  weapon.scale.set(0.04, 0.04, 0.1);
-  weapon.position.set(0, 0.03, 0.3);   // muzzle
+  const magBase = new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.018, 0.082), wpMats.gunmetal);
+  magBase.position.set(0, -0.148, -0.036);
+  magBase.rotation.x = 0.26;
+  weaponG.add(magBase);
+  const guard = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.014, 0.085), wpMats.polymer);
+  guard.position.set(0, -0.048, 0.065);
+  weaponG.add(guard);
+  const sightF = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.016, 0.018), wpMats.scratchedSteel);
+  sightF.position.set(0, 0.078, 0.22);
+  weaponG.add(sightF);
+  const weapon = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.09, 8), wpMats.scratchedSteel);
+  weapon.rotation.x = Math.PI * 0.5;
+  weapon.position.set(0, 0.036, 0.28);   // muzzle
   weaponG.add(weapon);
 
   return { group, tilt, legL, legR, armL, armR, weapon, weaponGroup: weaponG };
@@ -808,35 +1065,72 @@ function buildRiflemanRig() {
   visor.position.set(0, 2.08, 0.19);
   tilt.add(visor);
 
-  // assault rifle — receiver + barrel + mag + stock; muzzle = weapon tip
-  const weaponG = new THREE.Group();
+  // Upgraded multi-part PBR Combine tactical assault rifle (replaces primitive box gun)
+  const { weaponGroup: weaponG, weapon } = _buildEnemyMultiPartRifle('tactical');
   weaponG.position.set(0, -0.62, 0.16);
   armR.add(weaponG);
-  const receiver = new THREE.Mesh(_enemyUnitGeo, _weaponMat);
-  receiver.scale.set(0.09, 0.14, 0.55);
-  receiver.position.set(0, 0, 0.05);
-  receiver.castShadow = true;
-  weaponG.add(receiver);
-  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.4, 6), _weaponMat);
-  barrel.rotation.x = Math.PI / 2;
-  barrel.position.set(0, 0.02, 0.5);
-  barrel.castShadow = true;
-  weaponG.add(barrel);
-  const mag = new THREE.Mesh(_enemyUnitGeo, _enfDark);
-  mag.scale.set(0.07, 0.2, 0.12);
-  mag.position.set(0, -0.16, 0.02);
-  mag.rotation.x = 0.2;
-  weaponG.add(mag);
-  const stock = new THREE.Mesh(_enemyUnitGeo, _enfDark);
-  stock.scale.set(0.07, 0.12, 0.22);
-  stock.position.set(0, -0.02, -0.32);
-  weaponG.add(stock);
-  const weapon = new THREE.Mesh(_enemyUnitGeo, _weaponMat);
-  weapon.scale.set(0.04, 0.04, 0.12);
-  weapon.position.set(0, 0.02, 0.72);   // muzzle
-  weaponG.add(weapon);
 
   return { group, tilt, legL, legR, armL, armR, weapon, weaponGroup: weaponG };
+}
+
+// Shared multi-part PBR rifle builder for armed enemy troops ('tactical' for rifleman, 'scavenged' for rebel_rifle)
+function _buildEnemyMultiPartRifle(variant) {
+  const wpMats = _getEnemyWeaponPbrMats();
+  const isScav = variant === 'scavenged';
+  const stockMat = isScav ? wpMats.wood : wpMats.polymer;
+  const guardMat = isScav ? wpMats.wood : wpMats.polymer;
+  const upperMat = wpMats.gunmetal;
+  const accentMat = wpMats.scratchedSteel;
+
+  const weaponG = new THREE.Group();
+  const addBox = (w, h, d, mat, x, y, z, rx) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    if (rx) m.rotation.x = rx;
+    m.castShadow = true;
+    weaponG.add(m);
+    return m;
+  };
+  const addCyl = (rt, rb, len, mat, x, y, z, segs) => {
+    const m = new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, len, segs || 10), mat);
+    m.rotation.x = Math.PI * 0.5;
+    m.position.set(x, y, z);
+    m.castShadow = true;
+    weaponG.add(m);
+    return m;
+  };
+
+  // Upper & lower receiver
+  addBox(0.068, 0.064, 0.34, upperMat, 0, 0.032, 0.04);
+  addBox(0.062, 0.052, 0.28, wpMats.polymer, 0, -0.018, 0.03);
+  // Top tactical picatinny rail / dust cover
+  addBox(0.044, 0.016, 0.31, accentMat, 0, 0.070, 0.05);
+  // Handguard / barrel shroud + gas tube
+  addBox(0.066, 0.066, 0.26, guardMat, 0, 0.022, 0.32);
+  addCyl(0.014, 0.014, 0.24, accentMat, 0, 0.060, 0.33, 8);
+  // Free-float steel barrel
+  addCyl(0.019, 0.021, 0.34, upperMat, 0, 0.034, 0.52, 10);
+  // Angled pistol grip & trigger guard
+  addBox(0.046, 0.145, 0.068, wpMats.polymer, 0, -0.092, -0.055, 0.28);
+  addBox(0.024, 0.014, 0.088, wpMats.polymer, 0, -0.058, 0.018);
+  // Curved magazine & baseplate
+  addBox(0.048, 0.20, 0.092, isScav ? accentMat : wpMats.polymer, 0, -0.145, 0.115, 0.22);
+  addBox(0.054, 0.018, 0.098, upperMat, 0, -0.242, 0.136, 0.22);
+  // Shoulder stock + buttpad
+  addBox(0.056, 0.095, 0.24, stockMat, 0, -0.008, -0.24, isScav ? -0.08 : 0);
+  addBox(0.060, 0.125, 0.032, upperMat, 0, -0.018, -0.365);
+  // Compact optic / iron sights
+  if (!isScav) {
+    addBox(0.042, 0.044, 0.082, upperMat, 0, 0.098, 0.03);
+    addBox(0.014, 0.028, 0.018, accentMat, 0, 0.082, 0.44);
+  } else {
+    addBox(0.022, 0.026, 0.024, accentMat, 0, 0.084, -0.04);
+    addBox(0.014, 0.036, 0.018, accentMat, 0, 0.072, 0.56);
+  }
+  // Muzzle brake / flash hider (returned as `weapon` tip for gunShot origin)
+  const weapon = addCyl(0.024, 0.022, 0.095, accentMat, 0, 0.034, 0.71, 10);
+
+  return { weaponGroup: weaponG, weapon };
 }
 
 // Rebel foot soldier — ~1.75 m. Scavenged hoodie, balaclava, lead
@@ -889,27 +1183,41 @@ function buildRebelMeleeRig() {
     tilt.add(eye);
   }
 
-  // lead pipe — shaft + weighted head; the head is the melee "weapon"
+  // Upgraded multi-part reinforced rebel war club — weathered wood shaft, wrapped grip,
+  // forged steel pommel, collar, twin reinforcement bands & bolted flanges
+  const wpMats = _getEnemyWeaponPbrMats();
   const weaponG = new THREE.Group();
   weaponG.position.set(0, -0.56, 0.14);
   armR.add(weaponG);
-  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.6, 6), _rebGear);
-  shaft.rotation.x = Math.PI / 2;
-  shaft.position.set(0, 0, 0.3);
+  const pommel = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.028, 0.05, 8), wpMats.scratchedSteel);
+  pommel.rotation.x = Math.PI * 0.5;
+  pommel.position.set(0, 0, -0.04);
+  weaponG.add(pommel);
+  const wrap = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.034, 0.22, 8), wpMats.polymer);
+  wrap.rotation.x = Math.PI * 0.5;
+  wrap.position.set(0, 0, 0.08);
+  weaponG.add(wrap);
+  const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.040, 0.036, 0.04, 8), wpMats.scratchedSteel);
+  collar.rotation.x = Math.PI * 0.5;
+  collar.position.set(0, 0, 0.20);
+  weaponG.add(collar);
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.054, 0.032, 0.46, 10), wpMats.wood);
+  shaft.rotation.x = Math.PI * 0.5;
+  shaft.position.set(0, 0, 0.44);
   shaft.castShadow = true;
   weaponG.add(shaft);
-  const head = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.16, 6), _rebDark);
-  head.rotation.x = Math.PI / 2;
-  head.position.set(0, 0, 0.62);
-  head.castShadow = true;
-  weaponG.add(head);
-  const wrap = new THREE.Mesh(_enemyUnitGeo, _rebDark);
-  wrap.scale.set(0.09, 0.09, 0.1);
-  wrap.position.set(0, 0, 0.06);
-  weaponG.add(wrap);
-  const weapon = new THREE.Mesh(_enemyUnitGeo, _weaponMat);
-  weapon.scale.set(0.05, 0.05, 0.08);
-  weapon.position.set(0, 0, 0.72);   // pipe head = melee tip
+  const bandA = new THREE.Mesh(new THREE.CylinderGeometry(0.056, 0.052, 0.045, 10), wpMats.scratchedSteel);
+  bandA.rotation.x = Math.PI * 0.5;
+  bandA.position.set(0, 0, 0.54);
+  weaponG.add(bandA);
+  const bandB = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.060, 0.05, 10), wpMats.scratchedSteel);
+  bandB.rotation.x = Math.PI * 0.5;
+  bandB.position.set(0, 0, 0.65);
+  bandB.castShadow = true;
+  weaponG.add(bandB);
+  const weapon = new THREE.Mesh(new THREE.CylinderGeometry(0.046, 0.056, 0.06, 8), wpMats.scratchedSteel);
+  weapon.rotation.x = Math.PI * 0.5;
+  weapon.position.set(0, 0, 0.71);   // reinforced crown = melee tip
   weaponG.add(weapon);
 
   return { group, tilt, legL, legR, armL, armR, weapon, weaponGroup: weaponG };
@@ -967,66 +1275,92 @@ function buildRebelGunRig() {
     tilt.add(eye);
   }
 
-  // scavenged rifle — taped receiver, wood stock, muzzle = weapon tip
-  const weaponG = new THREE.Group();
+  // Upgraded multi-part PBR scavenged rebel carbine (weathered wood + brushed gunmetal + scratched steel)
+  const { weaponGroup: weaponG, weapon } = _buildEnemyMultiPartRifle('scavenged');
   weaponG.position.set(0, -0.6, 0.16);
   armR.add(weaponG);
-  const receiver = new THREE.Mesh(_enemyUnitGeo, _weaponMat);
-  receiver.scale.set(0.09, 0.14, 0.5);
-  receiver.position.set(0, 0, 0.02);
-  receiver.castShadow = true;
-  weaponG.add(receiver);
-  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.38, 6), _weaponMat);
-  barrel.rotation.x = Math.PI / 2;
-  barrel.position.set(0, 0.02, 0.46);
-  barrel.castShadow = true;
-  weaponG.add(barrel);
-  const mag = new THREE.Mesh(_enemyUnitGeo, _rebDark);
-  mag.scale.set(0.07, 0.18, 0.11);
-  mag.position.set(0, -0.15, 0.0);
-  mag.rotation.x = 0.15;
-  weaponG.add(mag);
-  const stock = new THREE.Mesh(_enemyUnitGeo, _rebGear);
-  stock.scale.set(0.07, 0.12, 0.24);
-  stock.position.set(0, -0.02, -0.32);
-  weaponG.add(stock);
-  const weapon = new THREE.Mesh(_enemyUnitGeo, _weaponMat);
-  weapon.scale.set(0.04, 0.04, 0.12);
-  weapon.position.set(0, 0.02, 0.68);   // muzzle
-  weaponG.add(weapon);
 
   return { group, tilt, legL, legR, armL, armR, weapon, weaponGroup: weaponG };
+}
+
+// Ground height for troops — prefers Master Planner surfaceHeightAt when available
+function enemyGroundHeight(x, z) {
+  const y = (typeof surfaceHeightAt === 'function') ? surfaceHeightAt(x, z) : heightAt(x, z);
+  return Number.isFinite(y) ? y : 0;
+}
+
+// Check if (x, z[, y]) lies inside any legacy building OR Master Planner rotated-OBB building
+function enemyInsideBuilding(x, z, pad, y) {
+  const r = pad !== undefined ? pad : 1.0;
+  if (typeof insideAnyBuilding === 'function' && insideAnyBuilding(x, z, r)) return true;
+  if (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER && MASTER_PLANNER.executed &&
+      MASTER_PLANNER.spatial && typeof MASTER_PLANNER.spatial.queryPoint === 'function') {
+    const hits = MASTER_PLANNER.spatial.queryPoint(x, z, ['building'], r + 0.25);
+    for (let i = 0; i < hits.length; i++) {
+      const rec = hits[i];
+      const o = rec && rec.obb;
+      if (!o || (rec.data && rec.data.collapsed)) continue;
+      if (y !== undefined && (y < o.y0 - 0.1 || y > o.y1 + 0.1)) continue;
+      const dx = x - o.x, dz = z - o.z;
+      const lx = dx * o.cos - dz * o.sin;
+      const lz = dx * o.sin + dz * o.cos;
+      if (Math.abs(lx) <= o.hx + r && Math.abs(lz) <= o.hz + r) return true;
+    }
+  }
+  return false;
+}
+
+// Build a clean 3–4 waypoint patrol loop around (hx, hz) in open space
+function buildEnemyPatrol(hx, hz) {
+  const pts = [{ x: hx, z: hz }];
+  const baseAng = ((Math.abs(Math.round(hx * 7 + hz * 13)) % 360) * Math.PI) / 180;
+  const dists = [7.5, 10.5, 8.5];
+  for (let i = 0; i < 3; i++) {
+    const ang = baseAng + (i * Math.PI * 2) / 3;
+    const rad = dists[i];
+    let wx = hx + Math.cos(ang) * rad;
+    let wz = hz + Math.sin(ang) * rad;
+    if (enemyInsideBuilding(wx, wz, 1.3)) {
+      // Pull halfway back toward home or rotate slightly to stay in open street/plaza
+      let found = false;
+      for (let t = 1; t <= 6; t++) {
+        const a2 = ang + (t % 2 === 0 ? 1 : -1) * Math.ceil(t / 2) * 0.45;
+        const r2 = rad * (t > 3 ? 0.55 : 0.82);
+        const tx = hx + Math.cos(a2) * r2;
+        const tz = hz + Math.sin(a2) * r2;
+        if (!enemyInsideBuilding(tx, tz, 1.3)) { wx = tx; wz = tz; found = true; break; }
+      }
+      if (!found) continue;
+    }
+    pts.push({ x: wx, z: wz });
+  }
+  return pts;
 }
 
 function initEnemies() {
   for (const s of ENEMY_SPAWNS) spawnEnemy(s.x, s.z, s.type, s.g, s.v);
 }
 
-// keep spawns/respawns out of the player's face — returns [x, z] nudged to
-// ≥ ~12 m from the player when the requested point is within 10 m
+// keep spawns/respawns out of the player's face and outside all buildings
 function enemySpawnClear(x, z) {
   const pp = (typeof player !== 'undefined' && player.pos) ? player.pos : { x: SPAWN.x, z: SPAWN.z };
   const dx = x - pp.x, dz = z - pp.z;
   const d = Math.hypot(dx, dz);
   if (d < 10) {
     const a = d > 0.001 ? Math.atan2(dz, dx) : Math.random() * Math.PI * 2;
-    for (let i = 0; i < 8; i++) {
-      const rr = 12 + i * 2;
-      const nx = pp.x + Math.cos(a + (i ? (Math.random() - 0.5) * 0.8 : 0)) * rr;
-      const nz = pp.z + Math.sin(a + (i ? (Math.random() - 0.5) * 0.8 : 0)) * rr;
-      if (!(typeof insideAnyBuilding === 'function' && insideAnyBuilding(nx, nz, 1.2))) return [nx, nz];
-      if (i === 7) return [nx, nz];
+    for (let i = 0; i < 10; i++) {
+      const rr = 12 + i * 2.5;
+      const nx = pp.x + Math.cos(a + (i ? (Math.random() - 0.5) * 0.9 : 0)) * rr;
+      const nz = pp.z + Math.sin(a + (i ? (Math.random() - 0.5) * 0.9 : 0)) * rr;
+      if (!enemyInsideBuilding(nx, nz, 1.3)) return [nx, nz];
+      if (i === 9) return [nx, nz];
     }
   }
-  // never materialize inside a structure — surge/response spawns land
-  // anywhere near a road and road-adjacent buildings swallow them.
-  // insideAnyBuilding covers pending footprints + live block AABBs, so
-  // this also works while the city is still generating.
-  if (typeof insideAnyBuilding === 'function' && insideAnyBuilding(x, z, 1.0)) {
-    for (let i = 0; i < 12; i++) {
-      const a = i * 2.39996, r = 4 + (i >> 3) * 5; // golden-angle spiral out
+  if (enemyInsideBuilding(x, z, 1.3)) {
+    for (let i = 0; i < 24; i++) {
+      const a = i * 2.39996, r = 4 + Math.floor(i / 4) * 4.5; // golden-angle spiral out
       const nx = x + Math.cos(a) * r, nz = z + Math.sin(a) * r;
-      if (!insideAnyBuilding(nx, nz, 1.0)) return [nx, nz];
+      if (!enemyInsideBuilding(nx, nz, 1.3)) return [nx, nz];
     }
   }
   return [x, z];
@@ -1044,7 +1378,7 @@ function spawnEnemy(x, z, kind, g, variant) {
   const isCop = kind === 'cop', isRif = kind === 'rifleman';
   const isRebM = kind === 'rebel', isRebG = kind === 'rebel_rifle';
   const lift = isGiant ? 20 : isBoss ? 1.7 : isBug ? 0.9 : isSpider ? 0.35 : isBarb ? 0.85 : isEnf ? 0.95 : isCop ? 0.88 : isRif ? 0.98 : isRebM ? 0.8 : isRebG ? 0.9 : 0.75; // physics-center height above ground
-  const y = heightAt(x, z) + lift + (isBug ? BUG_SPAWN_ALT : 0);
+  const y = enemyGroundHeight(x, z) + lift + (isBug ? BUG_SPAWN_ALT : 0);
   const rig = isGiant ? buildIceGiantRig() : isBoss ? buildBossRig() : isEnf ? buildEnforcerRig() : isCop ? buildCopRig() : isRif ? buildRiflemanRig() : isRebM ? buildRebelMeleeRig() : isRebG ? buildRebelGunRig() : isBarb ? buildBarbarianRig(g === 'f') : isBug ? buildBugRig() : isSpider ? buildSpiderRig() : buildEnemyRig();
   // rig origin is at the ground — body center sits `lift` up
   rig.group.position.set(x, y - lift, z);
@@ -1054,6 +1388,7 @@ function spawnEnemy(x, z, kind, g, variant) {
 
   const body = new CANNON.Body({ mass: 0 });
   body.type = CANNON.Body.KINEMATIC;
+  body.allowSleep = false; // kinematic AI bodies are driven by velocity; Cannon sleep would freeze patrol/chase permanently
   body.collisionFilterMask = ~8; // never cannon-collide with huts (group 8) — riders overlap them by design; AABB grid handles enemy-vs-hut
   body.addShape(new CANNON.Box(new CANNON.Vec3(
     isGiant ? 5.4 : isBoss ? 0.78 : isEnf ? 0.5 : isBarb ? 0.5 : isSpider ? 0.55 : 0.45,
@@ -1062,6 +1397,7 @@ function spawnEnemy(x, z, kind, g, variant) {
   body.position.set(x, y, z);
   PHYS_WORLD.addBody(body);
 
+  const patrolPts = buildEnemyPatrol(x, z);
   const e = {
     mesh: rig.group, body, held: false,
     hitMeshes,
@@ -1076,12 +1412,28 @@ function spawnEnemy(x, z, kind, g, variant) {
     wings: rig.wingL ? { l: rig.wingL, r: rig.wingR } : null,
     hoverBob: isBug ? BUG_SPAWN_ALT : 0, spitN: 0,
     walkT: Math.random() * 6, dieT: -1,
+    loco: (typeof locoCreateState === 'function') ? locoCreateState(x, z, Math.random() * Math.PI * 2) : null,
     hp: stats.hp, maxHp: stats.hp,
     dead: false, respawnT: 0,
     hx: x, hz: z, phase: Math.random() * Math.PI * 2,
+    patrolPts, patrolIdx: patrolPts.length > 1 ? 1 : 0, patrolPause: 0,
+    aiState: 'patrol',
+    facingYaw: Math.random() * Math.PI * 2,
+    searchAng: Math.random() * Math.PI * 2,
+    // Telekinesis reaction & 3D physics tumble state
+    tkState: 'none', // 'none' | 'grab' | 'push' | 'throw' | 'heavy_grab' | 'heavy_throw'
+    tkStateT: 0,
+    tumbleActive: false,
+    tumblePitch: 0, tumbleRoll: 0, tumbleYaw: 0,
+    tumbleVx: 0, tumbleVy: 0, tumbleVz: 0,
+    recoverT: 0,
+    wallHits: 0, groundHits: 0,
+    lastWallHitT: -10, lastGroundHitT: -10,
+    _prevX: x, _prevZ: z,
     attackCd: 0, kbx: 0, kbz: 0, kbT: 0, vy: 0,
     swingT: 0, vis: true,
   };
+  rig.group.rotation.y = e.facingYaw;
   body.__enemy = e;
   rig.group.traverse(o => { o.userData.enemy = e; });
   body.addEventListener('collide', (ev) => onEnemyCollide(e, ev));
@@ -1119,7 +1471,13 @@ function attachEnemyGLB(e) {
   const glb = charGLBSpawn(ckind.key, ckind.height, { tint: ckind.tint });
   if (!glb) return;
   const keep = new Set();
-  if (rr.weaponGroup) rr.weaponGroup.traverse(o => keep.add(o));
+  if (rr.weaponGroup) {
+    rr.weaponGroup.visible = true;
+    rr.weaponGroup.traverse(o => {
+      keep.add(o);
+      if (o.isMesh) { o.visible = true; o.castShadow = true; }
+    });
+  }
   rr.tilt.traverse(o => { if (o.isMesh && !keep.has(o)) o.visible = false; });
   rr.tilt.add(glb.root);
   charGLBAttachWeapon(glb, rr.weaponGroup, null, e.mesh);
@@ -1213,6 +1571,19 @@ function updateAxes(dt) {
   }
 }
 
+function resetEnemyTumble(e) {
+  e.tkState = 'none';
+  e.tkStateT = 0;
+  e.tumbleActive = false;
+  e.tumblePitch = 0; e.tumbleRoll = 0; e.tumbleYaw = 0;
+  e.tumbleVx = 0; e.tumbleVy = 0; e.tumbleVz = 0;
+  e.recoverT = 0;
+  if (e.tilt) {
+    e.tilt.rotation.set(0, 0, 0);
+    e.tilt.position.set(0, 0, 0);
+  }
+}
+
 function respawnEnemy(e) {
   e.dead = false;
   e.hp = e.maxHp;
@@ -1223,12 +1594,20 @@ function respawnEnemy(e) {
   e._flop = null; // drop any death/stagger crumple — the mixer rewrites bones anyway
   if (e.iceHurl && typeof releaseIceHurl === 'function') releaseIceHurl(e, true);
   e.dieT = -1; e.walkT = Math.random() * 6;
-  e.tilt.rotation.x = 0;
-  e.legL.rotation.x = e.legR.rotation.x = 0;
-  e.armL.rotation.x = 0; e.armR.rotation.x = 0.1;
+  e._deadGrounded = false; e._deadGroundT = 0; e._corpseSpawned = false;
+  e._deadLimbV = null;
+  resetEnemyTumble(e);
+  e.aiState = 'patrol';
+  e.patrolPause = 0;
+  e.legL.rotation.set(0, 0, 0); e.legR.rotation.set(0, 0, 0);
+  e.armL.rotation.set(0, 0, 0); e.armR.rotation.set(0.1, 0, 0);
   e.phase = Math.random() * Math.PI * 2;
   const [rx, rz] = enemySpawnClear(e.hx, e.hz);
-  e.body.position.set(rx, heightAt(rx, rz) + e.lift, rz);
+  e.patrolPts = buildEnemyPatrol(rx, rz);
+  e.patrolIdx = e.patrolPts.length > 1 ? 1 : 0;
+  e.body.position.set(rx, enemyGroundHeight(rx, rz) + e.lift, rz);
+  e._prevX = rx; e._prevZ = rz;
+  if (e.loco && typeof locoResetState === 'function') locoResetState(e.loco, rx, rz, 0.1);
   e.body.velocity.set(0, 0, 0);
   e.body.type = CANNON.Body.KINEMATIC;
   // a kill-queued body may still be in the world (or the queue was
@@ -1253,10 +1632,12 @@ function damageEnemy(e, dmg, point) {
   // morale — taking real damage rattles the unit; a near-lethal hit can
   // break it on the spot (rout hysteresis lives in updateEnemies)
   e.fear = Math.min(4, (e.fear || 0) + (dmg * (1 - (e.stats.armor || 0))) / Math.max(1, e.maxHp) * 2.2);
-  // Combine contractors don't initiate — any harm turns them hostile,
-  // and the alert spreads to squadmates standing nearby
-  if (e.faction === 'combine' && !e.provoked) provokeCombine(e);
+  // Damaging any living unit escalates the wanted system and provokes nearby troops
   const q = point || e.body.position;
+  if (!e.provoked) provokeCombine(e);
+  else if (typeof wantedReportCrime === 'function') {
+    wantedReportCrime(Math.min(18, Math.max(8, dmg * 0.45)), 'unit_damaged', q);
+  }
   fxImpact(q.x, q.y, q.z, Math.min(24, dmg));
   if (typeof spawnDamageNumber === 'function') {
     spawnDamageNumber(q.x, q.y + 0.7, q.z, dmg);
@@ -1267,55 +1648,154 @@ function damageEnemy(e, dmg, point) {
   if (e.hp <= 0) killEnemy(e);
 }
 
-// airborne enemies crack against solid geometry — house walls have cannon
-// bodies + AABBs but can't be TK'd, so they stay solid. Resolves penetration
-// and converts into-wall speed into damage, like a wall-splat landing.
+// Query closest colliding wall (both legacy collision boxes AND Master Planner rotated-OBB buildings)
+function findEnemyWallContact(px, py, pz, r, ey0, ey1) {
+  let best = null;
+  if (typeof forEachCollisionBox === 'function') {
+    forEachCollisionBox(px - r - 0.5, px + r + 0.5, pz - r - 0.5, pz + r + 0.5, (b) => {
+      if (!isFinite(b.minX + b.maxX + b.minZ + b.maxZ + b.y0 + b.y1)) return true;
+      if (b.y1 < ey0 || b.y0 > ey1) return true;
+      const cx = Math.max(b.minX, Math.min(px, b.maxX));
+      const cz = Math.max(b.minZ, Math.min(pz, b.maxZ));
+      const dx = px - cx, dz = pz - cz;
+      const d2 = dx * dx + dz * dz;
+      let nx, nz, depth;
+      if (d2 > 0.0001) {
+        if (d2 > r * r) return true;
+        const d = Math.sqrt(d2);
+        nx = dx / d; nz = dz / d; depth = r - d;
+      } else {
+        const pl = px - b.minX, pr = b.maxX - px, pt = pz - b.minZ, pb = b.maxZ - pz;
+        const m = Math.min(pl, pr, pt, pb);
+        if (m === pl) { nx = -1; nz = 0; depth = pl + r; }
+        else if (m === pr) { nx = 1; nz = 0; depth = pr + r; }
+        else if (m === pt) { nx = 0; nz = -1; depth = pt + r; }
+        else { nx = 0; nz = 1; depth = pb + r; }
+      }
+      if (!best || depth > best.depth) best = { nx, nz, depth, cx, cz, bldg: null };
+      return true;
+    });
+  }
+  // Master Planner rotated-OBB buildings (exact match to player.js OBB conventions)
+  if (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER && MASTER_PLANNER.executed &&
+      MASTER_PLANNER.spatial && typeof MASTER_PLANNER.spatial.queryPoint === 'function') {
+    const hits = MASTER_PLANNER.spatial.queryPoint(px, pz, ['building'], r + 0.35);
+    for (let i = 0; i < hits.length; i++) {
+      const rec = hits[i];
+      const o = rec && rec.obb;
+      if (!o || (rec.data && rec.data.collapsed)) continue;
+      if (ey1 < o.y0 || ey0 > o.y1) continue;
+      const dx = px - o.x, dz = pz - o.z;
+      const lx = dx * o.cos - dz * o.sin;
+      const lz = dx * o.sin + dz * o.cos;
+      const clx = Math.max(-o.hx, Math.min(lx, o.hx));
+      const clz = Math.max(-o.hz, Math.min(lz, o.hz));
+      const dlx = lx - clx, dlz = lz - clz;
+      const d2 = dlx * dlx + dlz * dlz;
+      let lnx, lnz, depth;
+      if (d2 > 0.0001) {
+        if (d2 > r * r) continue;
+        const d = Math.sqrt(d2);
+        lnx = dlx / d; lnz = dlz / d; depth = r - d;
+      } else {
+        const pl = lx + o.hx, pr = o.hx - lx, pt = lz + o.hz, pb = o.hz - lz;
+        const m = Math.min(pl, pr, pt, pb);
+        if (m === pl) { lnx = -1; lnz = 0; depth = pl + r; }
+        else if (m === pr) { lnx = 1; lnz = 0; depth = pr + r; }
+        else if (m === pt) { lnx = 0; lnz = -1; depth = pt + r; }
+        else { lnx = 0; lnz = 1; depth = pb + r; }
+      }
+      // Rotate local normal & contact back to world space (transpose of world->local)
+      const nx = lnx * o.cos + lnz * o.sin;
+      const nz = -lnx * o.sin + lnz * o.cos;
+      const cx = o.x + clx * o.cos + clz * o.sin;
+      const cz = o.z - clx * o.sin + clz * o.cos;
+      if (!best || depth > best.depth) best = { nx, nz, depth, cx, cz, bldg: rec.data || rec };
+    }
+  }
+  return best;
+}
+
+// Enemies collide solidly against legacy buildings AND Master Planner rotated-OBB
+// buildings (with swept substep checks so fast-thrown troops never tunnel).
+// Converts into-wall speed into collision damage, rebound, sparks, and tumble spin.
 function enemyWallHit(e) {
-  if (typeof forEachCollisionBox !== 'function') return;
   const p = e.body.position;
   const he = e.body.shapes && e.body.shapes[0] && e.body.shapes[0].halfExtents;
   const r = he ? Math.max(he.x, he.z) : 0.5;
-  const ey0 = p.y - (he ? he.y : 0.8), ey1 = p.y + (he ? he.y : 0.8);
+  const halfY = he ? he.y : 0.8;
+  const ey0 = p.y - halfY, ey1 = p.y + halfY;
+
+  // Swept substep check for fast-moving pushed/thrown troops so they never tunnel through a wall
   let best = null;
-  forEachCollisionBox(p.x - r - 0.5, p.x + r + 0.5, p.z - r - 0.5, p.z + r + 0.5, (b) => {
-    if (!isFinite(b.minX + b.maxX + b.minZ + b.maxZ + b.y0 + b.y1)) return true;
-    if (b.y1 < ey0 || b.y0 > ey1) return true;
-    const cx = Math.max(b.minX, Math.min(p.x, b.maxX));
-    const cz = Math.max(b.minZ, Math.min(p.z, b.maxZ));
-    const dx = p.x - cx, dz = p.z - cz;
-    const d2 = dx * dx + dz * dz;
-    let nx, nz, depth;
-    if (d2 > 0.0001) {
-      if (d2 > r * r) return true;
-      const d = Math.sqrt(d2);
-      nx = dx / d; nz = dz / d; depth = r - d;
-    } else {
-      // center inside the box — eject along the smallest penetration axis
-      const pl = p.x - b.minX, pr = b.maxX - p.x, pt = p.z - b.minZ, pb = b.maxZ - p.z;
-      const m = Math.min(pl, pr, pt, pb);
-      if (m === pl) { nx = -1; nz = 0; depth = pl + r; }
-      else if (m === pr) { nx = 1; nz = 0; depth = pr + r; }
-      else if (m === pt) { nx = 0; nz = -1; depth = pt + r; }
-      else { nx = 0; nz = 1; depth = pb + r; }
+  const prevX = e._prevX !== undefined ? e._prevX : p.x;
+  const prevZ = e._prevZ !== undefined ? e._prevZ : p.z;
+  const stepDist = Math.hypot(p.x - prevX, p.z - prevZ);
+  if (stepDist > r * 0.85 && stepDist < 12) {
+    const steps = Math.min(6, Math.ceil(stepDist / Math.max(0.25, r * 0.7)));
+    for (let s = 1; s <= steps; s++) {
+      const f = s / steps;
+      const sx = prevX + (p.x - prevX) * f;
+      const sz = prevZ + (p.z - prevZ) * f;
+      const hit = findEnemyWallContact(sx, p.y, sz, r, ey0, ey1);
+      if (hit) {
+        p.x = sx; p.z = sz;
+        best = hit;
+        break;
+      }
     }
-    if (!best || depth > best.depth) best = { nx, nz, depth, cx, cz };
-    return true;
-  });
-  if (!best) return;
-  p.x += best.nx * best.depth;
-  p.z += best.nz * best.depth;
-  const vn = e.kbx * best.nx + e.kbz * best.nz;
+  } else {
+    best = findEnemyWallContact(p.x, p.y, p.z, r, ey0, ey1);
+  }
+  if (!best) return null;
+
+  p.x += best.nx * (best.depth + 0.02);
+  p.z += best.nz * (best.depth + 0.02);
+
+  // Use live body velocity while held, else knockback/flight velocity
+  const vx = e.held ? (e.body.velocity.x || 0) : (e.kbx || 0);
+  const vz = e.held ? (e.body.velocity.z || 0) : (e.kbz || 0);
+  const vn = vx * best.nx + vz * best.nz;
   if (vn < 0) {
     const impact = -vn;
-    e.kbx -= best.nx * vn; e.kbz -= best.nz * vn; // strip the into-wall component
-    if (impact > 6) {
-      const dmg = (impact - 6) * 1.7;
-      damageEnemy(e, dmg, { x: best.cx, y: p.y, z: best.cz });
-      e.kbx += best.nx * impact * 0.22; // small rebound off the face
-      e.kbz += best.nz * impact * 0.22;
-      if (dmg > 14) shakeCamera(0.13);
+    if (!e.held) {
+      e.kbx -= best.nx * vn;
+      e.kbz -= best.nz * vn;
+    } else {
+      e.body.velocity.x -= best.nx * vn;
+      e.body.velocity.z -= best.nz * vn;
+    }
+    const now = _enemySimT;
+    const isTkFlight = e.tkState !== 'none' || e.tumbleActive;
+    const minImpact = isTkFlight ? 4.2 : 6.0;
+    if (impact > minImpact && now - (e.lastWallHitT !== undefined ? e.lastWallHitT : -10) > 0.14) {
+      e.lastWallHitT = now;
+      e.wallHits = (e.wallHits || 0) + 1;
+      const mult = e.tkState === 'heavy_throw' ? 2.4 : e.tkState === 'throw' ? 2.0 : e.tkState === 'push' ? 1.85 : 1.7;
+      const dmg = (impact - (minImpact - 0.5)) * mult;
+      const pt = { x: best.cx, y: p.y, z: best.cz };
+      damageEnemy(e, dmg, pt);
+      if (typeof fxSparks === 'function') fxSparks(pt.x, pt.y, pt.z);
+      if (typeof fxDebris === 'function' && impact > 9) fxDebris(pt.x, pt.y, pt.z, 0xc8c0b4);
+      if (!e.held) {
+        const bounce = e.tkState === 'heavy_throw' ? 0.36 : 0.26;
+        e.kbx += best.nx * impact * bounce;
+        e.kbz += best.nz * impact * bounce;
+        e.vy = Math.max(e.vy || 0, Math.min(5.5, impact * 0.2));
+        e.kbT = Math.max(e.kbT || 0, 0.75);
+        // Wall-splat tumble spin impulse
+        e.tumbleActive = true;
+        e.tumbleVx = (e.tumbleVx || 0) * -0.45 + best.nz * Math.min(10, impact * 0.55);
+        e.tumbleVz = (e.tumbleVz || 0) * -0.45 - best.nx * Math.min(10, impact * 0.55);
+        e.tumbleVy = (Math.random() - 0.5) * Math.min(9, impact * 0.6);
+        e.recoverT = Math.max(e.recoverT || 0, 0.55);
+      }
+      if (!e.dead && impact > 7.5) ragdollStart(e, e.kbx || best.nx * 4, e.kbz || best.nz * 4, true);
+      if (dmg > 12 && typeof shakeCamera === 'function') shakeCamera(Math.min(0.22, 0.08 + dmg * 0.004));
+      if (dmg > 10 && typeof audioBreak === 'function') audioBreak();
     }
   }
+  return best;
 }
 
 function onEnemyCollide(e, ev) {
@@ -1358,20 +1838,29 @@ function onEnemyCollide(e, ev) {
 function killEnemy(e) {
   if (e.dead) return;
   e.dead = true;
+  if (e.held) { e.held = false; e.pinned = false; }
   if (e.ridingHut) { // bail out of the rider manifest — the hut gets lighter
     const i = e.ridingHut.riders.indexOf(e);
     if (i >= 0) e.ridingHut.riders.splice(i, 1);
     e.ridingHut = null;
   }
-  e.dieT = 0; // keel over in updateEnemies, then hide
-  // procedural crumple — clip-less rigs need it to fold at all, clip
-  // rigs get it layered on top of the death animation. kbx/kbz carry the
-  // throw/knockback momentum (kinematic bodies keep stale .velocity)
+  e.dieT = 0; // fall under gravity until grounded, settle, then spawn fading corpse
+  e._deadGrounded = false;
+  e._deadGroundT = 0;
+  e._corpseSpawned = false;
+  e._deadLimbV = { legL: 0, legR: 0, armL: 0, armR: 0 };
+  // Damp any excessive midair spin so dead bodies tumble naturally with torso weight
+  e.tumbleVx = Math.max(-5.5, Math.min(5.5, e.tumbleVx || 0));
+  e.tumbleVy = Math.max(-4.5, Math.min(4.5, e.tumbleVy || 0));
+  e.tumbleVz = Math.max(-5.5, Math.min(5.5, e.tumbleVz || 0));
+  // procedural damped crumple with joint constraints
   ragdollStart(e, e.kbx, e.kbz);
-  // GLB bodies with a real death clip play it — the corpse clone then
-  // captures the finished pose instead of a mid-tip snapshot
-  if (e.gltf && typeof charGLBSetAnim === 'function' && charGLBSetAnim(e.gltf, 'death')) {
-    e._dieHideT = 1.7;
+  const kp = e.body.position;
+  const kGround = enemyGroundHeight(kp.x, kp.z) + e.lift;
+  const killedAirborne = kp.y > kGround + 0.35 || Math.abs(e.vy || 0) > 1.8 || Math.hypot(e.kbx || 0, e.kbz || 0) > 5.5;
+  e._dieHideT = 0;
+  if (!killedAirborne && e.gltf && typeof charGLBSetAnim === 'function' && charGLBSetAnim(e.gltf, 'death')) {
+    e._dieHideT = 1.25;
     if (e.gltf.mixer) e.gltf.mixer.update(0.001); // start the clip this frame
   }
   e.respawnT = (e.stats && e.stats.respawn) || (e.boss ? 120 : ENEMY.respawnTime); // bosses return slowly
@@ -1397,11 +1886,13 @@ function killEnemy(e) {
   }
   fxDebris(p.x, p.y, p.z, 0xff4455);
   audioBreak();
-  // killing a Combine unit is a second, smaller charge on top of the
-  // provocation heat — murders count double in the eyes of the law
-  if (e.faction === 'combine' && typeof sentryCrime === 'function') sentryCrime(WANTED.killHeat);
+  // killing a unit escalates wanted heat
+  if (typeof wantedReportCrime === 'function') wantedReportCrime(WANTED.killHeat, 'unit_killed', p);
+  else if (e.faction === 'combine' && typeof sentryCrime === 'function') sentryCrime(WANTED.killHeat);
   awardTkXp(14);
   if (e.boss && typeof addSkillPoint === 'function') addSkillPoint('boss down'); // GORM / JOTUN pay in points
+  if (typeof triggerHitStop === 'function') triggerHitStop(e.boss ? 0.065 : 0.036);
+  if (typeof uiHitMarker === 'function') uiHitMarker(true);
   shakeCamera(0.18);
   if (typeof storyOnKill === 'function') storyOnKill(e);
 }
@@ -1421,25 +1912,28 @@ function enemyBlastFear(x, y, z, R) {
   }
 }
 
-// Combine squad alert — harming one contractor provokes it and any
-// Combine allies within ~24 m. Toast is throttled so picking off a
-// patrol doesn't spam the feed.
-let _provokeToastT = 0;
+// Squad alert — harming or attacking a unit provokes it, spreads to nearby
+// squadmates, and triggers wanted escalation via sentries.js.
+let _provokeToastT = -99;
 function provokeCombine(e) {
-  const now = performance.now() / 1000;
+  const now = _enemySimT;
   e.provoked = true;
-  e.provokedT = now; // stand-down sweep keys off this once heat runs cold
-  // harming a contractor is a crime — feeds the wanted/heat meter that
-  // surveillance drones and response units key off (js/sentries.js)
-  if (typeof sentryCrime === 'function') sentryCrime(WANTED.crimeHeat);
+  e.provokedT = now;
+  if (typeof wantedReportCrime === 'function') {
+    wantedReportCrime(WANTED.crimeHeat, 'unit_attacked', e.body ? e.body.position : null);
+  } else if (typeof sentryCrime === 'function') {
+    sentryCrime(WANTED.crimeHeat);
+  }
   for (const o of enemies) {
-    if (o === e || o.dead || o.faction !== 'combine' || o.provoked) continue;
+    if (o === e || o.dead || o.provoked) continue;
     const dx = o.body.position.x - e.body.position.x, dz = o.body.position.z - e.body.position.z;
     if (dx * dx + dz * dz < 576) { o.provoked = true; o.provokedT = now; }
   }
   if (now - _provokeToastT > 8) {
     _provokeToastT = now;
-    if (typeof uiToast === 'function') uiToast('COMBINE ALERT', 'they know you\'re hostile');
+    if (typeof uiToast === 'function' && (typeof wantedLevel !== 'function' || wantedLevel() === 0)) {
+      uiToast('COMBINE ALERT', 'they know you\'re hostile');
+    }
   }
 }
 
@@ -1456,35 +1950,192 @@ function enemyHitMeshes() {
   for (const e of enemies) if (!e.dead && !e.held && e.vis) out.push(...e.hitMeshes);
   return out;
 }
-function enemyGrab(e) {
+
+// TK State 1 & 4: grab / heavy_grab — suspend troop with dangling struggle & flail
+function enemyGrab(e, isHeavy) {
   if (!e || e.dead || e.held) return false;
   e.held = true; e.pinned = false; e.body.allowSleep = false; e.kbT = 0; e.swingT = 0;
+  e.tkState = isHeavy ? 'heavy_grab' : 'grab';
+  e.tkStateT = 0;
+  e.aiState = 'tk';
+  e.tumbleActive = true;
+  e.recoverT = 0;
+  // Seed immediate airborne dangle/roll sway (stronger on heavy grab)
+  const amp = isHeavy ? 1.4 : 0.85;
+  e.tumbleVx = (Math.random() - 0.5) * 3.2 * amp;
+  e.tumbleVz = (Math.random() - 0.5) * 3.6 * amp;
+  e.tumbleVy = (isHeavy ? 1.8 : 0.7) * (Math.random() < 0.5 ? -1 : 1);
+  if (!e.provoked) provokeCombine(e);
+  else if (typeof wantedReportCrime === 'function') {
+    wantedReportCrime(isHeavy ? WANTED.heavyTkWitnessHeat : WANTED.tkWitnessHeat, isHeavy ? 'tk_heavy_grab' : 'tk_grab', e.body.position);
+  }
   e.legL.rotation.x = e.legR.rotation.x = 0;
   e.armL.rotation.x = 0; e.armR.rotation.x = 0.1;
+  if (e.loco && typeof locoResetState === 'function' && e.body) {
+    locoResetState(e.loco, e.body.position.x, e.body.position.z, 0.1);
+  }
   return true;
 }
-function enemyRelease(e) {
+
+// TK State 2: push (targeted shove or radial shockwave) — knockback + upward pop + 3D tumble
+function enemyPush(e, vx, vy, vz, dmg, point) {
+  if (!e || e.dead || e.held) return false;
+  const kbs = enemyKbScale(e);
+  const pvx = (Number.isFinite(vx) ? vx : 0) * kbs;
+  const pvz = (Number.isFinite(vz) ? vz : 0) * kbs;
+  const pvy = Math.max(2.6 * kbs, (Number.isFinite(vy) ? vy : 2.6) * kbs);
+  e.kbx = (e.kbx || 0) + pvx;
+  e.kbz = (e.kbz || 0) + pvz;
+  e.vy = Math.max(e.vy || 0, pvy);
+  e.kbT = Math.max(e.kbT || 0, 1.15);
+  e.tkState = 'push';
+  e.tkStateT = 0;
+  e.aiState = 'tk';
+  e.tumbleActive = true;
+  e.recoverT = 0.65;
+  const spd = Math.hypot(pvx, pvz);
+  const nx = spd > 0.01 ? pvx / spd : 0;
+  const nz = spd > 0.01 ? pvz / spd : 1;
+  // Pitch backward head-over-heels along the push direction + roll/yaw tumble
+  const spin = Math.min(11, 3.8 + spd * 0.42);
+  e.tumbleVx = nz * spin;
+  e.tumbleVz = -nx * spin + (Math.random() - 0.5) * 3.0;
+  e.tumbleVy = (Math.random() - 0.5) * 5.2;
+  if (!e.provoked) provokeCombine(e);
+  else if (typeof wantedReportCrime === 'function') {
+    wantedReportCrime(WANTED.tkWitnessHeat, 'tk_push', point || e.body.position);
+  }
+  if (dmg && dmg > 0) damageEnemy(e, dmg, point || e.body.position);
+  if (!e.dead) ragdollStart(e, e.kbx, e.kbz, true);
+  return true;
+}
+
+// TK State 3 & 5: throw / heavy_throw — ballistic launch with full 3D physics tumble
+function enemyRelease(e, opts) {
   if (!e) return;
   const b = e.body;
-  e.kbx = b.velocity.x; e.kbz = b.velocity.z; e.kbT = 0.9;
-  e.vy = b.velocity.y;
+  const heavy = !!(opts && opts.heavy);
+  const vx = Number.isFinite(b.velocity.x) ? b.velocity.x : 0;
+  const vy = Number.isFinite(b.velocity.y) ? b.velocity.y : 0;
+  const vz = Number.isFinite(b.velocity.z) ? b.velocity.z : 0;
+  e.kbx = vx; e.kbz = vz;
+  e.vy = vy;
   e.held = false; e.body.type = CANNON.Body.KINEMATIC;
   if (typeof player !== 'undefined' && player.pos) {
     const p = b.position, dx = p.x - player.pos.x, dz = p.z - player.pos.z;
     const d = Math.hypot(dx, dz);
     const kbs = enemyKbScale(e);
-    if (d < 2.4 && d > 0.001) { e.kbx = dx / d * 7 * kbs; e.kbz = dz / d * 7 * kbs; e.kbT = 0.7; }
+    if (d < 2.4 && d > 0.001 && Math.hypot(e.kbx, e.kbz) < 6) {
+      e.kbx = dx / d * 7 * kbs; e.kbz = dz / d * 7 * kbs;
+    }
   }
+  const spd0 = Math.hypot(e.kbx, e.vy, e.kbz);
+  if (spd0 > 32.0 && spd0 > 1e-4) {
+    const f = 32.0 / spd0;
+    e.kbx *= f; e.vy *= f; e.kbz *= f;
+  }
+  const hSpd = Math.hypot(e.kbx, e.kbz);
+  const spd = Math.hypot(e.kbx, e.vy, e.kbz);
+  e.tkState = heavy ? 'heavy_throw' : 'throw';
+  e.tkStateT = 0;
+  e.aiState = 'tk';
+  e.kbT = Math.max(0.95, Math.min(2.6, 0.8 + spd * 0.065));
+  if (hSpd > 3.5 && e.vy < 1.8 && e.vy > -1.0) e.vy = Math.max(e.vy, heavy ? 3.2 : 2.2);
+  // Launch physics tumble proportional to throw speed (amplified for heavy_throw)
+  e.tumbleActive = true;
+  e.recoverT = heavy ? 0.85 : 0.6;
+  const nx = hSpd > 0.01 ? e.kbx / hSpd : 0;
+  const nz = hSpd > 0.01 ? e.kbz / hSpd : 1;
+  const spinMag = Math.min(14, (heavy ? 5.5 : 3.2) + spd * (heavy ? 0.42 : 0.32));
+  e.tumbleVx = nz * spinMag + (Math.random() - 0.5) * 2.2;
+  e.tumbleVz = -nx * spinMag + (Math.random() - 0.5) * 2.6;
+  e.tumbleVy = (Math.random() - 0.5) * (heavy ? 7.5 : 5.0);
+  if (!e.dead && spd > 6.5) ragdollStart(e, e.kbx, e.kbz, true);
 }
+
+// Integrate 3D physics tumble and upright recovery safely onto e.tilt
+function updateEnemyTumble(e, dt, time, airborne) {
+  if (!e.tilt) return;
+  e.tkStateT = (e.tkStateT || 0) + dt;
+
+  if (e.held) {
+    // Suspended TK dangle & struggle — heavy grab swings wider and faster
+    const heavy = e.tkState === 'heavy_grab';
+    const spd = Math.hypot(e.body.velocity.x || 0, e.body.velocity.z || 0);
+    const freq = heavy ? 6.8 : 4.8;
+    const t = (time || 0) * freq + (e.phase || 0);
+    const wantPitch = Math.sin(t) * (heavy ? 0.42 : 0.26) + Math.min(0.45, spd * 0.025);
+    const wantRoll = Math.cos(t * 1.23) * (heavy ? 0.48 : 0.30);
+    const k = Math.min(1, dt * 8);
+    e.tumblePitch += (wantPitch - (e.tumblePitch || 0)) * k;
+    e.tumbleRoll += (wantRoll - (e.tumbleRoll || 0)) * k;
+    e.tumbleYaw = (e.tumbleYaw || 0) + (heavy ? 1.5 : 0.65) * dt;
+  } else if (e.tumbleActive) {
+    const damp = airborne ? Math.exp(-dt * 0.55) : Math.exp(-dt * 5.2);
+    e.tumbleVx = (e.tumbleVx || 0) * damp;
+    e.tumbleVy = (e.tumbleVy || 0) * damp;
+    e.tumbleVz = (e.tumbleVz || 0) * damp;
+    e.tumblePitch = (e.tumblePitch || 0) + e.tumbleVx * dt;
+    e.tumbleRoll = (e.tumbleRoll || 0) + e.tumbleVz * dt;
+    e.tumbleYaw = (e.tumbleYaw || 0) + e.tumbleVy * dt;
+
+    const spinSpd = Math.hypot(e.tumbleVx, e.tumbleVy, e.tumbleVz);
+    const horizSpd = Math.hypot(e.kbx || 0, e.kbz || 0);
+    if (!airborne && spinSpd < 1.6 && horizSpd < 2.2) {
+      e.recoverT = Math.max(0, (e.recoverT || 0) - dt);
+      // Wrap angles to [-PI, PI] before smoothly righting upright
+      const wrap = (a) => {
+        let r = a % (Math.PI * 2);
+        if (r > Math.PI) r -= Math.PI * 2;
+        if (r < -Math.PI) r += Math.PI * 2;
+        return r;
+      };
+      e.tumblePitch = wrap(e.tumblePitch);
+      e.tumbleRoll = wrap(e.tumbleRoll);
+      e.tumbleYaw = wrap(e.tumbleYaw);
+      const rk = Math.min(1, dt * 6.5);
+      e.tumblePitch *= (1 - rk);
+      e.tumbleRoll *= (1 - rk);
+      e.tumbleYaw *= (1 - rk);
+      if (e.recoverT <= 0 && Math.abs(e.tumblePitch) < 0.04 && Math.abs(e.tumbleRoll) < 0.04) {
+        resetEnemyTumble(e);
+        return;
+      }
+    }
+  } else {
+    if (e.tilt.rotation.x !== 0 || e.tilt.rotation.z !== 0 || e.tilt.rotation.y !== 0) {
+      e.tilt.rotation.set(0, 0, 0);
+      e.tilt.position.set(0, 0, 0);
+    }
+    return;
+  }
+
+  // Finite guard before writing Three.js transforms
+  const px = Number.isFinite(e.tumblePitch) ? e.tumblePitch : 0;
+  const ry = Number.isFinite(e.tumbleYaw) ? e.tumbleYaw : 0;
+  const rz = Number.isFinite(e.tumbleRoll) ? e.tumbleRoll : 0;
+  e.tilt.rotation.set(px, ry, rz);
+  // Keep torso centered during tumble so head-over-heels spins don't clip underground
+  const uprightCos = Math.cos(px) * Math.cos(rz);
+  e.tilt.position.set(0, e.lift * Math.max(0, 1 - uprightCos) * 0.55, 0);
+}
+
 function enemySendHome(e) {
   if (!e || e.dead) return;
   e.held = false; e.pinned = false; e.kbx = 0; e.kbz = 0; e.kbT = 0; e.vy = 0; e.attackCd = 0;
+  e.provoked = false; e.fear = 0; e.routed = false; e.suppressT = 0;
   e.slamReady = true; e.ridingHut = null;
+  resetEnemyTumble(e);
+  e.aiState = 'patrol';
   const b = e.body;
   b.type = CANNON.Body.KINEMATIC;
   b.velocity.set(0, 0, 0); b.angularVelocity.set(0, 0, 0);
   const [sx, sz] = enemySpawnClear(e.hx, e.hz);
-  b.position.set(sx, heightAt(sx, sz) + e.lift, sz);
+  e.patrolPts = buildEnemyPatrol(sx, sz);
+  e.patrolIdx = e.patrolPts.length > 1 ? 1 : 0;
+  b.position.set(sx, enemyGroundHeight(sx, sz) + e.lift, sz);
+  e._prevX = sx; e._prevZ = sz;
+  if (e.loco && typeof locoResetState === 'function') locoResetState(e.loco, sx, sz, 0.1);
   e.mesh.position.set(b.position.x, b.position.y - e.lift, b.position.z);
 }
 
@@ -1494,13 +2145,14 @@ function resetEnemies() {
   spits.length = 0;
   for (const s of shots) scene.remove(s.mesh);
   shots.length = 0;
-  for (const c of CORPSES) scene.remove(c);
+  for (const c of CORPSES) _disposeCorpseEntry(c);
   CORPSES.length = 0;
   for (const e of enemies) {
     e.held = false; e.pinned = false; e.kbx = 0; e.kbz = 0; e.kbT = 0; e.vy = 0;
+    e.provoked = false; e.fear = 0; e.routed = false; e.suppressT = 0;
     e.slamReady = true; e.ridingHut = null;
     e.attackCd = 0; e.swingT = 0; e.dieT = -1;
-    e.tilt.rotation.x = 0;
+    resetEnemyTumble(e);
     e.legL.rotation.x = e.legR.rotation.x = 0;
     e.armL.rotation.x = 0; e.armR.rotation.x = 0.1;
     if (e.dead) respawnEnemy(e); else enemySendHome(e);
@@ -1583,6 +2235,13 @@ function updateEnemyProjectiles(dt, playerPos) {
     const p = rec.body.position;
     const dx = p.x - playerPos.x, dy = p.y - (playerPos.y + 0.9), dz = p.z - playerPos.z;
     if (dx * dx + dy * dy + dz * dz < 0.85) {
+      if (typeof player !== 'undefined' && player && player.vel) {
+        const vx = rec.body.velocity.x || 0, vz = rec.body.velocity.z || 0;
+        const vl = Math.hypot(vx, vz) || 1;
+        player.vel.x += (vx / vl) * 2.4;
+        player.vel.z += (vz / vl) * 2.4;
+      }
+      if (typeof shakeCamera === 'function') shakeCamera(0.12);
       damagePlayer(rec.enemyProj.dmg, 'enemy', rec.enemyProj.fromX, rec.enemyProj.fromZ);
       fxImpact(p.x, p.y, p.z, 8);
       removeProp(rec); // the rock bursts on impact
@@ -1641,6 +2300,7 @@ function updateShots(dt, playerPos) {
       const h = dt / nSub;
       s.x += s.vx * h; s.y += s.vy * h; s.z += s.vz * h;
       if (s.y < heightAt(s.x, s.z) + 0.05) dead = true;
+      else if (enemyInsideBuilding(s.x, s.z, 0.05, s.y)) dead = true;
       else if (typeof forEachCollisionBox === 'function') {
         let hitBox = false;
         forEachCollisionBox(s.x - 0.1, s.x + 0.1, s.z - 0.1, s.z + 0.1, (b) => {
@@ -1653,6 +2313,12 @@ function updateShots(dt, playerPos) {
       if (!dead) {
         const dx = s.x - playerPos.x, dy = s.y - (playerPos.y + 1.0), dz = s.z - playerPos.z;
         if (dx * dx + dy * dy + dz * dz < 0.55) {
+          if (typeof player !== 'undefined' && player && player.vel) {
+            const vl = Math.hypot(s.vx, s.vz) || 1;
+            player.vel.x += (s.vx / vl) * 0.75;
+            player.vel.z += (s.vz / vl) * 0.75;
+          }
+          if (typeof shakeCamera === 'function') shakeCamera(0.08, s.ox - playerPos.x, s.oz - playerPos.z);
           damagePlayer(s.dmg * soak, 'enemy', s.ox, s.oz);
           fxImpact(s.x, s.y, s.z, 6);
           dead = true;
@@ -1670,24 +2336,119 @@ function updateShots(dt, playerPos) {
   }
 }
 
+let _enemySimT = 0;
 function updateEnemies(dt, time, playerPos) {
+  _enemySimT += dt;
   let _glbAttachedThisFrame = 0;
   for (const e of enemies) {
     if (e.dead) {
       e.respawnT -= dt;
-      if (e.dieT >= 0) {
-        // death fall — keel over backward; humanoids leave a persistent
-        // corpse (clone of the fallen rig) instead of vanishing. GLB
-        // bodies with a death clip play it instead of the tip-over.
-        e.dieT += dt;
-        if (e.gltf && e._dieHideT) e.gltf.mixer.update(dt);
-        e.tilt.rotation.x = e._dieHideT ? 0 : -Math.min(1, e.dieT / 0.5) * 1.45;
-        if (e.mesh.visible) ragdollTick(e, dt); // freeze once hidden — corpse owns the pose now
-        // flopping rigs need ~1 s for the crumple to settle before the
-        // corpse clone snapshots it (clip-less rigs hide at 0.55 s)
-        if (e.dieT > (e._dieHideT || (e._flop ? 1.0 : 0.55)) && e.mesh.visible) {
-          if (e.stats.corpse) makeCorpse(e);
+      if (e.dieT >= 0 && !e._corpseSpawned) {
+        const adt = (typeof locoClampDt === 'function') ? locoClampDt(dt) : Math.min(0.05, Math.max(0.0001, dt || 1 / 60));
+        e.dieT += adt;
+        const p = e.body.position;
+        if (!isFinite(p.x + p.y + p.z)) {
+          e._deadGrounded = true;
+          e._corpseSpawned = true;
           e.mesh.visible = false;
+        } else {
+          // Keep dead bodies falling under gravity + wall/ground collisions until grounded!
+          // Never freeze or sleep a dead enemy in midair after 1 second.
+          const groundY = enemyGroundHeight(p.x, p.z) + e.lift;
+          if (!e._deadGrounded) {
+            e.vy = (e.vy || 0) - GRAVITY * adt;
+            const airDrag = Math.exp(-0.55 * adt);
+            e.kbx = (e.kbx || 0) * airDrag;
+            e.kbz = (e.kbz || 0) * airDrag;
+            p.x += e.kbx * adt;
+            p.z += e.kbz * adt;
+            p.y += e.vy * adt;
+
+            // Bounce off building walls while falling
+            const he = e.body.shapes && e.body.shapes[0] && e.body.shapes[0].halfExtents;
+            const wr = he ? Math.max(he.x, he.z) : 0.45;
+            const wh = he ? he.y : 0.75;
+            const wHit = findEnemyWallContact(p.x, p.y, p.z, wr, p.y - wh, p.y + wh);
+            if (wHit) {
+              p.x += wHit.nx * (wHit.depth + 0.02);
+              p.z += wHit.nz * (wHit.depth + 0.02);
+              const vn = e.kbx * wHit.nx + e.kbz * wHit.nz;
+              if (vn < 0) {
+                e.kbx -= wHit.nx * vn * 1.25;
+                e.kbz -= wHit.nz * vn * 1.25;
+              }
+            }
+
+            if (p.y <= groundY) {
+              p.y = groundY;
+              if (e.vy < -4.2) {
+                // Single heavily damped ground impact bounce
+                e.vy = -e.vy * 0.16;
+                e.kbx *= 0.42;
+                e.kbz *= 0.42;
+                if (typeof fxDebris === 'function') fxDebris(p.x, groundY - e.lift + 0.15, p.z, 0x8f887d, 4);
+              } else {
+                e.vy = 0;
+                const slideDrag = Math.exp(-9.5 * adt);
+                e.kbx *= slideDrag;
+                e.kbz *= slideDrag;
+                if (Math.hypot(e.kbx, e.kbz) < 0.35) {
+                  e.kbx = 0; e.kbz = 0;
+                  e._deadGrounded = true;
+                }
+              }
+            } else if (p.y < -25) {
+              e._deadGrounded = true;
+              e._corpseSpawned = true;
+              e.mesh.visible = false;
+            }
+          } else {
+            e._deadGroundT = (e._deadGroundT || 0) + adt;
+          }
+
+          e.mesh.position.set(p.x, p.y - e.lift, p.z);
+          if (e.gltf && e._dieHideT) e.gltf.mixer.update(adt);
+
+          // Damped torso keel-over & anatomically constrained primitive limb settle (zero wild flail)
+          const dampSpin = Math.exp(-(e._deadGrounded ? 12.0 : 2.8) * adt);
+          e.tumbleVx = (e.tumbleVx || 0) * dampSpin;
+          e.tumbleVy = (e.tumbleVy || 0) * dampSpin;
+          e.tumbleVz = (e.tumbleVz || 0) * dampSpin;
+          if (!e._dieHideT && e.tilt) {
+            const targetPitch = e._deadGrounded ? -1.45 : Math.max(-1.45, Math.min(1.1, (e.tilt.rotation.x || 0) + (e.tumbleVx || -2.2) * adt));
+            const tkA = 1 - Math.exp(-(e._deadGrounded ? 8.5 : 5.5) * adt);
+            e.tilt.rotation.x += (targetPitch - e.tilt.rotation.x) * tkA;
+            e.tilt.rotation.z += (0 - e.tilt.rotation.z) * tkA;
+            e.tilt.rotation.y += (0 - e.tilt.rotation.y) * tkA;
+            e.tilt.position.set(0, 0.16 * Math.min(1, Math.abs(e.tilt.rotation.x) / 1.45), 0);
+          } else if (e.tilt) {
+            e.tilt.rotation.x = 0; e.tilt.rotation.z = 0; e.tilt.rotation.y = 0;
+          }
+          // Damped spring settle for primitive limbs (constrained within natural angles)
+          const lv = e._deadLimbV || (e._deadLimbV = { legL: 0, legR: 0, armL: 0, armR: 0 });
+          const dampLimb = (joint, key, target, minA, maxA) => {
+            if (!joint) return;
+            const cur = joint.rotation.x;
+            const acc = 36 * (target - cur) - 11.5 * lv[key];
+            lv[key] = Math.max(-3.5, Math.min(3.5, lv[key] + acc * adt));
+            const next = Math.max(minA, Math.min(maxA, cur + lv[key] * adt));
+            joint.rotation.x = next;
+            joint.rotation.z *= Math.exp(-8.5 * adt);
+          };
+          dampLimb(e.legL, 'legL', e._deadGrounded ? 0.12 : 0.28, -0.45, 0.85);
+          dampLimb(e.legR, 'legR', e._deadGrounded ? -0.08 : -0.22, -0.45, 0.85);
+          dampLimb(e.armL, 'armL', e._deadGrounded ? -0.35 : -0.58, -0.85, 0.65);
+          dampLimb(e.armR, 'armR', e._deadGrounded ? -0.22 : -0.45, -0.85, 0.65);
+
+          if (e.mesh.visible) ragdollTick(e, adt);
+
+          // Only transition to timed fading corpse AFTER the body has landed and settled on the ground
+          const settleDur = e._dieHideT ? 1.1 : 0.65;
+          if (e._deadGrounded && (e._deadGroundT || 0) >= settleDur && e.mesh.visible) {
+            if (e.stats.corpse) makeCorpse(e);
+            e.mesh.visible = false;
+            e._corpseSpawned = true;
+          }
         }
       }
       if (e.respawnT <= 0 && !e.noRespawn) respawnEnemy(e);
@@ -1734,7 +2495,10 @@ function updateEnemies(dt, time, playerPos) {
       }
       continue;
     }
-    e.asleep = false;
+    if (e.asleep) {
+      e.asleep = false;
+      if (e.body && typeof e.body.wakeUp === 'function') e.body.wakeUp();
+    }
     if (e.ridingHut) {
       // inside a TK'd hut — glued to its transform, AI suspended
       const hut = e.ridingHut, hp = hut.body.position;
@@ -1745,13 +2509,15 @@ function updateEnemies(dt, time, playerPos) {
       const bp = e.body.position;
       bp.set(wx, wy, wz);
       e.body.velocity.set(0, 0, 0); e.body.angularVelocity.set(0, 0, 0);
+      if (e.loco && typeof locoResetState === 'function') locoResetState(e.loco, wx, wz, 0.1);
       if (e.vis) {
+        const adt = (typeof locoClampDt === 'function') ? locoClampDt(dt) : Math.min(0.05, dt || 1 / 60);
         e.mesh.position.set(wx, wy - e.lift, wz);
         e.mesh.rotation.y = hut.yaw;
-        e.walkT += dt * 2.5; // restless idle shuffle inside the hut
-        const sw = Math.sin(e.walkT) * 0.3;
+        e.walkT += adt * 2.0; // restless idle shuffle inside the hut
+        const sw = Math.sin(e.walkT) * 0.22;
         if (e.legL) { e.legL.rotation.x = sw; e.legR.rotation.x = -sw; }
-        if (e.gltf) { charGLBSetAnim(e.gltf, 'idle'); e.gltf.mixer.update(dt); }
+        if (e.gltf) { charGLBSetAnim(e.gltf, 'idle'); e.gltf.mixer.update(adt); }
       }
       continue;
     }
@@ -1760,47 +2526,71 @@ function updateEnemies(dt, time, playerPos) {
       const bp = e.body.position;
       e.body.velocity.set(0, 0, 0);
       e.body.angularVelocity.set(0, 0, 0);
+      if (e.loco) { e.loco.prevX = bp.x; e.loco.prevZ = bp.z; e.loco.smoothSpd = 0; e.loco.state = 'idle'; }
       if (e.vis) {
+        const adt = (typeof locoClampDt === 'function') ? locoClampDt(dt) : Math.min(0.05, dt || 1 / 60);
         e.mesh.position.set(bp.x, bp.y - e.lift, bp.z);
-        e.walkT += dt * 2;
+        e.walkT += adt * 2.0;
         const psw = Math.sin(e.walkT) * 0.1;
         if (e.legL) { e.legL.rotation.x = psw; e.legR.rotation.x = -psw; }
         e.armR.rotation.x = 0.1;
         if (e.gltf) {
           charGLBSetAnim(e.gltf, 'hit');
-          e.gltf.mixer.update(dt);
-          if (typeof charGLBTkFlail === 'function') charGLBTkFlail(e.gltf, dt, time);
+          e.gltf.mixer.update(adt);
+          if (typeof charGLBTkFlail === 'function') charGLBTkFlail(e.gltf, adt, time);
         }
-        ragdollTick(e, dt);
+        ragdollTick(e, adt);
       }
       continue;
     }
     if (e.held) {
       const hp = e.body.position;
-      const gh = heightAt(hp.x, hp.z) + e.lift;
+      const gh = enemyGroundHeight(hp.x, hp.z) + e.lift;
       // SLAM: a held enemy driven into the ground takes fall damage on
       // impact — once per slam, re-armed by lifting ~0.6 m back off
       if (hp.y - gh > 0.6) e.slamReady = true;
       if (hp.y <= gh + 0.05) {
         const impact = -(e.body.velocity.y || 0);
-        if (impact > 9 && e.slamReady !== false) {
+        if (impact > 7.5 && e.slamReady !== false) {
           e.slamReady = false;
-          const dmg = (impact - 8) * 1.8; // uncapped — damage is pure impact speed
+          const dmg = (impact - 6.5) * 1.9; // uncapped — damage is pure impact speed
           damageEnemy(e, dmg, hp);
-          if (!e.dead) ragdollStart(e, e.kbx, e.kbz, true); // survive a slam -> crumple stun
-          if (dmg > 14) shakeCamera(0.14);
+          e.groundHits = (e.groundHits || 0) + 1;
+          e.lastGroundHitT = _enemySimT;
+          if (!e.dead) ragdollStart(e, e.body.velocity.x || 0, e.body.velocity.z || 0, true);
+          if (dmg > 12 && typeof shakeCamera === 'function') shakeCamera(0.14);
         }
         hp.y = gh;
         if (e.body.velocity.y < 0) e.body.velocity.y = 0;
       }
-      if (e.vis) e.mesh.position.set(hp.x, hp.y - e.lift, hp.z);
-      if (e.vis) e.armR.rotation.x = 0.1;
-      if (e.vis && e.gltf) {
-        charGLBSetAnim(e.gltf, 'hit');
-        e.gltf.mixer.update(dt);
-        if (typeof charGLBTkFlail === 'function') charGLBTkFlail(e.gltf, dt, time);
+      // Wall slam while carried fast into a building facade
+      enemyWallHit(e);
+      e._prevX = hp.x; e._prevZ = hp.z;
+      if (e.loco) { e.loco.prevX = hp.x; e.loco.prevZ = hp.z; e.loco.smoothSpd = 0; e.loco.state = 'idle'; }
+      if (e.vis) {
+        const adt = (typeof locoClampDt === 'function') ? locoClampDt(dt) : Math.min(0.05, dt || 1 / 60);
+        e.mesh.position.set(hp.x, hp.y - e.lift, hp.z);
+        updateEnemyTumble(e, adt, time, true);
+        // Damped midair struggle while suspended in grab / heavy_grab (anatomically clamped, zero wild flail)
+        const flailFreq = e.tkState === 'heavy_grab' ? 5.2 : 3.8;
+        e.walkT += adt * flailFreq;
+        const fl = e.tkState === 'heavy_grab' ? 0.44 : 0.30;
+        const jA = 1 - Math.exp(-8.0 * adt);
+        e.legL.rotation.x += (Math.sin(e.walkT) * fl - e.legL.rotation.x) * jA;
+        e.legR.rotation.x += (-Math.sin(e.walkT * 1.08) * fl - e.legR.rotation.x) * jA;
+        e.armL.rotation.x += ((-0.45 + Math.cos(e.walkT * 1.12) * fl) - e.armL.rotation.x) * jA;
+        e.armR.rotation.x += ((-0.42 - Math.sin(e.walkT * 1.06) * fl) - e.armR.rotation.x) * jA;
+        if (e.loco) {
+          e.loco.legL = e.legL.rotation.x; e.loco.legR = e.legR.rotation.x;
+          e.loco.armL = e.armL.rotation.x; e.loco.armR = e.armR.rotation.x;
+        }
+        if (e.gltf) {
+          charGLBSetAnim(e.gltf, 'hit');
+          e.gltf.mixer.update(adt);
+          if (typeof charGLBTkFlail === 'function') charGLBTkFlail(e.gltf, adt, time);
+        }
       }
-      ragdollTick(e, dt);
+      ragdollTick(e, (typeof locoClampDt === 'function') ? locoClampDt(dt) : Math.min(0.05, dt || 1 / 60));
       continue;
     }
     e.tkSlowT = Math.max(0, (e.tkSlowT || 0) - dt);
@@ -1823,8 +2613,6 @@ function updateEnemies(dt, time, playerPos) {
     // ledge) keep their vertical velocity and drop under gravity until they
     // reach the terrain again, instead of snapping down instantly
     if (e.kind === 'bug') {
-      // drone-like flight: high cruise, sink through the mid band to strike
-      // altitude as it closes — hoverBob is metres above the terrain
       const fh = e.stats.flyHigh || 6.5, fm = e.stats.flyMid || 3.2, fl = e.stats.flyLow || 1.6;
       const want = dist < e.stats.attackRange * 2.5 ? fl
         : dist < e.stats.aggroRange ? fm : fh;
@@ -1832,7 +2620,7 @@ function updateEnemies(dt, time, playerPos) {
       e.hoverBob += Math.sin((time || 0) * 2.2 + e.phase) * dt * 0.45;
       e.hoverBob = Math.max(0.3, Math.min(fh + 2.5, e.hoverBob));
     }
-    const terrY = heightAt(p.x, p.z);
+    const terrY = enemyGroundHeight(p.x, p.z);
     let groundY = terrY + e.lift;
     // camp hut floor — a raised platform; a rising floor carries whoever
     // stands on it (the "lift the hut, lift the occupant" rule)
@@ -1852,40 +2640,83 @@ function updateEnemies(dt, time, playerPos) {
       }
     }
     const isBug = e.kind === 'bug';
-    // Combine contractors hold their post until harmed — no aggro,
-    // no attack, just the wander/idle branches below
-    const combinePassive = e.faction === 'combine' && !e.provoked;
+    // Peaceful-until-wanted: troops treat the player as an ordinary civilian
+    // until wanted level escalates (from unit damage or witnessed TK).
+    const wl = typeof wantedLevel === 'function' ? wantedLevel() : 0;
+    const wState = typeof wantedState === 'function' ? wantedState() : 'peaceful';
+    const isWantedPursuit = wl > 0 && wState === 'pursuit';
+    const isWantedSearch = wl > 0 && wState === 'searching';
+    const pursuitRange = Math.max(e.stats.aggroRange, 42 + wl * 10);
     const flyY = isBug ? groundY + e.hoverBob : groundY; // bug's powered-flight altitude
-    // bugs only go "airborne" (ballistic) with real vertical velocity —
-    // altitude changes are flown, not fallen
     const airborne = (e.vy || 0) !== 0 || (!isBug && p.y > groundY + 0.05);
 
-    // knockback decay: on the ground it bleeds off fast (a shove), but a
-    // thrown enemy keeps its momentum through the arc like a prop does —
-    // air drag only, so throws fly instead of dropping like stones
-    const kbDrag = airborne ? 0.4 : 3.2;
+    // knockback decay: on the ground it bleeds off fast (skid), while
+    // airborne throws keep momentum through the arc
+    const kbDrag = airborne ? 0.35 : (e.tumbleActive ? 2.4 : 3.4);
     e.kbx = (e.kbx || 0) * (1 - Math.min(1, dt * kbDrag));
     e.kbz = (e.kbz || 0) * (1 - Math.min(1, dt * kbDrag));
     e.kbT = Math.max(0, (e.kbT || 0) - dt);
 
+    let wallHit = null;
     if (airborne) {
-      e.vy = Math.max(-28, (e.vy || 0) - GRAVITY * dt);
+      e.vy = Math.max(-32, (e.vy || 0) - GRAVITY * dt);
       const floorY = isBug ? groundY : flyY; // a thrown bug can crash all the way down
       if (p.y <= floorY) {
         p.y = floorY;
-        const impact = -e.vy;
-        // hard landings hurt — drop a thrall off a ledge and it breaks;
-        // the warlord's 5000 hp shrugs it off. Then a soft bounce, like a prop.
-        if (impact > 9) damageEnemy(e, (impact - 8) * 1.8, p);
-        // hard landing that doesn't kill still crumples the rig for a
-        // beat — the "ragdoll on impact" read
-        if (!e.dead && impact > 11) ragdollStart(e, e.kbx, e.kbz, true);
-        e.vy = impact > 7 ? impact * 0.32 : 0;
+        const vImpact = Math.max(0, -(e.vy || 0));
+        const hImpact = Math.hypot(e.kbx || 0, e.kbz || 0);
+        const tkThrown = e.tkState === 'throw' || e.tkState === 'heavy_throw' || e.tkState === 'push';
+        const slam = vImpact + (tkThrown ? hImpact * 0.28 : 0);
+        const now = _enemySimT;
+        if ((vImpact > 6.5 || (tkThrown && slam > 7.5)) && now - (e.lastGroundHitT !== undefined ? e.lastGroundHitT : -10) > 0.16) {
+          e.lastGroundHitT = now;
+          e.groundHits = (e.groundHits || 0) + 1;
+          const mult = e.tkState === 'heavy_throw' ? 2.1 : e.tkState === 'throw' ? 1.85 : 1.7;
+          const dmg = Math.max(0, (slam - 5.8) * mult);
+          if (dmg > 0.5) damageEnemy(e, dmg, p);
+          if (typeof fxDebris === 'function' && slam > 9) fxDebris(p.x, floorY - e.lift + 0.2, p.z, 0x999288);
+          if (!e.dead && slam > 8.5) ragdollStart(e, e.kbx, e.kbz, true);
+          if (dmg > 12 && typeof shakeCamera === 'function') shakeCamera(Math.min(0.2, 0.07 + dmg * 0.004));
+        }
+        // Ground bounce + tumble skid impulse
+        const bounce = tkThrown ? 0.34 : 0.28;
+        e.vy = vImpact > 5.5 ? Math.min(8.5, vImpact * bounce) : 0;
+        e.kbx *= 0.68;
+        e.kbz *= 0.68;
+        if (e.tumbleActive || tkThrown) {
+          e.tumbleActive = true;
+          e.tumbleVx = (e.tumbleVx || 0) * 0.55 + (e.kbz || 0) * 0.35;
+          e.tumbleVz = (e.tumbleVz || 0) * 0.55 - (e.kbx || 0) * 0.35;
+          e.recoverT = Math.max(e.recoverT || 0, 0.5);
+        }
       }
-      enemyWallHit(e);
+      wallHit = enemyWallHit(e);
+      // Bowling: a fast TK-thrown/pushed enemy knocks down other troops it closes into
+      const fSpd = Math.hypot(e.kbx || 0, e.kbz || 0);
+      if (fSpd > 7.5 && (e.tkState === 'throw' || e.tkState === 'heavy_throw' || e.tkState === 'push')) {
+        for (let j = 0; j < enemies.length; j++) {
+          const o = enemies[j];
+          if (o === e || o.dead || o.held) continue;
+          if (_enemySimT - (o._lastBowlT !== undefined ? o._lastBowlT : -10) < 0.35) continue;
+          const odx = o.body.position.x - p.x, ody = o.body.position.y - p.y, odz = o.body.position.z - p.z;
+          const d2 = odx * odx + odz * odz;
+          if (d2 < 1.15 * 1.15 && Math.abs(ody) < 1.6) {
+            const rvx = (e.kbx || 0) - (o.kbx || 0);
+            const rvz = (e.kbz || 0) - (o.kbz || 0);
+            const relSpd = Math.hypot(rvx, rvz);
+            const d = Math.sqrt(d2) || 0.01;
+            const closing = (rvx * odx + rvz * odz) / d;
+            if (relSpd > 6.5 && closing > 4.5) {
+              o._lastBowlT = _enemySimT;
+              enemyPush(o, rvx * 0.65, Math.max(3.2, relSpd * 0.25), rvz * 0.65, Math.min(28, relSpd * 0.85), o.body.position);
+              e.kbx *= 0.65; e.kbz *= 0.65;
+              break;
+            }
+          }
+        }
+      }
       e.body.velocity.y = e.vy;
     } else if (isBug) {
-      // powered flight — settle onto the altitude band, climb back after a crash
       e.vy = 0;
       e.body.velocity.y = 0;
       p.y += (flyY - p.y) * Math.min(1, dt * 2.2);
@@ -1894,52 +2725,62 @@ function updateEnemies(dt, time, playerPos) {
       e.vy = 0;
       e.body.velocity.y = 0;
       p.y = groundY;
-      // grounded wall collision — airborne hits were already resolved
-      // above; without this enemies phase straight through buildings
-      // (their cannon mask excludes the building group entirely)
-      enemyWallHit(e);
+      wallHit = enemyWallHit(e);
     }
+    e._prevX = p.x; e._prevZ = p.z;
 
     let mx = 0, mz = 0, face = null;
-    if (e.kbT > 0 || airborne) { } else if (e.routed && dist < 90) {
-      // morale broken — run from the player, drift back toward home
+    if (e.kbT > 0 || airborne || e.tumbleActive) {
+      e.aiState = e.tumbleActive ? 'recover' : 'tk';
+    } else if (e.routed && dist < 90 && (isWantedPursuit || e.provoked)) {
+      e.aiState = 'routed';
       mx = -dx / dist + (homeDist > 4 ? hx / homeDist * 0.3 : 0);
       mz = -dz / dist + (homeDist > 4 ? hz / homeDist * 0.3 : 0);
       face = Math.atan2(mx, mz);
     } else if (e.suppressT > 0) {
-      // pinned by a blast — hold position, eyes on the threat, no shots
+      e.aiState = 'suppressed';
       e.phase += dt * 0.8;
       mx = Math.cos(e.phase) * 0.08; mz = Math.sin(e.phase) * 0.08;
       face = Math.atan2(dx, dz);
-    } else if (!e.routed && !combinePassive && dist < e.stats.aggroRange) {
-      // inside a settled hut — head for the doorway before fighting
+    } else if (!e.routed && (isWantedPursuit || (wl > 0 && e.provoked && wState !== 'searching')) && dist < pursuitRange) {
+      e.aiState = 'chase';
+      let aimingAtPlayer = false;
       const hutIn = typeof campHutAt === 'function' ? campHutAt(p.x, p.y - e.lift, p.z) : null;
       if (hutIn) {
         const ddx = hutIn.doorX - p.x, ddz = hutIn.doorZ - p.z;
         const dl = Math.hypot(ddx, ddz) || 1;
         mx = ddx / dl; mz = ddz / dl; face = Math.atan2(mx, mz);
       } else if (dist > e.stats.attackRange) {
-        // ranged units — cops and riflemen shoot bolts while circling at
-        // mid range instead of closing to melee. A seized gun (axe path)
-        // leaves them with nothing but their fists.
         const canGun = e.stats.gun && !(e.axe && e.axe.detached) && dist <= e.stats.gun.range;
-        if (canGun) {
+        const gunLos = canGun && (typeof losBlocked !== 'function' || !losBlocked(p.x, p.y + 0.55, p.z, playerPos.x, playerPos.y + 1.15, playerPos.z));
+        if (gunLos) {
+          aimingAtPlayer = true;
           e.attackCd -= dt;
           if (e.attackCd <= 0) {
-            e.attackCd = e.stats.gun.rate;
-            e.swingT = SWING_TIME;
-            gunShot(e, playerPos);
+            if (!e._fireWindup) {
+              // Brief pre-fire telegraph glint so the player can dodge or TK-interrupt
+              e._fireWindup = 0.24;
+              if (e.weapon && typeof fxMuzzle === 'function') {
+                e.weapon.getWorldPosition(_gw);
+                fxMuzzle(_gw.x, _gw.y, _gw.z, e.kind === 'rifleman' ? 0xffd080 : 0x77ddff);
+              }
+            } else {
+              e._fireWindup -= dt;
+              if (e._fireWindup <= 0) {
+                e._fireWindup = 0;
+                e.attackCd = e.stats.gun.rate;
+                e.swingT = SWING_TIME;
+                gunShot(e, playerPos);
+              }
+            }
           }
-          // hold mid-range: back off if too close, press in if too far,
-          // weave sideways either way
           const rangeMid = e.stats.gun.range * 0.55;
-          const radial = dist < rangeMid * 0.7 ? -0.8 : dist > rangeMid * 1.3 ? 0.8 : 0;
+          const radial = dist < rangeMid * 0.7 ? -0.55 : dist > rangeMid * 1.3 ? 0.85 : 0.20;
           mx = -dz / dist * 0.45 + dx / dist * radial;
           mz = dx / dist * 0.45 + dz / dist * radial;
         } else {
+        e._fireWindup = 0;
         if (e.kind === 'spider') {
-          // spitter: attackCd ticks while closing — every SPIDER_SPIT.every-th
-          // attack inside range lobs a glob; the rest are feints, keep coming
           e.attackCd -= dt;
           if (e.attackCd <= 0 && dist <= SPIDER_SPIT.range) {
             e.attackCd = e.stats.attackCd;
@@ -1952,23 +2793,22 @@ function updateEnemies(dt, time, playerPos) {
           }
         }
         if (e.thrower && dist <= 14) {
-          // rock thrower: hold at range, lob a catchable stone on cooldown
+          aimingAtPlayer = true;
           e.attackCd -= dt;
           if (e.attackCd <= 0) {
             e.attackCd = e.stats.attackCd * 1.5;
             e.swingT = SWING_TIME;
             barbarianThrow(e, playerPos);
           }
-          mx = -dz / dist * 0.4; mz = dx / dist * 0.4; // slow strafe, hold range
+          mx = -dz / dist * 0.4; mz = dx / dist * 0.4;
         } else {
           mx = dx / dist; mz = dz / dist;
         }
         }
       } else {
+        e.aiState = 'attack';
+        aimingAtPlayer = true;
         e.attackCd -= dt;
-        // melee only lands if the weapon itself reaches the player —
-        // no chip damage through floors, walls, or while embedded in geometry
-        // disarmed enemies measure reach from the chest, not the dropped blade
         if (e.axe && e.axe.detached) _wp.set(p.x, p.y + 1.1, p.z); else e.weapon.getWorldPosition(_wp);
         const wdx = _wp.x - playerPos.x;
         const wdy = _wp.y - (playerPos.y + 1.0);
@@ -1980,96 +2820,227 @@ function updateEnemies(dt, time, playerPos) {
           e.swingT = SWING_TIME;
           if (e.kind === 'spider' && e.spitN >= SPIDER_SPIT.every) {
             e.spitN = 0;
-            spiderSpit(e, playerPos); // every 3rd attack is a spit, even point-blank
+            spiderSpit(e, playerPos);
           } else {
+            if (typeof player !== 'undefined' && player && player.vel) {
+              const kd = Math.hypot(playerPos.x - p.x, playerPos.z - p.z) || 1;
+              player.vel.x += ((playerPos.x - p.x) / kd) * 3.8;
+              player.vel.y = Math.max(player.vel.y || 0, 1.6);
+              player.vel.z += ((playerPos.z - p.z) / kd) * 3.8;
+            }
             damagePlayer(e.stats.attackDmg, 'enemy', p.x, p.z);
             shakeCamera(0.18);
           }
         }
         mx = -dz / dist * 0.35; mz = dx / dist * 0.35;
       }
-      if (face === null) face = Math.atan2(dx, dz);
-    } else if (homeDist > 10) {
+      // Slide cleanly along a building wall when chasing
+      if (wallHit && (mx * wallHit.nx + mz * wallHit.nz) < 0) {
+        const dot = mx * wallHit.nx + mz * wallHit.nz;
+        mx -= wallHit.nx * dot;
+        mz -= wallHit.nz * dot;
+        const ml = Math.hypot(mx, mz);
+        if (ml > 0.05) { mx /= ml; mz /= ml; }
+      }
+      // Align facing smoothly with actual horizontal movement vector when pursuing/moving;
+      // only lock facing onto the player while actively shooting or swinging melee
+      if (face === null) {
+        if (!aimingAtPlayer && Math.hypot(mx, mz) > 0.05) face = Math.atan2(mx, mz);
+        else face = Math.atan2(dx, dz);
+      }
+    } else if (isWantedSearch && (typeof wantedLastKnownPos === 'function') && wantedLastKnownPos()) {
+      // Searching cooldown state: sweep toward and around the player's last known position
+      const lkp = wantedLastKnownPos();
+      const ldx = lkp.x - p.x, ldz = lkp.z - p.z;
+      const ld = Math.hypot(ldx, ldz);
+      if (ld < 58) {
+        e.aiState = 'search';
+        if (ld > 5.5) {
+          mx = ldx / ld; mz = ldz / ld;
+          face = Math.atan2(mx, mz);
+        } else {
+          e.searchAng = (e.searchAng || 0) + dt * 1.15;
+          mx = Math.cos(e.searchAng) * 0.65;
+          mz = Math.sin(e.searchAng) * 0.65;
+          face = Math.atan2(mx, mz);
+        }
+        if (wallHit && (mx * wallHit.nx + mz * wallHit.nz) < 0) {
+          const dot = mx * wallHit.nx + mz * wallHit.nz;
+          mx -= wallHit.nx * dot;
+          mz -= wallHit.nz * dot;
+          const ml = Math.hypot(mx, mz);
+          if (ml > 0.05) { mx /= ml; mz /= ml; }
+          e.searchAng = (e.searchAng || 0) + 1.2;
+        }
+      } else {
+        e.aiState = 'patrol';
+        mx = hx / (homeDist || 1); mz = hz / (homeDist || 1);
+        if (homeDist <= 18) { mx = 0; mz = 0; }
+        else face = Math.atan2(mx, mz);
+      }
+    } else if (homeDist > 18) {
+      // Return toward patrol post
+      e.aiState = 'patrol';
       mx = hx / homeDist; mz = hz / homeDist;
       face = Math.atan2(mx, mz);
     } else {
-      e.phase += dt * 0.5;
-      mx = Math.cos(e.phase) * 0.25; mz = Math.sin(e.phase) * 0.25;
-      face = Math.atan2(mx, mz);
+      // Peaceful perimeter patrol around post (player treated as an ordinary civilian)
+      e.aiState = 'patrol';
+      const pts = e.patrolPts;
+      if (pts && pts.length > 1) {
+        if ((e.patrolPause || 0) > 0) {
+          e.patrolPause -= dt;
+        } else {
+          const wp = pts[e.patrolIdx % pts.length];
+          const wdx = wp.x - p.x, wdz = wp.z - p.z;
+          const wd = Math.hypot(wdx, wdz);
+          if (wd < 1.2 || wallHit) {
+            e.patrolIdx = ((e.patrolIdx || 0) + 1) % pts.length;
+            e.patrolPause = wallHit ? 0.2 : (0.55 + Math.random() * 0.75);
+          } else {
+            mx = wdx / wd; mz = wdz / wd;
+            face = Math.atan2(mx, mz);
+          }
+        }
+      } else {
+        e.phase += dt * 0.55;
+        mx = Math.cos(e.phase) * 0.55; mz = Math.sin(e.phase) * 0.55;
+        face = Math.atan2(mx, mz);
+      }
     }
 
-    const sp = airborne ? 0 : e.stats.speed * (e.tkSlowT > 0 ? 0.35 : 1) * (e.routed ? 1.35 : 1) * (e.suppressT > 0 ? 0.12 : 1) * (dist < e.stats.aggroRange ? 1 : 0.4);
+    // Patrol uses a relaxed walking pace (~1.56–2.18 m/s across all troop kinds),
+    // search uses a brisk tactical walk, and chase/attack sprints at full pursuit speed.
+    // Slow down backpedaling/strafing while aiming so troops never skate backwards at run speed.
+    const aiSpeedMult = (e.aiState === 'chase' || e.aiState === 'attack') ? 1.0
+      : e.aiState === 'search' ? 0.72 : 0.52;
+    const dirSlow = (e.loco && e.loco.fwdDot < -0.15) ? 0.58
+      : (e.loco && e.loco.moveDir === 'strafe') ? 0.76 : 1.0;
+    const sp = (airborne || e.tumbleActive) ? 0
+      : e.stats.speed * (e.tkSlowT > 0 ? 0.35 : 1) * (e.routed ? 1.35 : 1) * (e.suppressT > 0 ? 0.12 : 1) * aiSpeedMult * dirSlow;
     e.body.velocity.x = mx * sp + e.kbx;
     e.body.velocity.z = mz * sp + e.kbz;
+    if (face !== null && !e.tumbleActive && Number.isFinite(face)) e.facingYaw = face;
+
+    // Velocity-driven locomotion state (clamped dt + low-pass speed + idle/walk/run hysteresis)
+    const animDt = (typeof locoClampDt === 'function') ? locoClampDt(dt) : Math.min(0.05, Math.max(0.0001, dt || 1 / 60));
+    if (!e.loco && typeof locoCreateState === 'function') {
+      e.loco = locoCreateState(p.x, p.z, e.phase);
+    }
+    const strideScale = e.kind === 'icegiant' ? 2.8 : e.boss ? 1.35 : 1.0;
+    if (e.loco && typeof locoStep === 'function') {
+      const curYaw = e.mesh ? e.mesh.rotation.y : e.facingYaw;
+      locoStep(e.loco, p.x, p.z, animDt, {
+        grounded: !airborne && !e.tumbleActive,
+        forceIdle: e.suppressT > 0,
+        strideScale,
+        facingYaw: curYaw,
+      });
+      e._realSpd = e.loco.smoothSpd;
+      e.walkT = e.loco.phase;
+    } else {
+      const npx = p.x, npz = p.z;
+      e._realSpd = e._px !== undefined ? Math.hypot(npx - e._px, npz - e._pz) / animDt : 0;
+      e._px = npx; e._pz = npz;
+    }
+
     if (e.vis) {
     e.mesh.position.set(p.x, p.y - e.lift, p.z);
-    if (face !== null) e.mesh.rotation.y = face;
+    if (face !== null && !e.tumbleActive && Number.isFinite(face)) {
+      e.mesh.rotation.y = (typeof locoLerpYaw === 'function')
+        ? locoLerpYaw(e.mesh.rotation.y, face, animDt, 9.5)
+        : face;
+    }
+    updateEnemyTumble(e, animDt, time, airborne);
     // suppression crouch — squash the rig while pinned by a blast
     if (e._baseSY === undefined) e._baseSY = e.mesh.scale.y;
     const cr = e.suppressT > 0 ? 0.78 : 1;
-    e.mesh.scale.y += (e._baseSY * cr - e.mesh.scale.y) * Math.min(1, dt * 7);
+    e.mesh.scale.y += (e._baseSY * cr - e.mesh.scale.y) * (1 - Math.exp(-7 * animDt));
 
-    const moving = !airborne && (mx !== 0 || mz !== 0);
-    const sw = moving ? 0.55 : 0.07;
+    const gSpd = e.loco ? e.loco.smoothSpd : (e._realSpd || 0);
+    const moving = !airborne && !e.tumbleActive && gSpd > 0.16;
     if (e.kind === 'bug' && e.wings) {
-      // wingbeat — fast flap while moving, lazy hover otherwise
-      e.walkT += dt * (moving ? 30 : 12);
+      e.walkT += animDt * (12 + Math.min(22, gSpd * 4.5));
       const flap = Math.sin(e.walkT) * (moving ? 0.6 : 0.22);
       e.wings.l.rotation.z = flap;
       e.wings.r.rotation.z = -flap;
     } else if (e.kind === 'spider' && e.legs) {
-      // skitter cycle — legs scuttle fore/aft in an alternating gait
-      e.walkT += dt * (moving ? 16 : 5);
+      if (moving) e.walkT += (gSpd * animDt / 0.65) * Math.PI * 2;
+      const amp = Math.min(0.55, gSpd * 0.16);
+      const jA = 1 - Math.exp(-12 * animDt);
       for (let i = 0; i < e.legs.length; i++) {
         const phase = (i >= 4 ? Math.PI : 0) + (i % 4) * 0.7;
-        e.legs[i].rotation.y = Math.sin(e.walkT + phase) * (moving ? 0.5 : 0.08);
+        const targetY = moving ? Math.sin(e.walkT + phase) * amp : 0;
+        e.legs[i].rotation.y += (targetY - e.legs[i].rotation.y) * jA;
       }
-      e.armR.rotation.x = 0; // front-leg "slam" handled by swingT below
+      e.armR.rotation.x = 0;
+    } else if (e.tumbleActive || airborne) {
+      // Damped airborne/tumbling limb posture on primitive rig (anatomically clamped)
+      e.walkT += animDt * 4.6;
+      const jA = 1 - Math.exp(-8.0 * animDt);
+      e.legL.rotation.x += (Math.sin(e.walkT) * 0.42 - e.legL.rotation.x) * jA;
+      e.legR.rotation.x += (-Math.sin(e.walkT * 1.06) * 0.42 - e.legR.rotation.x) * jA;
+      e.armL.rotation.x += ((-0.52 + Math.cos(e.walkT * 1.1) * 0.36) - e.armL.rotation.x) * jA;
+      e.armR.rotation.x += ((-0.48 - Math.sin(e.walkT * 1.08) * 0.36) - e.armR.rotation.x) * jA;
+      if (e.loco) {
+        e.loco.legL = e.legL.rotation.x; e.loco.legR = e.legR.rotation.x;
+        e.loco.armL = e.armL.rotation.x; e.loco.armR = e.armR.rotation.x;
+      }
+    } else if (e.loco && typeof locoApplyRig === 'function') {
+      // Grounded humanoid stride — driven by actual horizontal ground speed with
+      // smoothed joint lerping and hysteresis between idle / relaxed walk / pursuit run
+      const isSwinging = e.swingT > 0;
+      locoApplyRig(e.loco, e, animDt, {
+        legSign: 1,
+        legAmpScale: e.kind === 'icegiant' ? 1.35 : 1.0,
+        armAmpScale: 1.0,
+        rightArmRest: 0.1,
+        skipRightArm: isSwinging,
+      });
+      if (isSwinging) {
+        e.swingT = Math.max(0, e.swingT - animDt);
+        const k = 1 - e.swingT / SWING_TIME;
+        e.armR.rotation.x = 0.1 - Math.sin(k * Math.PI) * 1.7;
+        e.loco.armR = e.armR.rotation.x;
+      }
     } else {
-      // shamble cycle — counter-swinging limbs while moving, idle sway otherwise
-      // the ice giant lumbers at a fraction of the gait
-      const gait = e.kind === 'icegiant' ? 0.42 : 1;
-      e.walkT += dt * (moving ? 6.5 : 2) * gait;
-      const swg = e.kind === 'icegiant' ? sw * 1.5 : sw;
-      e.legL.rotation.x = Math.sin(e.walkT) * swg;
-      e.legR.rotation.x = -Math.sin(e.walkT) * swg;
-      e.armL.rotation.x = -Math.sin(e.walkT) * swg * 0.75;
+      // Safe fallback if characters.js helper isn't present in a minimal unit test
+      const sw = moving ? 0.55 : 0;
+      if (moving) e.walkT += (gSpd * animDt / 1.95) * Math.PI * 2;
+      const jA = 1 - Math.exp(-11 * animDt);
+      e.legL.rotation.x += (Math.sin(e.walkT) * sw - e.legL.rotation.x) * jA;
+      e.legR.rotation.x += (-Math.sin(e.walkT) * sw - e.legR.rotation.x) * jA;
+      e.armL.rotation.x += (-Math.sin(e.walkT) * sw * 0.72 - e.armL.rotation.x) * jA;
+      if (e.swingT > 0) {
+        e.swingT = Math.max(0, e.swingT - animDt);
+        const k = 1 - e.swingT / SWING_TIME;
+        e.armR.rotation.x = 0.1 - Math.sin(k * Math.PI) * 1.7;
+      } else {
+        e.armR.rotation.x += ((Math.sin(e.walkT) * sw * 0.72 + 0.1) - e.armR.rotation.x) * jA;
+      }
     }
 
-    // attack swing — the whole right arm (and blade) chops down over SWING_TIME
-    if (e.swingT > 0) {
-      e.swingT = Math.max(0, e.swingT - dt);
-      const k = 1 - e.swingT / SWING_TIME;
-      e.armR.rotation.x = 0.1 - Math.sin(k * Math.PI) * 1.7;
-    } else {
-      e.armR.rotation.x = Math.sin(e.walkT) * sw * 0.75 + 0.1;
-    }
-
-    // GLB animation — the skinned mesh drives its own clips; the primitive
-    // limb writes above still run (harmless, they carry the weapon offset)
+    // GLB animation — driven by hysteresis locomotion state ('idle' | 'walk' | 'run')
+    // and low-pass filtered horizontal ground speed so patrol stays in relaxed walk
+    // and pursuit transitions smoothly into sprint with phase-matched crossfades.
     if (e.gltf) {
-      // real displacement, not move-intent: mx/mz stay nonzero when an
-      // enemy grinds against a wall, and stats.speed is the base stat —
-      // both made units "run" while standing still
-      const npx = e.body.position.x, npz = e.body.position.z;
-      e._realSpd = e._px !== undefined ? Math.hypot(npx - e._px, npz - e._pz) / Math.max(dt, 1e-4) : 0;
-      e._px = npx; e._pz = npz;
-      const spd = e._realSpd;
-      // gunfighters in the engagement band hold an aim pose — hunched
-      // spine, weapon arm raised (charGLBAimPose, post-mixer additive)
+      const spd = e.loco ? e.loco.smoothSpd : (e._realSpd || 0);
+      const fwdDot = e.loco ? e.loco.fwdDot : 1;
+      const rightDot = e.loco ? e.loco.rightDot : 0;
+      const locoState = e.loco ? e.loco.state : (spd > 2.65 && fwdDot >= 0.25 ? 'run' : spd > 0.30 ? 'walk' : 'idle');
       const inGunBand = e.stats.gun && dist > e.stats.attackRange * 0.8 && dist < (e.stats.gun.range || 24);
-      const want = airborne ? 'hit'
-        : spd > 0.4 ? (spd > 2.3 ? 'run' : 'walk')
+      const want = (airborne || e.tumbleActive) ? 'hit'
+        : locoState !== 'idle' ? (fwdDot < -0.15 ? 'walk' : locoState)
         : e.swingT > 0 ? (e.stats.gun ? 'shoot' : 'attack')
         : 'idle';
       charGLBSetAnim(e.gltf, want);
-      if (typeof charGLBSetSpeed === 'function') charGLBSetSpeed(e.gltf, want, spd, dt);
+      if (typeof charGLBSetSpeed === 'function') charGLBSetSpeed(e.gltf, want, spd, animDt, fwdDot, rightDot);
       // LOD animation cadence: nearby units (<40m) update every frame with full
       // IK/aim; mid units (40-75m) update at half-rate; far units (>75m) at quarter-rate.
       let didAnim = true;
       if (svd > 40 * 40) {
         const mask = svd > 75 * 75 ? 3 : 1;
-        e._animAcc = (e._animAcc || 0) + dt;
+        e._animAcc = Math.min(0.12, (e._animAcc || 0) + animDt);
         e._animSkip = ((e._animSkip || 0) + 1) & mask;
         if (e._animSkip === 0) {
           e.gltf.mixer.update(e._animAcc);
@@ -2078,31 +3049,32 @@ function updateEnemies(dt, time, playerPos) {
           didAnim = false;
         }
       } else {
-        e.gltf.mixer.update(dt + (e._animAcc || 0));
+        e.gltf.mixer.update(Math.min(0.08, animDt + (e._animAcc || 0)));
         e._animAcc = 0;
         if (want === 'idle' && typeof charGLBBreathe === 'function') charGLBBreathe(e.gltf, time, e.phase);
-        if (typeof charGLBApplyFlinch === 'function') charGLBApplyFlinch(e.gltf, dt, e.mesh);
+        if (typeof charGLBApplyFlinch === 'function') charGLBApplyFlinch(e.gltf, animDt, e.mesh);
         if (svd < 24 * 24 && typeof charGLBLookAt === 'function') {
-          charGLBLookAt(e.gltf, dt, playerPos, e.mesh, want === 'death' ? 0 : 0.85);
+          charGLBLookAt(e.gltf, animDt, playerPos, e.mesh, want === 'death' ? 0 : 0.85);
         }
       }
       // Skeleton world-matrix weapon alignment + 2-bone support-arm IK are only
       // noticeable within ~48m — skip them on far LOD frames to slash CPU skinning cost.
       if (didAnim && svd < 48 * 48) {
         if (e.stats.gun && typeof charGLBAimPose === 'function' && (want === 'walk' || want === 'run'))
-          charGLBAimPose(e.gltf, dt, inGunBand || e.swingT > 0 ? 1 : 0, e.mesh);
+          charGLBAimPose(e.gltf, animDt, inGunBand || e.swingT > 0 ? 1 : 0, e.mesh);
         if (e.stats.gun && !(e.axe && e.axe.detached) && e._glbRig && e._glbRig.weaponGroup &&
             typeof charGLBAimWeapon === 'function')
           charGLBAimWeapon(e.gltf, e._glbRig.weaponGroup, e.mesh);
         if (e.stats.gun && !(e.axe && e.axe.detached) && e.gltf && e._glbRig && e._glbRig.weaponGroup &&
             typeof charGLBSupportArm === 'function')
           charGLBSupportArm(e.gltf, e._glbRig.weaponGroup, e.mesh,
-            (want === 'idle' || want === 'walk' || want === 'run' || want === 'shoot') ? 1 : 0, dt);
+            (want === 'idle' || want === 'walk' || want === 'run' || want === 'shoot') ? 1 : 0, animDt);
       }
     }
-    ragdollTick(e, dt);
+    ragdollTick(e, animDt);
     }
   }
+  updateCorpses(dt);
   updateSpits(dt, playerPos);
   updateEnemyProjectiles(dt, playerPos);
   updateShots(dt, playerPos);

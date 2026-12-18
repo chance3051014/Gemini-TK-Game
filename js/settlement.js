@@ -1696,8 +1696,10 @@ function initSettlement() {
     }
   });
   document.addEventListener('keydown', (e) => {
-    if (e.code !== 'KeyQ') return;
+    if (e.code !== 'KeyQ' || e.repeat) return;
+    if (typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE) return;
     const p = document.getElementById('questPanel');
+    if (!p) return;
     p.classList.toggle('hidden');
     if (!p.classList.contains('hidden')) questRefresh();
   });
@@ -3323,18 +3325,24 @@ function buildDowntown() {
 const strollers = [];
 function buildStroller(spot) {
   const h = buildHumanoid(spot);
+  const ph = Math.random() * Math.PI * 2;
   if (spot.stand) {
     h.group.rotation.y = spot.face != null ? spot.face : 0;
-    return { ...h, stand: true, phase: Math.random() * 6 };
+    const loco = (typeof locoCreateState === 'function')
+      ? locoCreateState(h.group.position.x, h.group.position.z, ph) : null;
+    return { ...h, stand: true, phase: ph, loco };
   }
+  const sx = spot.path && spot.path[0] ? spot.path[0][0] : h.group.position.x;
+  const sz = spot.path && spot.path[0] ? spot.path[0][1] : h.group.position.z;
+  const loco = (typeof locoCreateState === 'function') ? locoCreateState(sx, sz, ph) : null;
   return {
     ...h, path: spot.path, seg: 0, t: 0, dir: 1, speed: spot.speed || 1,
-    phase: Math.random() * 6,
+    phase: ph, loco,
   };
 }
 function updateStrollers(dt) {
-  const now = performance.now();
-  const timeSec = now * 0.001;
+  const h = (typeof locoClampDt === 'function') ? locoClampDt(dt) : Math.min(0.05, Math.max(0.0001, dt || 1 / 60));
+  const timeSec = performance.now() * 0.001;
   const maxVis = (typeof gfxPreset === 'function') ? gfxPreset().enemyStream : 140;
   const maxVis2 = maxVis * maxVis;
   const pPos = (typeof player !== 'undefined' && player) ? player.pos : null;
@@ -3344,27 +3352,33 @@ function updateStrollers(dt) {
     const d2 = pPos ? ((sPos.x - pPos.x) * (sPos.x - pPos.x) + (sPos.z - pPos.z) * (sPos.z - pPos.z)) : 0;
     const vis = d2 <= maxVis2;
     if (s.group.visible !== vis) s.group.visible = vis;
-    // standing townsfolk — idle life only, no patrol
+    if (!s.loco && typeof locoCreateState === 'function') {
+      s.loco = locoCreateState(sPos.x, sPos.z, s.phase);
+    }
+    // standing townsfolk — calm idle life only, no leg jitter
     if (s.stand) {
       if (!vis) continue;
-      const t = timeSec * 1.7 + s.phase * 2.3;
+      if (s.loco && typeof locoStep === 'function') {
+        locoStep(s.loco, sPos.x, sPos.z, h, { grounded: true, forceIdle: true, noRun: true });
+      }
       if (!s.gltf) {
-        s.rig.armL.rotation.x = Math.sin(t) * 0.05;
-        s.rig.armR.rotation.x = -Math.sin(t) * 0.05;
-        s.rig.torso.scale.y = 1 + Math.sin(timeSec * 2.1 + s.phase) * 0.012;
-        s.rig.torso.rotation.z = Math.sin(t * 0.31) * 0.025;
-        s.rig.headG.rotation.z = Math.sin(t * 0.37) * 0.06;
-        s.rig.headG.rotation.x = Math.sin(t * 0.23) * 0.04;
+        if (s.loco && typeof locoApplyRig === 'function') {
+          locoApplyRig(s.loco, s.rig, h, { legSign: -1, bobScale: 0 });
+        } else {
+          const t = timeSec * 1.6 + s.phase * 2.3;
+          s.rig.armL.rotation.x = Math.sin(t) * 0.035;
+          s.rig.armR.rotation.x = -Math.sin(t) * 0.035;
+        }
       } else {
         charGLBSetAnim(s.gltf, 'idle');
         if (d2 > 45 * 45) {
-          s._aAcc = (s._aAcc || 0) + dt;
+          s._aAcc = Math.min(0.10, (s._aAcc || 0) + h);
           s._aSkip = ((s._aSkip || 0) + 1) & 1;
           if (s._aSkip === 0) { s.gltf.mixer.update(s._aAcc); s._aAcc = 0; }
         } else {
-          s.gltf.mixer.update(dt + (s._aAcc || 0)); s._aAcc = 0;
+          s.gltf.mixer.update(Math.min(0.08, h + (s._aAcc || 0))); s._aAcc = 0;
           if (typeof charGLBBreathe === 'function') charGLBBreathe(s.gltf, timeSec, s.phase);
-          if (pPos && d2 < 18 * 18 && typeof charGLBLookAt === 'function') charGLBLookAt(s.gltf, dt, pPos, s.group, 0.78);
+          if (pPos && d2 < 18 * 18 && typeof charGLBLookAt === 'function') charGLBLookAt(s.gltf, h, pPos, s.group, 0.78);
         }
       }
       continue;
@@ -3372,42 +3386,41 @@ function updateStrollers(dt) {
     const a = s.path[s.seg], b = s.path[(s.seg + 1) % s.path.length];
     const dx = b[0] - a[0], dz = b[1] - a[1];
     const len = Math.hypot(dx, dz);
-    s.t += (s.speed * dt) / Math.max(0.01, len);
-    if (s.t >= 1) { s.t = 0; s.seg = (s.seg + 1) % s.path.length; }
-    const px = a[0] + dx * s.t, pz = a[1] + dz * s.t;
-    const moving = s.path.length === 2 ? (s.seg === 0 ? s.dir : -s.dir) : s.dir;
-    const wx = px, wz = pz;
-    s.group.position.set(wx, heightAt(wx, wz) + sidewalkLiftAt(wx, wz) + Math.abs(Math.sin(s.phase + now / 300)) * 0.02, wz);
+    s.t += (s.speed * h) / Math.max(0.01, len);
+    if (s.t >= 1) { s.t -= 1; s.seg = (s.seg + 1) % s.path.length; }
+    const sa = s.path[s.seg], sb = s.path[(s.seg + 1) % s.path.length];
+    const sdx = sb[0] - sa[0], sdz = sb[1] - sa[1];
+    const wx = sa[0] + sdx * s.t, wz = sa[1] + sdz * s.t;
+
+    // Advance velocity-driven stride state from actual horizontal displacement
+    if (s.loco && typeof locoStep === 'function') {
+      locoStep(s.loco, wx, wz, h, { grounded: true, noRun: true });
+    }
+    const bobY = s.loco ? s.loco.bobY : 0;
+    s.group.position.set(wx, heightAt(wx, wz) + sidewalkLiftAt(wx, wz) + bobY, wz);
     if (!vis) continue;
-    const heading = Math.atan2(dx * moving, dz * moving);
-    let cur = s.group.rotation.y;
-    let diff = heading - cur;
-    while (diff > Math.PI) diff -= Math.PI * 2;
-    while (diff < -Math.PI) diff += Math.PI * 2;
-    s.group.rotation.y = cur + diff * Math.min(1, dt * 6);
+
+    const heading = Math.atan2(sdx, sdz);
+    s.group.rotation.y = (typeof locoLerpYaw === 'function')
+      ? locoLerpYaw(s.group.rotation.y, heading, h, 7.0)
+      : heading;
     if (!s.gltf) {
-      const w = now / 260 + s.phase;
-      const swing = Math.sin(w);
-      s.rig.legL.rotation.x = -swing * 0.5;
-      s.rig.legR.rotation.x =  swing * 0.5;
-      s.rig.kneeL.rotation.x = 0.1 + Math.max(0, Math.sin(w - 0.9)) * 0.6;
-      s.rig.kneeR.rotation.x = 0.1 + Math.max(0, Math.sin(-w - 0.9)) * 0.6;
-      s.rig.armL.rotation.x =  swing * 0.32;
-      s.rig.armR.rotation.x = -swing * 0.32;
-      s.rig.elbowL.rotation.x = -(0.22 + Math.max(0, swing) * 0.18);
-      s.rig.elbowR.rotation.x = -(0.22 + Math.max(0, -swing) * 0.18);
-      s.rig.torso.rotation.x = 0.07;
-      s.rig.headG.rotation.x = -0.04;
+      if (s.loco && typeof locoApplyRig === 'function') {
+        locoApplyRig(s.loco, s.rig, h, { legSign: -1, bobScale: 0.85 });
+      }
     } else {
-      charGLBSetAnim(s.gltf, 'walk');
-      if (typeof charGLBSetSpeed === 'function') charGLBSetSpeed(s.gltf, 'walk', s.speed || 1.4, dt);
+      const want = s.loco ? s.loco.state : 'walk';
+      const gSpd = s.loco ? s.loco.smoothSpd : (s.speed || 1.2);
+      charGLBSetAnim(s.gltf, want);
+      if (typeof charGLBSetSpeed === 'function') charGLBSetSpeed(s.gltf, want, gSpd, h);
       if (d2 > 45 * 45) {
-        s._aAcc = (s._aAcc || 0) + dt;
+        s._aAcc = Math.min(0.10, (s._aAcc || 0) + h);
         s._aSkip = ((s._aSkip || 0) + 1) & 1;
         if (s._aSkip === 0) { s.gltf.mixer.update(s._aAcc); s._aAcc = 0; }
       } else {
-        s.gltf.mixer.update(dt + (s._aAcc || 0)); s._aAcc = 0;
-        if (pPos && d2 < 16 * 16 && typeof charGLBLookAt === 'function') charGLBLookAt(s.gltf, dt, pPos, s.group, 0.55);
+        s.gltf.mixer.update(Math.min(0.08, h + (s._aAcc || 0))); s._aAcc = 0;
+        if (want === 'idle' && typeof charGLBBreathe === 'function') charGLBBreathe(s.gltf, timeSec, s.phase);
+        if (pPos && d2 < 16 * 16 && typeof charGLBLookAt === 'function') charGLBLookAt(s.gltf, h, pPos, s.group, 0.55);
       }
     }
   }
@@ -3450,7 +3463,8 @@ function updateSettlement(dt, time) {
     }
   }
 
-  // townsfolk idle: gentle bob, natural gaze tracking, bubble timer
+  // townsfolk idle: clamped dt, smooth joint lerping, natural gaze tracking, smooth turn
+  const animH = (typeof locoClampDt === 'function') ? locoClampDt(dt) : Math.min(0.05, Math.max(0.0001, dt || 1 / 60));
   const npcMaxD = (typeof gfxPreset === 'function') ? gfxPreset().enemyStream : 140;
   const npcMaxD2 = npcMaxD * npcMaxD;
   for (const n of npcs) {
@@ -3460,22 +3474,28 @@ function updateSettlement(dt, time) {
     const nVis = nd2 <= npcMaxD2;
     if (n.group.visible !== nVis) n.group.visible = nVis;
     if (nVis) {
-      n.group.position.y = n.gy + Math.sin((time || 0) * 2 + n.seed) * 0.015;
+      if (!n.loco && typeof locoCreateState === 'function') {
+        n.loco = locoCreateState(n.gx, n.gz, n.seed);
+      }
+      if (n.loco && typeof locoStep === 'function') {
+        locoStep(n.loco, n.gx, n.gz, animH, { grounded: true, forceIdle: true, noRun: true });
+      }
+      n.group.position.y = n.gy + Math.sin((time || 0) * 1.6 + n.seed) * 0.008;
       if (n.rig && !n.gltf) {
-        const t = (time || 0) * 1.7 + n.seed * 2.3;
-        n.rig.armL.rotation.x = Math.sin(t) * 0.05;
-        n.rig.armR.rotation.x = -Math.sin(t) * 0.05;
-        n.rig.torso.scale.y = 1 + Math.sin((time || 0) * 2.1 + n.seed) * 0.012;
-        n.rig.torso.rotation.z = Math.sin(t * 0.31) * 0.025;
-        n.rig.headG.rotation.z = Math.sin(t * 0.37) * 0.06;
-        n.rig.headG.rotation.x = Math.sin(t * 0.23) * 0.04;
+        if (n.loco && typeof locoApplyRig === 'function') {
+          locoApplyRig(n.loco, n.rig, animH, { legSign: -1, bobScale: 0 });
+        } else {
+          const t = (time || 0) * 1.6 + n.seed * 2.3;
+          n.rig.armL.rotation.x = Math.sin(t) * 0.035;
+          n.rig.armR.rotation.x = -Math.sin(t) * 0.035;
+        }
       }
       if (n.gltf) {
         charGLBSetAnim(n.gltf, 'idle');
-        n.gltf.mixer.update(dt);
+        n.gltf.mixer.update(animH);
         if (typeof charGLBBreathe === 'function') charGLBBreathe(n.gltf, time || 0, n.seed);
         if (nd2 < 20 * 20 && typeof charGLBLookAt === 'function') {
-          charGLBLookAt(n.gltf, dt, player.pos, n.group, 0.88);
+          charGLBLookAt(n.gltf, animH, player.pos, n.group, 0.88);
         }
       }
     }
@@ -3493,8 +3513,11 @@ function updateSettlement(dt, time) {
     }
     const dx = player.pos.x - n.gx, dz = player.pos.z - n.gz;
     const d2 = dx * dx + dz * dz;
-    if (d2 < 81) { // ~9 m — turn to face you
-      n.group.rotation.y = Math.atan2(dx, dz);
+    if (d2 < 81) { // ~9 m — smoothly turn to face you
+      const tgtYaw = Math.atan2(dx, dz);
+      n.group.rotation.y = (typeof locoLerpYaw === 'function')
+        ? locoLerpYaw(n.group.rotation.y, tgtYaw, animH, 6.5)
+        : tgtYaw;
     }
     // greeter calls out once when the player is near
     if (n.greeter && !n.heyShown && d2 < 100) {

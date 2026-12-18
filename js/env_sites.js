@@ -186,6 +186,7 @@ function siteHitMeshes() {
 }
 
 function updateEnvironmentSites(dt) {
+  if (!siteRecords.length) return;
   // blast gate animation
   for (const r of siteRecords) {
     if (r.siteKind !== 'gate') continue;

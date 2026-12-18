@@ -551,8 +551,17 @@ function explodeProp(rec) {
   fxExplosion(p.x, p.y, p.z);
   audioExplode();
   awardTkXp(30);
-  shakeCamera(Math.min(0.5, 30 / Math.max(4, distToPlayer(p.x, p.y, p.z))));
-  damagePlayer(18 * Math.max(0, 1 - distToPlayer(p.x, p.y, p.z) / R), 'explosion', p.x, p.z);
+  const pd = distToPlayer(p.x, p.y, p.z);
+  shakeCamera(Math.min(0.5, 30 / Math.max(4, pd)));
+  if (pd < R && typeof player !== 'undefined' && player && !player.dead && player.vel) {
+    const f = 1 - pd / R;
+    const dx = player.pos.x - p.x, dz = player.pos.z - p.z;
+    const dXZ = Math.hypot(dx, dz) || 1;
+    player.vel.x += (dx / dXZ) * 11 * f;
+    player.vel.y = Math.max(player.vel.y || 0, 4.2 * f);
+    player.vel.z += (dz / dXZ) * 11 * f;
+  }
+  damagePlayer(18 * Math.max(0, 1 - pd / R), 'explosion', p.x, p.z);
   removeProp(rec);
 }
 

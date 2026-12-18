@@ -188,20 +188,36 @@ function kinematicPairPush() {
       if (!isFinite(dp.x + dp.y + dp.z)) continue;
       const dx = dp.x - pp.x, dz = dp.z - pp.z;
       if (dx * dx + dz * dz > KINEMATIC_RANGE2) continue;
-      list.push({ x: dp.x, z: dp.z, y: dp.y, r: DRONE.radius, body: d.body });
+      list.push({ x: dp.x, z: dp.z, y: dp.y, r: DRONE.radius, body: d.body, w: 1 });
+    }
+  }
+  if (typeof cars !== 'undefined' && Array.isArray(cars)) {
+    for (const c of cars) {
+      if (!c || c.dead || c.held || c.flying || !c.body) continue;
+      const cp = c.body.position;
+      if (!isFinite(cp.x + cp.y + cp.z)) continue;
+      const dx = cp.x - pp.x, dz = cp.z - pp.z;
+      if (dx * dx + dz * dz > KINEMATIC_RANGE2) continue;
+      list.push({ x: cp.x, z: cp.z, y: cp.y, r: 1.75, body: c.body, w: 0.12, isCar: true });
     }
   }
   for (let i = 0; i < list.length; i++) {
     for (let j = i + 1; j < list.length; j++) {
       const a = list[i], b = list[j];
-      if (Math.abs(a.y - b.y) > 2) continue;
+      if (Math.abs(a.y - b.y) > 2.2) continue;
       const dx = a.x - b.x, dz = a.z - b.z;
       const rr = a.r + b.r + 0.15;
       const d2 = dx * dx + dz * dz;
       if (d2 >= rr * rr || d2 < 0.0001) continue;
-      const d = Math.sqrt(d2), push = (rr - d) * 0.5 / d;
-      a.x += dx * push; a.z += dz * push;
-      b.x -= dx * push; b.z -= dz * push;
+      const d = Math.sqrt(d2);
+      const wa = a.w !== undefined ? a.w : 1;
+      const wb = b.w !== undefined ? b.w : 1;
+      const wSum = wa + wb || 1;
+      const overlap = (rr - d) / d;
+      const pa = overlap * (wa / wSum);
+      const pb = overlap * (wb / wSum);
+      a.x += dx * pa; a.z += dz * pa;
+      b.x -= dx * pb; b.z -= dz * pb;
       a.body.position.x = a.x; a.body.position.z = a.z;
       b.body.position.x = b.x; b.body.position.z = b.z;
     }

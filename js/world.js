@@ -611,14 +611,61 @@ function _gvIsHeldByTK(b) {
 }
 
 // Continuous downward raycast + bounding-box support check for a dynamic Cannon.js rigid body.
+// Verifies transitive support down to terrain or a static surface so two airborne blocks flying
+// together (e.g. at the apex of a throw arc where vy ~ 0) NEVER falsely support each other!
 // Returns { supported, outOfBounds, kind, surfaceY, clearance, supportBody? }.
-function validateBodyGravitySupport(b) {
+const _gvVisitChain = [];
+let _gvLastStepNum = -1;
+let _gvLastBodyCount = -1;
+function validateBodyGravitySupport(b, _depth) {
   if (!b || !b.position) {
     return { supported: true, outOfBounds: false, kind: 'none', surfaceY: 0, clearance: 0 };
   }
+  const depth = _depth || 0;
+  if (depth === 0) {
+    _gvVisitChain.length = 0;
+    if (typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+      const sn = PHYS_WORLD.stepnumber || 0;
+      const bc = PHYS_WORLD.bodies ? PHYS_WORLD.bodies.length : 0;
+      if (sn !== _gvLastStepNum || bc !== _gvLastBodyCount) {
+        _gvLastStepNum = sn;
+        _gvLastBodyCount = bc;
+        _gvFrameStamp++;
+      }
+    }
+  }
+
   const p = b.position;
+  // Fast O(1) per-step cache hit (invalidated on every physics step, body add/remove, or teleport)
+  if (b._gvSupStamp === _gvFrameStamp && b._gvSupRes &&
+      Math.abs(p.x - b._gvSupX) < 0.01 &&
+      Math.abs(p.y - b._gvSupY) < 0.01 &&
+      Math.abs(p.z - b._gvSupZ) < 0.01) {
+    return b._gvSupRes;
+  }
+
+  if (depth > 12 || _gvVisitChain.indexOf(b) >= 0) {
+    return { supported: false, outOfBounds: false, kind: 'cycle', surfaceY: 0, clearance: 1, _cyclic: true };
+  }
+  _gvVisitChain.push(b);
+
+  const _finish = (res, cacheable) => {
+    _gvVisitChain.pop();
+    if (cacheable && res && !res._cyclic) {
+      b._gvSupStamp = _gvFrameStamp;
+      b._gvSupRes = res;
+      b._gvSupX = p.x;
+      b._gvSupY = p.y;
+      b._gvSupZ = p.z;
+    }
+    if (res && !res.supported && !res._cyclic) {
+      b._gvLastAirStamp = _gvFrameStamp;
+    }
+    return res;
+  };
+
   if (!isFinite(p.x + p.y + p.z)) {
-    return { supported: false, outOfBounds: true, kind: 'nan', surfaceY: 0, clearance: -999 };
+    return _finish({ supported: false, outOfBounds: true, kind: 'nan', surfaceY: 0, clearance: -999 }, false);
   }
 
   // Keep world-space AABB accurate for rotated shapes & compound bodies
@@ -652,13 +699,13 @@ function validateBodyGravitySupport(b) {
       p.y < terrainY - GRAVITY_VAL_BELOW_TERRAIN ||
       Math.abs(p.x) > GRAVITY_VAL_MAP_EXTENT ||
       Math.abs(p.z) > GRAVITY_VAL_MAP_EXTENT) {
-    return { supported: false, outOfBounds: true, kind: 'oob', surfaceY: terrainY, clearance: bodyBottomY - terrainY };
+    return _finish({ supported: false, outOfBounds: true, kind: 'oob', surfaceY: terrainY, clearance: bodyBottomY - terrainY }, false);
   }
 
   // 3. Direct terrain / road / sidewalk contact
   const clearance = bodyBottomY - terrainY;
   if (clearance <= GRAVITY_VAL_SUPPORT_GAP) {
-    return { supported: true, outOfBounds: false, kind: 'terrain', surfaceY: terrainY, clearance };
+    return _finish({ supported: true, outOfBounds: false, kind: 'terrain', surfaceY: terrainY, clearance }, true);
   }
 
   // 4. Downward bounding-box check against static world AABBs
@@ -672,13 +719,14 @@ function validateBodyGravitySupport(b) {
       const ovX = Math.min(a.maxX, sx1) - Math.max(a.minX, sx0);
       const ovZ = Math.min(a.maxZ, sz1) - Math.max(a.minZ, sz0);
       if (ovX > 0.08 && ovZ > 0.08 && a.maxY >= probeBotY && a.maxY <= bodyBottomY + 0.12 && a.minY < bodyBottomY - 0.05) {
-        return { supported: true, outOfBounds: false, kind: 'static_aabb', surfaceY: a.maxY, clearance: bodyBottomY - a.maxY };
+        return _finish({ supported: true, outOfBounds: false, kind: 'static_aabb', surfaceY: a.maxY, clearance: bodyBottomY - a.maxY }, true);
       }
     }
   }
 
   // 5. Downward Cannon.js raycast + bounding-box support check against solid bodies underneath
   // Uses SparseBroadphase spatial-hash cells for static bodies + compact dynamic list (zero O(N^2) scan, zero allocs)
+  let sawCycle = false;
   if (typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD && PHYS_WORLD.bodies) {
     const ray = _gvEnsureRay();
     const res = _gvRayRes;
@@ -689,16 +737,20 @@ function validateBodyGravitySupport(b) {
     const SLEEPING = CANNON.Body.SLEEPING;
     const STATIC = CANNON.Body.STATIC;
 
-    _gvPtsX[0] = p.x; _gvPtsX[1] = sx0; _gvPtsX[2] = sx1; _gvPtsX[3] = sx0; _gvPtsX[4] = sx1;
-    _gvPtsZ[0] = p.z; _gvPtsZ[1] = sz0; _gvPtsZ[2] = sz0; _gvPtsZ[3] = sz1; _gvPtsZ[4] = sz1;
+    // Local footprint points (safe across recursive depth calls)
+    const p0x = p.x, p0z = p.z;
 
     let hitSupport = null;
     const testCandidate = (other) => {
       if (other === b || !other || other._despawnedOOB) return false;
       if (other.collisionResponse === false || other.collisionFilterMask === 0) return false;
       if ((bGroup & other.collisionFilterMask) === 0 || (other.collisionFilterGroup & bMask) === 0) return false;
-      // Do not treat an actively falling dynamic body as stable ground support
-      if (other.type === DYNAMIC && other.sleepState !== SLEEPING && other.velocity && other.velocity.y < -0.45) return false;
+      // Do not treat an actively rising/falling or confirmed-airborne dynamic body as stable ground support
+      if (other.type === DYNAMIC) {
+        if (_gvVisitChain.indexOf(other) >= 0) { sawCycle = true; return false; }
+        if (other.sleepState !== SLEEPING && other.velocity && Math.abs(other.velocity.y) > 0.32) return false;
+        if (other._gvSupStamp === _gvFrameStamp && other._gvSupRes && !other._gvSupRes.supported) return false;
+      }
 
       if (other.aabbNeedsUpdate || !other.aabb || !isFinite(other.aabb.upperBound.y)) {
         if (typeof other.computeAABB === 'function') other.computeAABB();
@@ -707,20 +759,23 @@ function validateBodyGravitySupport(b) {
       if (ohi.x < sx0 || olo.x > sx1 || ohi.z < sz0 || olo.z > sz1) return false;
       if (ohi.y < probeBotY || olo.y > probeTopY) return false;
 
+      let candidateHit = null;
       // Exact downward Cannon.js raycast across center + 4 inset corners of the body footprint
       // Require upward-facing contact normal (hitNormalWorld.y > 0.35) so grazing an adjacent
       // vertical wall or column NEVER falsely satisfies vertical floor support!
       if (ray && res && typeof ray.intersectBody === 'function') {
         for (let pi = 0; pi < 5; pi++) {
-          ray.from.set(_gvPtsX[pi], rayStartY, _gvPtsZ[pi]);
-          ray.to.set(_gvPtsX[pi], probeBotY, _gvPtsZ[pi]);
+          const rx = pi === 0 ? p0x : (pi === 1 || pi === 3 ? sx0 : sx1);
+          const rz = pi === 0 ? p0z : (pi === 1 || pi === 2 ? sz0 : sz1);
+          ray.from.set(rx, rayStartY, rz);
+          ray.to.set(rx, probeBotY, rz);
           res.reset();
           ray.intersectBody(other, res);
           if (res.hasHit && (!res.hitNormalWorld || res.hitNormalWorld.y > 0.35)) {
             const hitY = res.hitPointWorld.y;
             if (hitY >= probeBotY && hitY <= probeTopY) {
-              hitSupport = { supported: true, outOfBounds: false, kind: 'raycast_body', supportBody: other, surfaceY: hitY, clearance: bodyBottomY - hitY };
-              return true;
+              candidateHit = { supported: true, outOfBounds: false, kind: 'raycast_body', supportBody: other, surfaceY: hitY, clearance: bodyBottomY - hitY };
+              break;
             }
           }
         }
@@ -728,20 +783,33 @@ function validateBodyGravitySupport(b) {
 
       // Bounding-box top-surface support fallback: require meaningful horizontal overlap AND
       // top face strictly beneath the body bottom so adjacent side walls never freeze a falling piece
-      const ovX = Math.min(ohi.x, sx1) - Math.max(olo.x, sx0);
-      const ovZ = Math.min(ohi.z, sz1) - Math.max(olo.z, sz0);
-      if (ovX > 0.08 && ovZ > 0.08 && ohi.y >= probeBotY && ohi.y <= bodyBottomY + 0.12 && olo.y < bodyBottomY - 0.05) {
-        hitSupport = { supported: true, outOfBounds: false, kind: 'bbox_body', supportBody: other, surfaceY: ohi.y, clearance: bodyBottomY - ohi.y };
-        return true;
+      if (!candidateHit) {
+        const ovX = Math.min(ohi.x, sx1) - Math.max(olo.x, sx0);
+        const ovZ = Math.min(ohi.z, sz1) - Math.max(olo.z, sz0);
+        if (ovX > 0.08 && ovZ > 0.08 && ohi.y >= probeBotY && ohi.y <= bodyBottomY + 0.12 && olo.y < bodyBottomY - 0.05) {
+          candidateHit = { supported: true, outOfBounds: false, kind: 'bbox_body', supportBody: other, surfaceY: ohi.y, clearance: bodyBottomY - ohi.y };
+        }
       }
-      return false;
+      if (!candidateHit) return false;
+
+      // If supported by another AWAKE dynamic body, verify that the support itself reaches
+      // ground/static/sleeping support so airborne thrown blocks at an arc's apex NEVER freeze together!
+      if (other.type === DYNAMIC && other.sleepState !== SLEEPING) {
+        const sub = validateBodyGravitySupport(other, depth + 1);
+        if (!sub || !sub.supported || sub.outOfBounds) {
+          if (sub && sub._cyclic) sawCycle = true;
+          return false;
+        }
+      }
+      hitSupport = candidateHit;
+      return true;
     };
 
     const bp = PHYS_WORLD.broadphase;
     if (bp && typeof bp.queryStaticsInAABB === 'function') {
       // 5a. O(1)-cell spatial-hash query for nearby static supports
       bp.queryStaticsInAABB(sx0, sx1, sz0, sz1, testCandidate);
-      if (hitSupport) return hitSupport;
+      if (hitSupport) return _finish(hitSupport, true);
 
       // 5b. Check only dynamic / kinematic non-static bodies (compact list)
       if (_gvDynCacheStamp !== _gvFrameStamp) {
@@ -753,17 +821,17 @@ function validateBodyGravitySupport(b) {
         _gvDynCacheStamp = _gvFrameStamp;
       }
       for (let i = 0; i < _gvDynCache.length; i++) {
-        if (testCandidate(_gvDynCache[i])) return hitSupport;
+        if (testCandidate(_gvDynCache[i])) return _finish(hitSupport, true);
       }
     } else {
       const bodies = PHYS_WORLD.bodies;
       for (let i = 0; i < bodies.length; i++) {
-        if (testCandidate(bodies[i])) return hitSupport;
+        if (testCandidate(bodies[i])) return _finish(hitSupport, true);
       }
     }
   }
 
-  return { supported: false, outOfBounds: false, kind: 'air', surfaceY: terrainY, clearance };
+  return _finish({ supported: false, outOfBounds: false, kind: 'air', surfaceY: terrainY, clearance, _cyclic: sawCycle && depth > 0 }, !sawCycle);
 }
 
 // Clean domain-aware despawner for any rigid body that falls below the map boundary
@@ -812,6 +880,7 @@ function despawnOutOfBoundsBody(b) {
 }
 
 // Maintain active gravity on a suspended dynamic body so it never freezes or floats in mid-air
+// (preserves smooth upward parabolic arcs while preventing apex stalls or midair sleeping).
 function _keepSuspendedBodyFalling(b) {
   if (b.type === CANNON.Body.DYNAMIC && b.mass > 0 && (b.invMass === 0 || b.invMassSolve === 0)) {
     if (typeof b.updateMassProperties === 'function') b.updateMassProperties();
@@ -819,12 +888,62 @@ function _keepSuspendedBodyFalling(b) {
   b.sleepState = CANNON.Body.AWAKE;
   b.timeLastSleepy = 0;
   b._groundRestT = 0;
+  b._gvLastAirStamp = _gvFrameStamp;
   if (b.userData && b.userData.structComp) b.userData.structComp.settleTime = 0;
   if (b.userData && b.userData.structDebris) b.userData.structDebris.settleTime = 0;
   if (b.userData && b.userData.structRebar) b.userData.structRebar.settleTime = 0;
-  if (b.velocity && b.velocity.y > -0.15) {
-    b.velocity.y = Math.min(b.velocity.y, -0.35);
+  // Only give a gentle downward nudge if stalled near zero velocity (not rising on an active arc)
+  if (b.velocity && b.velocity.y <= 0.05 && b.velocity.y > -0.15) {
+    b.velocity.y = -0.35;
   }
+}
+
+// Wake all sleeping/sleepy dynamic bodies touching or stacked above a removed/grabbed block
+function wakeNearbyDynamicBodies(x, y, z, radius, excludeBody, halfExtents) {
+  if (typeof PHYS_WORLD === 'undefined' || !PHYS_WORLD || !PHYS_WORLD.bodies) return 0;
+  if (!isFinite(x + y + z)) return 0;
+  const useBox = !!(halfExtents && isFinite((halfExtents.x || 0) + (halfExtents.y || 0) + (halfExtents.z || 0)));
+  const r = Math.max(1.2, radius || 3.5);
+  const r2 = r * r;
+  const hx = useBox ? Math.max(0.5, halfExtents.x) + 0.55 : r;
+  const hy = useBox ? Math.max(0.5, halfExtents.y) + 0.45 : r;
+  const hz = useBox ? Math.max(0.5, halfExtents.z) + 0.55 : r;
+  const DYNAMIC = CANNON.Body.DYNAMIC;
+  const AWAKE = CANNON.Body.AWAKE;
+  let woke = 0;
+  const bodies = PHYS_WORLD.bodies;
+  for (let i = 0; i < bodies.length; i++) {
+    const o = bodies[i];
+    if (!o || o === excludeBody || o.type !== DYNAMIC || o.mass <= 0 || o._despawnedOOB) continue;
+    const op = o.position;
+    const dx = op.x - x, dz = op.z - z;
+    const dy = op.y - y;
+    if (useBox) {
+      let oRx = 0.8, oRz = 0.8;
+      if (o.aabb && isFinite(o.aabb.upperBound.x - o.aabb.lowerBound.x)) {
+        oRx = Math.min(3.0, (o.aabb.upperBound.x - o.aabb.lowerBound.x) * 0.5);
+        oRz = Math.min(3.0, (o.aabb.upperBound.z - o.aabb.lowerBound.z) * 0.5);
+      }
+      if (Math.abs(dx) > hx + oRx || Math.abs(dz) > hz + oRz) continue;
+      // Only wake touching side/upper stacked bodies (not grounded pieces far below)
+      if (dy < -hy || dy > hy + 5.5) continue;
+    } else {
+      if (dx * dx + dz * dz > r2) continue;
+      if (dy < -r || dy > r + 4.0) continue;
+    }
+    if (o.sleepState !== AWAKE) {
+      if (typeof o.wakeUp === 'function') o.wakeUp();
+      else o.sleepState = AWAKE;
+      woke++;
+    }
+    o.timeLastSleepy = 0;
+    o._groundRestT = 0;
+    o._gvSupStamp = -1;
+    if (o.userData && o.userData.structComp) o.userData.structComp.settleTime = 0;
+    if (o.userData && o.userData.structDebris) o.userData.structDebris.settleTime = 0;
+    if (o.__buildingBlock) o.__buildingBlock.settleT = 0;
+  }
+  return woke;
 }
 
 // Patch Cannon.js Body.prototype.sleep & sleepTick so transitioning to rest ALWAYS
@@ -840,6 +959,10 @@ function installGravitySleepValidation() {
     proto.sleep = function () {
       if (this.type === CANNON.Body.DYNAMIC && this.mass > 0 && !this._skipGravityValidation &&
           !_gvIsHeldByTK(this) && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+        if (this.velocity && Math.abs(this.velocity.y) > 0.35) {
+          _keepSuspendedBodyFalling(this);
+          return false;
+        }
         const res = validateBodyGravitySupport(this);
         if (res.outOfBounds) {
           despawnOutOfBoundsBody(this);
@@ -976,9 +1099,11 @@ function stepPhysicsStability(dt) {
       if (gv.outOfBounds) {
         toDespawn.push(b);
       } else if (!gv.supported) {
-        // Support beneath this sleeping body was destroyed or moved -> wake & restore active gravity!
+        // Support beneath this sleeping body was destroyed or moved -> wake & restore active gravity,
+        // and immediately wake any dynamic blocks stacked above it!
         b.wakeUp();
         _keepSuspendedBodyFalling(b);
+        wakeNearbyDynamicBodies(b.position.x, b.position.y, b.position.z, 3.8, b);
       }
     }
   }
@@ -1298,7 +1423,7 @@ function initWorld() {
   PHYS_WORLD.defaultContactMaterial.frictionEquationRelaxation = 4;
 
   buildFarShell();
-  initMinimap();
+  if (!(typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE)) initMinimap();
 
   window.addEventListener('resize', () => {
     camera.aspect = window.innerWidth / window.innerHeight;
@@ -2320,6 +2445,64 @@ function drawMinimap(playerPos, yaw) {
       ctx.fillStyle = b.color;
       ctx.beginPath(); ctx.arc(sx, sy, 4, 0, Math.PI * 2); ctx.fill();
       ctx.globalAlpha = 1;
+    }
+  }
+  // searching cooldown ring around last known position
+  if (typeof wantedState === 'function' && wantedState() === 'searching' &&
+      typeof wantedLastKnownPos === 'function') {
+    const lkp = wantedLastKnownPos();
+    if (lkp) {
+      const mx = (lkp.x / WORLD_SIZE + 0.5) * MINIMAP_RES;
+      const mz = (lkp.z / WORLD_SIZE + 0.5) * MINIMAP_RES;
+      const sx = S / 2 + (mx - pmx) * k, sy = S / 2 + (mz - pmz) * k;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255, 200, 80, 0.85)';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath(); ctx.arc(sx, sy, 14, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    }
+  }
+  // living enemy troops on minimap (slate patrol, amber search, crimson pursuit/attack)
+  if (typeof enemies !== 'undefined' && Array.isArray(enemies)) {
+    const R = S / 2;
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (!e || e.dead || !e.body) continue;
+      const ep = e.body.position;
+      const mx = (ep.x / WORLD_SIZE + 0.5) * MINIMAP_RES;
+      const mz = (ep.z / WORLD_SIZE + 0.5) * MINIMAP_RES;
+      const sx = S / 2 + (mx - pmx) * k, sy = S / 2 + (mz - pmz) * k;
+      const vx = sx - S / 2, vy = sy - S / 2;
+      if (vx * vx + vy * vy > R * R) continue;
+      ctx.fillStyle = (e.aiState === 'chase' || e.aiState === 'attack') ? '#ff5244'
+        : e.aiState === 'search' ? '#ffbe44'
+        : '#8ab4d0';
+      ctx.beginPath();
+      ctx.arc(sx, sy, e.boss ? 3.5 : 2.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  // enforcer vehicles on minimap (steel-blue patrol, flashing red/blue pursuit, amber search)
+  if (typeof cars !== 'undefined' && Array.isArray(cars)) {
+    const R = S / 2;
+    const flash = ((performance.now() * 0.008) | 0) & 1;
+    for (const car of cars) {
+      if (!car || car.dead || !car.body) continue;
+      const cp = car.body.position;
+      const mx = (cp.x / WORLD_SIZE + 0.5) * MINIMAP_RES;
+      const mz = (cp.z / WORLD_SIZE + 0.5) * MINIMAP_RES;
+      const sx = S / 2 + (mx - pmx) * k, sy = S / 2 + (mz - pmz) * k;
+      const vx = sx - S / 2, vy = sy - S / 2;
+      if (vx * vx + vy * vy > R * R) continue;
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(-(car.yaw || 0));
+      ctx.fillStyle = car.aiState === 'pursue' ? (flash ? '#ff4438' : '#44aaff')
+        : car.aiState === 'search' ? '#ffbe44'
+        : '#6aa4c8';
+      ctx.fillRect(-2.5, -4, 5, 8);
+      ctx.restore();
     }
   }
   // player arrow (center), rotated by yaw; north = up = -z

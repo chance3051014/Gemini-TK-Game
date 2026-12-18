@@ -510,6 +510,13 @@ function updateIceBolts(dt, playerPos) {
     if (!dead && typeof player !== 'undefined' && !player.dead) {
       const dx = p.x - player.pos.x, dy = p.y - (player.pos.y + 1.1), dz = p.z - player.pos.z;
       if (dx * dx + dy * dy + dz * dz < 2.1) {
+        if (player.vel) {
+          const vl = Math.hypot(b.vel.x, b.vel.z) || 1;
+          player.vel.x += (b.vel.x / vl) * 5.5;
+          player.vel.y = Math.max(player.vel.y || 0, 2.4);
+          player.vel.z += (b.vel.z / vl) * 5.5;
+        }
+        if (typeof shakeCamera === 'function') shakeCamera(0.22);
         damagePlayer(ICE_GIANT.boltDamage, 'ice');
         dead = true;
       }

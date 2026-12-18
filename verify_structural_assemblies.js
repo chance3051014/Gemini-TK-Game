@@ -163,12 +163,18 @@ check(
   `100% of buildings have perimeter columns (${totalPerimCols}), interior columns (${totalIntCols}), slabs (${totalSlabs}), exterior wall panels (${totalWalls}), and support joints (${totalJoints})`
 );
 
-// 2. Backface Culling (THREE.FrontSide), Outward Winding & Embedded Rusted Steel Rebar Audit
+// 2. Backface Culling (THREE.FrontSide), Outward Winding & Zero Perimeter Wire/Rebar Sub-Meshes Audit
 let nonFrontSide = 0;
 let invertedTris = 0;
 let auditedTris = 0;
 let drawCalls = 0;
+let strayLineOrWire = 0;
 buildRes.root.traverse((o) => {
+  if (o.isLine || o.isLineSegments || o.type === 'LineSegments' ||
+      (o.geometry && (o.geometry.type === 'EdgesGeometry' || o.geometry.type === 'WireframeGeometry')) ||
+      (o.name && /rebar|wire|helper/i.test(o.name))) {
+    strayLineOrWire++;
+  }
   if (!o.isMesh && !o.isInstancedMesh) return;
   drawCalls++;
   const mats = Array.isArray(o.material) ? o.material : [o.material];
@@ -193,15 +199,14 @@ buildRes.root.traverse((o) => {
   }
 });
 
-check(drawCalls <= 20, `batched modular city draw calls stay ultra-low (${drawCalls} <= 20)`);
+check(drawCalls <= 18, `batched modular city draw calls reduced (${drawCalls} <= 18, down from 20)`);
 check(nonFrontSide === 0, `THREE.FrontSide backface culling enabled on 100% of modular meshes (violations=${nonFrontSide})`);
 check(auditedTris > 200 && invertedTris === 0, `outward CCW winding verified across all ${auditedTris} modular component template triangles (inverted=${invertedTris})`);
 check(
-  !!pools.rebarCol && !!pools.rebarSlab &&
-  pools.rebarCol.count === (totalPerimCols + totalIntCols) &&
-  pools.rebarSlab.count === (totalSlabs + totalWalls) &&
-  pools.rebarCol.material.roughness >= 0.70 && pools.rebarCol.material.metalness >= 0.45,
-  `internal rusted steel rebar skeletons embedded in 100% of columns (${pools.rebarCol.count}) and slabs/walls (${pools.rebarSlab.count})`
+  !pools.rebarCol && !pools.rebarSlab &&
+  Object.keys(pools).length === 5 &&
+  strayLineOrWire === 0,
+  `zero outward wire/rebar sub-meshes or line geometries inside building tiles (poolCount=${Object.keys(pools).length}, strayLines=${strayLineOrWire})`
 );
 
 // 3. Structural Stability at Rest (Support Joints Hold Buildings Upright)
@@ -235,8 +240,9 @@ check(
   !!tk.held && tk.held.kind === 'struct_comp' && tk.held.rec === targetWall &&
   targetWall.state === 'dynamic' && !!targetWall.body &&
   asm0.brokenJointCount > 0 && !asm0.collapsed &&
-  STRUCTURAL_ASSEMBLIES.getJointRebarStubs().length > 0,
-  `LMB TK rip detached exterior wall panel into real Cannon.js rigid body, exposed rusted joint rebar stubs (${STRUCTURAL_ASSEMBLIES.getJointRebarStubs().length}), and upper floors stayed upright!`
+  STRUCTURAL_ASSEMBLIES.getJointRebarStubs().length === 0 &&
+  STRUCTURAL_ASSEMBLIES.getRebarPickables().length === 0,
+  `LMB TK rip detached exterior wall panel into real Cannon.js rigid body with 0 frozen joint wires/rebar stubs and upper floors stayed upright!`
 );
 
 // Move the grabbed wall aside and raycast straight through the physical opening into the building interior!
@@ -321,7 +327,7 @@ check(
   `RMB shockwave blasted lower structural components and snapped ${asm2.brokenJointCount} support joints (collapsed=${asm2.collapsed})`
 );
 
-// 7. Explicit TK-Grabbable Tagging Audit (Roots, Pools, Columns, Slabs, Wall Panels, Rebar, Debris)
+// 7. Explicit TK-Grabbable Tagging Audit (Roots, 5 Tile Pools, Columns, Slabs, Wall Panels, Debris)
 const allRootsTagged = assemblies.every(a =>
   a.tkGrabbable === true &&
   a.tkTag === 'building_root' &&
@@ -334,37 +340,14 @@ const allCompsTagged = assemblies.every(a => a.components.every(c => c.tkGrabbab
 const spawnedRebar = STRUCTURAL_ASSEMBLIES.getRebarPickables();
 const spawnedDebris = STRUCTURAL_ASSEMBLIES.getDebrisPickables();
 check(
-  allRootsTagged && allPoolsTagged && allCompsTagged &&
-  spawnedRebar.length > 0 && spawnedRebar.every(r => r.tkGrabbable && r.mesh.userData.tkGrabbable) &&
+  allRootsTagged && allPoolsTagged && Object.keys(pools).length === 5 && allCompsTagged &&
+  spawnedRebar.length === 0 && STRUCTURAL_ASSEMBLIES.getJointRebarStubs().length === 0 &&
   spawnedDebris.length > 0 && spawnedDebris.every(d => d.tkGrabbable && d.mesh.userData.tkGrabbable),
-  `100% of building roots (${assemblies.length}), pools (7/7), structural components, exposed rebar (${spawnedRebar.length}), and fractured concrete debris (${spawnedDebris.length}) tagged tkGrabbable`
+  `100% of building roots (${assemblies.length}), tile pools (5/5), structural components, and fractured concrete debris (${spawnedDebris.length}) tagged tkGrabbable with 0 rebar/wire leftovers`
 );
 
-// 8. Standard Grab Mode: Individual Floor Slab, Exposed Rebar Bundle & Fractured Concrete Debris
-const rebarTarget = spawnedRebar[0];
-const rebarCam = rebarTarget.pos.clone().add(new THREE.Vector3(0, 0, 2.2));
-const rebarDir = rebarTarget.pos.clone().sub(rebarCam).normalize();
-const hitRebar = STRUCTURAL_ASSEMBLIES.raycastComponents(rebarCam, rebarDir, 15);
+// 8. Standard Grab Mode: Individual Floor Slab & Fractured Concrete Debris
 tk.heavyGrab = false;
-tk.energy = tkEnergyMax();
-camera.position.copy(rebarCam);
-camera.lookAt(rebarTarget.pos);
-camera.updateMatrixWorld(true);
-seizeTarget({
-  kind: 'struct_rebar',
-  rec: rebarTarget,
-  assembly: rebarTarget.assembly,
-  point: rebarTarget.pos.clone(),
-  normal: new THREE.Vector3(0, 1, 0),
-  dist: 2.2,
-  mass: rebarTarget.mass,
-  body: rebarTarget.body,
-});
-check(
-  !!tk.held && tk.held.kind === 'struct_rebar' && tk.held.rec === rebarTarget && !!rebarTarget.body,
-  `standard TK grab ripped exposed rusted steel rebar bundle (${rebarTarget.id}) free into dynamic rigid body (raycastKind=${hitRebar ? hitRebar.kind : 'none'})`
-);
-releaseHeld(1.2);
 
 const debrisTarget = spawnedDebris[0];
 const debrisCam = debrisTarget.pos.clone().add(new THREE.Vector3(0, 0.4, 2.0));
@@ -464,12 +447,23 @@ check(
   `heavy hold lifted & tilted entire modular building synchronously (rootLift=+${liftedDeltaY.toFixed(2)}m, roofLift=+${roofDeltaY.toFixed(2)}m, tilt=${tiltDeg.toFixed(1)}deg)`
 );
 
-// Release/hurl the tilted building -> all components convert to dynamic rigid bodies and collapse!
+// Release/hurl the tilted building -> all components convert to dynamic rigid bodies and collapse with 0 frozen lines!
 releaseHeldThrow();
+let frozenLinesInScene = 0;
+scene.traverse((o) => {
+  if (o === selBox || o === rainLines || o === arcLine) return;
+  if (o.isLine || o.isLineSegments ||
+      (o.geometry && (o.geometry.type === 'EdgesGeometry' || o.geometry.type === 'WireframeGeometry')) ||
+      (o.name && /REBAR|WIRE/i.test(o.name))) {
+    frozenLinesInScene++;
+  }
+});
 check(
   !tk.held && !asmHeavy.rootHeld && asmHeavy.collapsed &&
-  asmHeavy.components.every(c => c.state === 'dynamic' && !!c.body),
-  `releasing/hurling held building root converted all ${asmHeavy.components.length} modular components into dynamic falling Cannon.js rigid bodies`
+  asmHeavy.components.every(c => c.state === 'dynamic' && !!c.body) &&
+  STRUCTURAL_ASSEMBLIES.getJointRebarStubs().length === 0 &&
+  frozenLinesInScene === 0,
+  `releasing/hurling held building root converted all ${asmHeavy.components.length} modular components into dynamic falling Cannon.js rigid bodies with 0 frozen floating wires/lines`
 );
 
 // 10. Secondary Alt+LMB Shortcut (from Standard Piece Mode -> Whole-Building Root Grab!)
@@ -494,7 +488,7 @@ check(
 );
 releaseHeld(1.0);
 
-// 11. Telekinetic Throw Shatters Concrete Wall Panel Into Debris & Exposes Bent/Sheared Rebar
+// 11. Telekinetic Throw Shatters Concrete Wall Panel Into Dynamic Debris (0 Frozen Rebar/Wire Lines)
 const asmShatter = assemblies.find(
   a => !a.collapsed && a !== asm0 && a !== asm1 && a !== asm2 && a !== asmSlab && a !== asmHeavy && a !== asmAlt
 );
@@ -519,15 +513,14 @@ for (let i = 0; i < 20 && !shatterWall.shattered; i++) {
 PHYS_WORLD.removeBody(tkProjBody);
 
 const wallShatterDebris = STRUCTURAL_ASSEMBLIES.getDebrisPickables().filter(d => d.sourceCompId === shatterWall.id);
-const wallBentRebar = STRUCTURAL_ASSEMBLIES.getRebarPickables().find(r => r.sourceCompId === shatterWall.id && r.isBentSheared);
 check(
   shatterWall.state === 'broken' && shatterWall.shattered === true &&
   wallShatterDebris.length >= 6 &&
-  !!wallBentRebar && wallBentRebar.rodCount >= 6 && wallBentRebar.bentAngleRad > 0.25 && wallBentRebar.tkGrabbable,
-  `TK throw shattered concrete wall panel (${shatterWall.id}) into ${wallShatterDebris.length} concrete chunks & left exposed bent/sheared rebar (rods=${wallBentRebar ? wallBentRebar.rodCount : 0}, bend=${wallBentRebar ? (wallBentRebar.bentAngleRad * 180 / Math.PI).toFixed(1) : 0}deg)`
+  STRUCTURAL_ASSEMBLIES.getRebarPickables().length === 0,
+  `TK throw shattered concrete wall panel (${shatterWall.id}) into ${wallShatterDebris.length} dynamic concrete chunks with 0 frozen rebar/wire sub-meshes`
 );
 
-// 12. High-Stress Impact Shatters Load-Bearing Concrete Column & Exposes Bent/Sheared Column Rebar
+// 12. High-Stress Impact Shatters Load-Bearing Concrete Column Into Dynamic Debris
 const asmColShatter = assemblies.find(
   a => !a.collapsed && a !== asm0 && a !== asm1 && a !== asm2 && a !== asmSlab && a !== asmHeavy && a !== asmAlt && a !== asmShatter
 );
@@ -542,12 +535,11 @@ const colImpactRes = STRUCTURAL_ASSEMBLIES.applyImpactToComponent(
   { isTkThrown: true }
 );
 const colShatterDebris = STRUCTURAL_ASSEMBLIES.getDebrisPickables().filter(d => d.sourceCompId === targetCol.id);
-const colBentRebar = STRUCTURAL_ASSEMBLIES.getRebarPickables().find(r => r.sourceCompId === targetCol.id && r.isBentSheared);
 check(
   colImpactRes.shattered === true && targetCol.state === 'broken' && targetCol.shattered === true &&
   colShatterDebris.length >= 6 &&
-  !!colBentRebar && colBentRebar.rodCount >= 8 && colBentRebar.bentAngleRad > 0.25 && colBentRebar.tkGrabbable,
-  `high-stress impact shattered load-bearing concrete column (${targetCol.id}, stress=${colImpactRes.stress.toFixed(1)}) into ${colShatterDebris.length} chunks & left exposed bent/sheared rebar cage (rods=${colBentRebar ? colBentRebar.rodCount : 0}, bend=${colBentRebar ? (colBentRebar.bentAngleRad * 180 / Math.PI).toFixed(1) : 0}deg)`
+  STRUCTURAL_ASSEMBLIES.getRebarPickables().length === 0,
+  `high-stress impact shattered load-bearing concrete column (${targetCol.id}, stress=${colImpactRes.stress.toFixed(1)}) into ${colShatterDebris.length} chunks with 0 frozen rebar/wire cages`
 );
 
 // 13. Collapsed Pile Momentum Damping & Sleeping Thresholds (Zero Jitter Settlement)
@@ -592,6 +584,92 @@ check(
     compSleepRatio >= 0.70 && debrisSleepRatio >= 0.70 && jitteringSleeping === 0 && avgSpeed < 0.35,
     `collapsed piles stabilized cleanly via damping & sleep thresholds (compsSleeping=${(compSleepRatio * 100).toFixed(0)}%, debrisSleeping=${(debrisSleepRatio * 100).toFixed(0)}%, avgSpeed=${avgSpeed.toFixed(3)}m/s, jitter=${jitteringSleeping})`
   );
+}
+
+// 13b. Level 100 High-Upgrade Whole-Building Root Pull, Lift & Capped Throw Stability
+{
+  const savedLevel = prog.level;
+  prog.level = 100;
+  const asmLv100 = assemblies.find(a => !a.collapsed && a.floors >= 3);
+  const b100 = asmLv100.building;
+  const out100 = new THREE.Vector3(Math.sin(b100.ry || 0), 0, Math.cos(b100.ry || 0)).normalize();
+  camera.position.set(b100.x + out100.x * (b100.d * 0.5 + 18.0), asmLv100.gy + asmLv100.roofY * 0.65, b100.z + out100.z * (b100.d * 0.5 + 18.0));
+  camera.lookAt(b100.x, asmLv100.gy + asmLv100.roofY * 0.65, b100.z);
+  camera.updateMatrixWorld(true);
+  tk.heavyGrab = true;
+  tk.energy = tkEnergyMax();
+
+  const cand100 = pickTargetCandidate(false);
+  seizeTarget(cand100, true);
+  const rootPos0 = asmLv100.rootNode.position.clone();
+  const dist0 = Math.hypot(rootPos0.x - camera.position.x, rootPos0.z - camera.position.z);
+
+  // Phase A: reel toward camera briskly by scrolling holdDist closer
+  tk.holdDist = Math.max(8.0, tk.holdDist - 7.0);
+  let maxHoldSpd100 = 0;
+  for (let i = 0; i < 25; i++) {
+    updateTK(0.016, (i + 1) * 0.016);
+    PHYS_WORLD.step(1 / 60, 0.016, 2);
+    updateStructuralAssemblies(0.016);
+    if (asmLv100.rootBody) {
+      const s = asmLv100.rootBody.velocity.length();
+      if (s > maxHoldSpd100) maxHoldSpd100 = s;
+    }
+  }
+  const distAfterReel = Math.hypot(asmLv100.rootNode.position.x - camera.position.x, asmLv100.rootNode.position.z - camera.position.z);
+  const rootPull100 = dist0 - distAfterReel;
+
+  // Phase B: lift vertically upward
+  camera.lookAt(b100.x, asmLv100.gy + asmLv100.roofY * 0.65 + 7.5, b100.z);
+  camera.updateMatrixWorld(true);
+  for (let i = 25; i < 60; i++) {
+    updateTK(0.016, (i + 1) * 0.016);
+    PHYS_WORLD.step(1 / 60, 0.016, 2);
+    updateStructuralAssemblies(0.016);
+    if (asmLv100.rootBody) {
+      const s = asmLv100.rootBody.velocity.length();
+      if (s > maxHoldSpd100) maxHoldSpd100 = s;
+    }
+  }
+  const rootLift100 = asmLv100.rootNode.position.y - rootPos0.y;
+
+  // Phase C: throw forward with upward lob and verify capped launch + natural gravity arc
+  camera.lookAt(b100.x - out100.x * 25, asmLv100.gy + asmLv100.roofY * 0.65 + 4.0, b100.z - out100.z * 25);
+  camera.updateMatrixWorld(true);
+  releaseHeldThrow();
+
+  let maxCompThrowSpd100 = 0, sumVy0 = 0, vyCount = 0;
+  const roofComps100 = asmLv100.floorBuckets[asmLv100.floors - 1].slabs;
+  for (const c of asmLv100.components) {
+    if (c.body) {
+      const s = c.body.velocity.length();
+      if (s > maxCompThrowSpd100) maxCompThrowSpd100 = s;
+    }
+  }
+  for (const rc of roofComps100) {
+    if (rc.body) { sumVy0 += rc.body.velocity.y; vyCount++; }
+  }
+  const avgRoofVy0 = vyCount ? sumVy0 / vyCount : 0;
+
+  for (let i = 0; i < 15; i++) {
+    PHYS_WORLD.step(1 / 60, 0.016, 2);
+    updateStructuralAssemblies(0.016);
+  }
+  let sumVy15 = 0, vyCount15 = 0;
+  for (const rc of roofComps100) {
+    if (rc.body) { sumVy15 += rc.body.velocity.y; vyCount15++; }
+  }
+  const avgRoofVy15 = vyCount15 ? sumVy15 / vyCount15 : 0;
+
+  check(
+    !tk.held && asmLv100.collapsed &&
+    rootPull100 > 1.5 && rootLift100 > 1.2 && maxHoldSpd100 <= 7.6 &&
+    maxCompThrowSpd100 >= 6.0 && maxCompThrowSpd100 <= 18.1 &&
+    avgRoofVy15 < avgRoofVy0 - 1.0,
+    `Lv100 struct_root pull & capped throw stable (pull=${rootPull100.toFixed(2)}m, lift=+${rootLift100.toFixed(2)}m, maxHold=${maxHoldSpd100.toFixed(2)}m/s, maxComp=${maxCompThrowSpd100.toFixed(2)}m/s, roofVy ${avgRoofVy0.toFixed(1)}->${avgRoofVy15.toFixed(1)})`
+  );
+  prog.level = savedLevel;
+  tk.heavyGrab = false;
 }
 
 // 14. Strict Neighbor-Building Collapse Isolation (Zero Unintended Chain-Reaction Collapses)
@@ -933,6 +1011,36 @@ check(
   STRUCTURAL_ASSEMBLIES.getDebrisPickables().length === 0 &&
   Math.abs(roofRestoredY - roofSlabsBefore[0].initY) < 0.001,
   `resetStructuralAssemblies() cleanly restored all 196 modular assemblies, roots, joints, rebar, debris, and transforms (roofDelta=${(roofRestoredY - roofSlabsBefore[0].initY).toFixed(4)}m)`
+);
+
+// 19. Clean Geometry & Material Disposal Audit
+const trackedPools = Object.values(STRUCTURAL_ASSEMBLIES.getPools());
+let disposedGeoCount = 0;
+let disposedMatCount = 0;
+const seenGeos = new Set();
+const seenMats = new Set();
+for (const p of trackedPools) {
+  if (p.geometry && !seenGeos.has(p.geometry)) {
+    seenGeos.add(p.geometry);
+    const origDispose = p.geometry.dispose.bind(p.geometry);
+    p.geometry.dispose = function () { disposedGeoCount++; return origDispose(); };
+  }
+  const ms = Array.isArray(p.material) ? p.material : [p.material];
+  for (const m of ms) {
+    if (m && !seenMats.has(m)) {
+      seenMats.add(m);
+      const origMDispose = m.dispose.bind(m);
+      m.dispose = function () { disposedMatCount++; return origMDispose(); };
+    }
+  }
+}
+STRUCTURAL_ASSEMBLIES.dispose();
+check(
+  STRUCTURAL_ASSEMBLIES.getPools() === null &&
+  STRUCTURAL_ASSEMBLIES.getAssemblies().length === 0 &&
+  disposedGeoCount === seenGeos.size &&
+  disposedMatCount === seenMats.size,
+  `STRUCTURAL_ASSEMBLIES.dispose() cleanly disposed all pool geometries (${disposedGeoCount}/${seenGeos.size}) and materials (${disposedMatCount}/${seenMats.size})`
 );
 
 console.log(fail === 0 ? '\nALL MODULAR STRUCTURAL ASSEMBLY, TK GRAB & COLLAPSE CHECKS PASSED' : `\n${fail} FAILURE(S)`);

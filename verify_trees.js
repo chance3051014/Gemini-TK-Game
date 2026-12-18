@@ -29,7 +29,7 @@ camera = {
 };
 fxImpact = () => {};
 audioImpact = () => {};
-initNaturePools();
+initNaturePools({ force: true });
 
 let fail = 0;
 const check = (ok, msg) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${msg}`); if (!ok) fail++; };
@@ -161,7 +161,7 @@ for (const [label, rec] of [['cluster', tCluster], ['bulbous', tBulbous], ['coni
   chunkData.clear();
   const prevInitForest = typeof initForest === 'function' ? initForest : null;
   initForest = () => {};
-  resetNature();
+  resetNature({ force: true });
   if (prevInitForest) initForest = prevInitForest;
   const restored = natureRecords.find(r => r.chunkKey === 'street' && Math.abs(r.body.position.x - 90) < 0.1);
   check(!!restored && restored.treeType === 'bulbous' && restored.body.shapes.length === 2,

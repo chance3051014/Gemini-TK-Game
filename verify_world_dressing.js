@@ -58,12 +58,50 @@ initTractors();
 initTK();
 initSettlement();
 
+// Deterministic city district fixture (BUILDINGS / SETTLEMENT.paths are empty under WORLD_CLEAN_SLATE)
+{
+  const roadNS = { road: true, x0: 200, z0: 360, x1: 200, z1: 720, w: 8 };
+  const roadEW = { road: true, x0: 100, z0: 500, x1: 380, z1: 500, w: 8 };
+  SETTLEMENT.paths.push(roadNS, roadEW);
+  roadIntersections.push({ cx: 200, cz: 500, hx: 5.2, hz: 5.2 });
+  const hw = 5.2, walkIn = hw + CURB_W, walkOut = walkIn + WALK_W;
+  sidewalkRects.push(
+    { x0: 200 - walkOut - 0.15, x1: 200 - walkIn + 0.15, z0: 360, z1: 720 },
+    { x0: 200 + walkIn - 0.15,  x1: 200 + walkOut + 0.15, z0: 360, z1: 720 },
+    { x0: 100, x1: 380, z0: 500 - walkOut - 0.15, z1: 500 - walkIn + 0.15 },
+    { x0: 100, x1: 380, z0: 500 + walkIn - 0.15,  z1: 500 + walkOut + 0.15 }
+  );
+  for (const z of [400, 440, 470, 535, 575, 615, 655]) {
+    BUILDINGS.push({ style: 'city', x: 176, z, w: 16, d: 22, h: 16 });
+    BUILDINGS.push({ style: 'city', x: 224, z, w: 16, d: 22, h: 16 });
+  }
+  for (const x of [130, 155, 245, 275, 310, 345]) {
+    BUILDINGS.push({ style: 'city', x, z: 476, w: 20, d: 16, h: 14 });
+    BUILDINGS.push({ style: 'city', x, z: 524, w: 20, d: 16, h: 14 });
+  }
+  for (const z of [415, 455, 555, 595, 635]) {
+    streetFurnitureAnchors.push({ kind: 'bench', x: 193.2, z, gy: heightAt(193.2, z) + WALK_TOP_Y, ry: Math.PI / 2 });
+    streetFurnitureAnchors.push({ kind: 'trashcan', x: 193.2, z: z + 2.2, gy: heightAt(193.2, z + 2.2) + WALK_TOP_Y, ry: 0 });
+    streetFurnitureAnchors.push({ kind: 'bench', x: 206.8, z, gy: heightAt(206.8, z) + WALK_TOP_Y, ry: -Math.PI / 2 });
+    streetFurnitureAnchors.push({ kind: 'trashcan', x: 206.8, z: z - 2.2, gy: heightAt(206.8, z - 2.2) + WALK_TOP_Y, ry: 0 });
+    tkLamps.push(
+      { home: { x: 194.2, z: z - 6 }, hitMeshes: [] },
+      { home: { x: 205.8, z: z + 6 }, hitMeshes: [] }
+    );
+  }
+  for (const x of [140, 260, 320]) {
+    streetFurnitureAnchors.push({ kind: 'newsbox', x, z: 493.2, gy: heightAt(x, 493.2) + WALK_TOP_Y, ry: 0 });
+    streetFurnitureAnchors.push({ kind: 'hydrant', x: x + 4, z: 506.8, gy: heightAt(x + 4, 506.8) + WALK_TOP_Y, ry: 0 });
+    streetFurnitureAnchors.push({ kind: 'dumpster', x, z: 462, gy: heightAt(x, 462), ry: 0 });
+  }
+}
+
 let fail = 0;
 const check = (ok, msg) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${msg}`); if (!ok) fail++; };
 
 // 1. Run world dressing pass and verify ZERO Cannon.js bodies added on world load
 const bodiesBefore = PHYS_WORLD.bodies.length;
-initWorldDressing();
+initWorldDressing({ force: true });
 const bodiesAfter = PHYS_WORLD.bodies.length;
 check(bodiesAfter === bodiesBefore,
   `zero Cannon.js physics bodies created on load (before=${bodiesBefore}, after=${bodiesAfter})`);
