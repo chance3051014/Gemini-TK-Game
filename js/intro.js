@@ -96,7 +96,7 @@ function attachDanGLB(rig) {
   if (rig.weaponGroup) rig.weaponGroup.traverse(o => keep.add(o));
   rig.tilt.traverse(o => { if (o.isMesh && !keep.has(o)) o.visible = false; });
   rig.tilt.add(glb.root);
-  charGLBAttachWeapon(glb, rig.weaponGroup);
+  charGLBAttachWeapon(glb, rig.weaponGroup, null, rig.group);
   // bones for the over-the-shoulder glance — the primitive chest/neck
   // pivots don't exist on the rifleman rig, so the turn is applied to
   // the skeleton directly after each mixer.update
@@ -150,14 +150,6 @@ function buildPedRig(p) {
 
 // ---------- lifecycle ----------
 function initIntro() {
-  if (typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE) {
-    player.pos.set(SPAWN.x, heightAt(SPAWN.x, SPAWN.z), SPAWN.z);
-    player.respawnPos.copy(player.pos);
-    player.vel.set(0, 0, 0);
-    player.yaw = 0; player.pitch = 0;
-    player.hover = false;
-    return;
-  }
   // the player stands at the path start — the intro walks them north
   const p0 = introPosAt(0, _ip);
   player.pos.set(p0.x, heightAt(p0.x, p0.z), p0.z);
@@ -170,7 +162,6 @@ function initIntro() {
 function playerControlActive() { return !INTRO.active; }
 
 function startIntroCutscene() {
-  if (typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE) return;
   if (INTRO.active || introSeen()) return;
   INTRO.active = true;
   INTRO.t = 0;

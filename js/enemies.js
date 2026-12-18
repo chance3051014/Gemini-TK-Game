@@ -2280,6 +2280,7 @@ function gunShot(e, playerPos) {
   mesh.position.set(sx, sy, sz);
   scene.add(mesh);
   shots.push({ mesh, x: sx, y: sy, z: sz, vx, vy, vz, dmg: g.dmg, life: g.range / g.speed + 0.25, ox: sx, oz: sz });
+  e._gunRecoil = 1.0;
   if (typeof fxMuzzle === 'function') fxMuzzle(sx, sy, sz, e.kind === 'rifleman' ? 0xffb050 : 0x9fdcff);
   if (typeof audioEnemyShot === 'function') audioEnemyShot(dist);
   else if (typeof audioShoot === 'function') audioShoot();
@@ -3057,18 +3058,38 @@ function updateEnemies(dt, time, playerPos) {
           charGLBLookAt(e.gltf, animDt, playerPos, e.mesh, want === 'death' ? 0 : 0.85);
         }
       }
-      // Skeleton world-matrix weapon alignment + 2-bone support-arm IK are only
-      // noticeable within ~48m — skip them on far LOD frames to slash CPU skinning cost.
-      if (didAnim && svd < 48 * 48) {
-        if (e.stats.gun && typeof charGLBAimPose === 'function' && (want === 'walk' || want === 'run'))
-          charGLBAimPose(e.gltf, animDt, inGunBand || e.swingT > 0 ? 1 : 0, e.mesh);
-        if (e.stats.gun && !(e.axe && e.axe.detached) && e._glbRig && e._glbRig.weaponGroup &&
-            typeof charGLBAimWeapon === 'function')
-          charGLBAimWeapon(e.gltf, e._glbRig.weaponGroup, e.mesh);
-        if (e.stats.gun && !(e.axe && e.axe.detached) && e.gltf && e._glbRig && e._glbRig.weaponGroup &&
-            typeof charGLBSupportArm === 'function')
+      if (e._gunRecoil) {
+        e._gunRecoil *= Math.exp(-11 * animDt);
+        if (e._gunRecoil < 0.005) e._gunRecoil = 0;
+      }
+      // Skeleton world-matrix weapon stance + alignment + 2-bone support-arm IK
+      // run up to 75m so mid-range gunmen hold crisp stances without snapping limp.
+      if (didAnim && svd < 75 * 75 && e.stats.gun) {
+        const gunKind = (e.kind === 'cop') ? 'pistol' : 'rifle';
+        const hasWeapon = !(e.axe && e.axe.detached);
+        const aimEngaged = hasWeapon && (inGunBand || e.swingT > 0 || (e._fireWindup || 0) > 0 ||
+          e.aiState === 'attack' || (e.aiState === 'chase' && dist < (e.stats.gun.range || 24) * 1.25));
+        const aimTarget = (!hasWeapon || want === 'hit' || want === 'death') ? 0
+          : aimEngaged ? 1
+          : (e.aiState === 'search' ? 0.65 : 0);
+        let aimPitch = 0;
+        if (aimEngaged) {
+          const eyeY = p.y + 0.65;
+          const tgtY = playerPos.y + 1.1;
+          const hDist = Math.max(1.0, Math.hypot(playerPos.x - p.x, playerPos.z - p.z));
+          aimPitch = Math.max(-0.6109, Math.min(0.6109, Math.atan2(tgtY - eyeY, hDist)));
+        }
+        const aimOpts = e._aimOpts || (e._aimOpts = { kind: gunKind, pitch: 0, recoil: 0 });
+        aimOpts.kind = gunKind;
+        aimOpts.pitch = aimPitch;
+        aimOpts.recoil = e._gunRecoil || 0;
+        if (typeof charGLBAimPose === 'function')
+          charGLBAimPose(e.gltf, animDt, aimTarget, e.mesh, aimOpts);
+        if (hasWeapon && e._glbRig && e._glbRig.weaponGroup && typeof charGLBAimWeapon === 'function')
+          charGLBAimWeapon(e.gltf, e._glbRig.weaponGroup, e.mesh, aimOpts);
+        if (hasWeapon && e._glbRig && e._glbRig.weaponGroup && typeof charGLBSupportArm === 'function')
           charGLBSupportArm(e.gltf, e._glbRig.weaponGroup, e.mesh,
-            (want === 'idle' || want === 'walk' || want === 'run' || want === 'shoot') ? 1 : 0, animDt);
+            (want === 'idle' || want === 'walk' || want === 'run' || want === 'shoot') ? 1 : 0, animDt, gunKind);
       }
     }
     ragdollTick(e, animDt);

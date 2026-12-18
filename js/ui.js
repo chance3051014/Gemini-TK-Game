@@ -170,12 +170,8 @@ function resetCharacter() {
   if (typeof envResources !== 'undefined') uiSetResources(envResources); // wallet back to 0
   if (typeof resetWorld === 'function') resetWorld();
   if (typeof restartIntro === 'function') restartIntro();
-  if (!(typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE)) {
-    if (typeof startIntroCutscene === 'function') startIntroCutscene();
-    uiToast('RESTARTED', 'world reset — the intro replays');
-  } else {
-    uiToast('RESTARTED', 'clean base surface restored');
-  }
+  if (typeof startIntroCutscene === 'function') startIntroCutscene();
+  uiToast('RESTARTED', 'world reset — the intro replays');
 }
 
 // ---------- called from other modules ----------

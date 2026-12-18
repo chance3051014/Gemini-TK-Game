@@ -859,19 +859,52 @@ function charGLBBoneRot(bone, axisWorld, angle) {
 const _fixRight = new THREE.Vector3(), _fixQ = new THREE.Quaternion();
 
 // Aim pose for gun enemies — additive world-axis bone rotations applied
-// after mixer.update (same post-mixer contract as charGLBBoneRot). Hunched spine +
-// raised weapon arm reads as a shouldered aim on rigs that ship no
-// dedicated shoot clip (the Grab3D soldiers have walk/run only).
-// The character's right axis is measured from the hand bones themselves
-// (RightHand − LeftHand world offset), so it self-corrects for rigs whose
-// local +X is actually the left side.
+// after mixer.update (same post-mixer contract as charGLBBoneRot). Two
+// clean procedural stance profiles (pistol = extended two-handed combat
+// stance; rifle = shouldered forward-leaning ADS) plus clamped vertical
+// pitch tracking (±35°) and snappy decaying firing recoil.
+const _AIM_PROFILES = {
+  pistol: {
+    spinePitch: 0.16, spineYaw: 0.08,
+    wUpperPitch: -1.52, wUpperYaw: -0.18,
+    wForePitch: -0.18,  wForeYaw: -0.06,
+    sUpperPitch: -1.36, sUpperYaw: 0.24,
+    sForePitch: -0.22,
+    headPitch: -0.14, headYaw: -0.07, headRoll: 0.02,
+    recoilArm: -0.26, recoilFore: -0.18, recoilSpine: -0.05,
+    recoilBarrel: 0.20,
+  },
+  rifle: {
+    spinePitch: 0.36, spineYaw: 0.24,
+    wUpperPitch: -1.32, wUpperYaw: -0.12,
+    wForePitch: -0.82,  wForeYaw: -0.18,
+    sUpperPitch: -1.25, sUpperYaw: 0.22,
+    sForePitch: -0.45,
+    headPitch: -0.30, headYaw: -0.20, headRoll: 0.14,
+    recoilArm: -0.18, recoilFore: -0.12, recoilSpine: -0.09,
+    recoilBarrel: 0.13,
+  },
+};
+const _AIM_MAX_PITCH = 35 * Math.PI / 180; // ±35° vertical pitch clamp
 const _aimV = new THREE.Vector3(), _aimV2 = new THREE.Vector3(),
       _aimF = new THREE.Vector3(), _aimR = new THREE.Vector3(), _aimC = new THREE.Vector3(),
       _aimY = new THREE.Vector3(0, 1, 0);
-function charGLBAimPose(c, dt, target, fwdObj) {
+function charGLBAimPose(c, dt, target, fwdObj, opts) {
   if (!c || !c.root) return;
-  const tgt = target ? 1 : 0;
-  c._aimAmt = (c._aimAmt || 0) + (tgt - (c._aimAmt || 0)) * Math.min(1, (dt || 0.016) * 5);
+  const h = Math.min(0.05, Math.max(0.0001, dt || 0.016));
+  const tgt = (typeof target === 'number') ? Math.max(0, Math.min(1, target)) : (target ? 1 : 0);
+  c._aimAmt = (c._aimAmt || 0) + (tgt - (c._aimAmt || 0)) * Math.min(1, h * 7);
+  const kind = (opts && opts.kind) || c._aimKind || 'rifle';
+  c._aimKind = kind;
+  const rawPitch = (opts && typeof opts.pitch === 'number' && Number.isFinite(opts.pitch))
+    ? Math.max(-_AIM_MAX_PITCH, Math.min(_AIM_MAX_PITCH, opts.pitch)) : 0;
+  c._aimPitch = (c._aimPitch || 0) + (rawPitch - (c._aimPitch || 0)) * Math.min(1, h * 10);
+  if (opts && typeof opts.recoil === 'number') {
+    c._aimRecoil = Math.max(0, Math.min(1.5, opts.recoil));
+  } else if (c._aimRecoil) {
+    c._aimRecoil *= Math.exp(-11 * h);
+    if (c._aimRecoil < 0.005) c._aimRecoil = 0;
+  }
   const a = c._aimAmt;
   if (a < 0.02) return;
   if (c._aimBones === undefined) {
@@ -893,27 +926,28 @@ function charGLBAimPose(c, dt, target, fwdObj) {
   const bs = c._aimBones;
   if (!bs) return;
   c.root.updateWorldMatrix(true, false);
-  // character-right from the rig's facing — bone names on the Grab3D
-  // rigs are mirrored ("RightHand" sits on the anatomical left), so a
-  // hand-position axis silently inverts every rotation
+  // character weapon-side axis from the rig's facing — bone names on the Grab3D
+  // rigs are mirrored ("LeftHand" sits on the anatomical right/weapon side), so
+  // hand world position along `right = up × fwd` identifies the weapon arm.
   let right = null;
+  _aimF.set(0, 0, 1);
   if (fwdObj) {
     fwdObj.updateWorldMatrix(true, false);
     fwdObj.getWorldQuaternion(_fixQ);
     _aimF.set(0, 0, 1).applyQuaternion(_fixQ); _aimF.y = 0;
     if (_aimF.lengthSq() > 1e-6) {
       _aimF.normalize();
-      right = _aimR.crossVectors(_aimY.set(0, 1, 0), _aimF).normalize(); // up × fwd = right
+      right = _aimR.crossVectors(_aimY.set(0, 1, 0), _aimF).normalize();
     }
   }
   if (!right) {
     c.root.getWorldQuaternion(_fixQ);
     right = _fixRight.set(1, 0, 0).applyQuaternion(_fixQ);
     right.y = 0; right.normalize();
+    _aimF.crossVectors(right, _aimY.set(0, 1, 0)).normalize();
   }
   if (!right || right.lengthSq() < 0.5) return;
-  // weapon arm = the arm chain on the anatomical right — hand bones tell
-  // us which named side that is on this rig
+  // weapon arm = the arm chain on the anatomical right (weapon side)
   let w = { u: bs.uaR, f: bs.faR }, s = { u: bs.uaL, f: bs.faL };
   if (bs.hR && bs.hL && bs.spine && bs.spine.length) {
     bs.spine[0].getWorldPosition(_aimC);
@@ -922,24 +956,45 @@ function charGLBAimPose(c, dt, target, fwdObj) {
     const latR = _aimV.dot(right), latL = _aimV2.dot(right);
     if (latL > latR) { w = { u: bs.uaL, f: bs.faL }; s = { u: bs.uaR, f: bs.faR }; }
   }
+  const prof = _AIM_PROFILES[kind] || _AIM_PROFILES.rifle;
+  const pAim = (c._aimPitch || 0) * a;
+  const rec = (c._aimRecoil || 0) * a;
+  const up = _aimY.set(0, 1, 0);
   const spine = bs.spine;
-  // hunch distributed across the spine chain (~0.45 rad total)
-  const per = 0.45 * a / Math.min(spine.length, 3);
-  for (let i = 0; i < Math.min(spine.length, 3); i++) charGLBBoneRot(spine[i], right, per);
-  if (w.u) charGLBBoneRot(w.u, right, -1.75 * a);
-  if (w.f) charGLBBoneRot(w.f, right, -0.8 * a);
-  if (s.u) charGLBBoneRot(s.u, right, -1.0 * a);
-  if (s.f) charGLBBoneRot(s.f, right, -0.5 * a);
-  if (bs.head) charGLBBoneRot(bs.head, right, -0.2 * a); // keep gaze level
+  const nSp = Math.min(spine.length, 3);
+  const spPitchPer = (prof.spinePitch * a - pAim * 0.42 + prof.recoilSpine * rec) / nSp;
+  const spYawPer = (prof.spineYaw * a) / nSp;
+  for (let i = 0; i < nSp; i++) {
+    charGLBBoneRot(spine[i], right, spPitchPer);
+    if (spYawPer) charGLBBoneRot(spine[i], up, spYawPer);
+  }
+  if (w.u) {
+    charGLBBoneRot(w.u, right, prof.wUpperPitch * a - pAim * 0.58 + prof.recoilArm * rec);
+    if (prof.wUpperYaw) charGLBBoneRot(w.u, up, prof.wUpperYaw * a);
+  }
+  if (w.f) {
+    charGLBBoneRot(w.f, right, prof.wForePitch * a + prof.recoilFore * rec);
+    if (prof.wForeYaw) charGLBBoneRot(w.f, up, prof.wForeYaw * a);
+  }
+  if (s.u) {
+    charGLBBoneRot(s.u, right, prof.sUpperPitch * a - pAim * 0.45 + prof.recoilArm * 0.45 * rec);
+    if (prof.sUpperYaw) charGLBBoneRot(s.u, up, prof.sUpperYaw * a);
+  }
+  if (s.f) charGLBBoneRot(s.f, right, prof.sForePitch * a);
+  if (bs.head) {
+    charGLBBoneRot(bs.head, right, prof.headPitch * a - pAim * 0.25);
+    if (prof.headYaw) charGLBBoneRot(bs.head, up, prof.headYaw * a);
+    if (prof.headRoll && _aimF.lengthSq() > 0.5) charGLBBoneRot(bs.head, _aimF, -prof.headRoll * a);
+  }
 }
 
 // Per-frame weapon orientation — the hand bone's animated twist would
 // otherwise leave the gun barrel dipping wherever the wrist happens to be.
 // Re-solve the weapon's local rotation each frame so its +Z (barrel) stays
-// level with the character's facing and +Y stays up; the bone still owns
-// position, so the weapon rides the hand while aiming like a shouldered arm.
+// aligned with the character's facing + vertical aim pitch + firing recoil
+// kick, while the bone owns position so the weapon rides the hand cleanly.
 const _wpQ2 = new THREE.Quaternion();
-function charGLBAimWeapon(c, weaponGroup, fwdObj) {
+function charGLBAimWeapon(c, weaponGroup, fwdObj, opts) {
   if (!c || !weaponGroup || !fwdObj || !weaponGroup.parent) return;
   fwdObj.updateWorldMatrix(true, false);
   fwdObj.getWorldQuaternion(_wpQ);
@@ -948,6 +1003,21 @@ function charGLBAimWeapon(c, weaponGroup, fwdObj) {
   _wpZ.normalize();
   _wpY.set(0, 1, 0);
   _wpX.crossVectors(_wpY, _wpZ).normalize();
+  const kind = (opts && opts.kind) || c._aimKind || 'rifle';
+  const prof = _AIM_PROFILES[kind] || _AIM_PROFILES.rifle;
+  const aimW = c._aimAmt || 0;
+  const pitch = (opts && typeof opts.pitch === 'number' && Number.isFinite(opts.pitch))
+    ? Math.max(-_AIM_MAX_PITCH, Math.min(_AIM_MAX_PITCH, opts.pitch)) * aimW
+    : (c._aimPitch || 0) * aimW;
+  const rec = (opts && typeof opts.recoil === 'number' ? opts.recoil : (c._aimRecoil || 0)) * aimW;
+  const elev = Math.max(-0.72, Math.min(0.72, pitch + rec * prof.recoilBarrel));
+  if (Math.abs(elev) > 1e-4) {
+    const ce = Math.cos(elev), se = Math.sin(elev);
+    _wpZ.multiplyScalar(ce);
+    _wpZ.y = se;
+    _wpZ.normalize();
+    _wpY.crossVectors(_wpZ, _wpX).normalize();
+  }
   _wpM.makeBasis(_wpX, _wpY, _wpZ);
   _wpQ2.setFromRotationMatrix(_wpM);
   const par = weaponGroup.parent;
@@ -957,9 +1027,10 @@ function charGLBAimWeapon(c, weaponGroup, fwdObj) {
 }
 
 // Two-hand carry IK — the support arm (the side NOT holding the weapon)
-// is solved onto the gun's handguard each frame with an analytic
-// two-bone IK. Runs after mixer.update so it overrides the walk clip's
-// arm swing while the enemy is engaging; eases in/out via _ikW.
+// is solved onto the gun's grip/handguard each frame with an analytic
+// two-bone IK. Runs after mixer.update + charGLBAimPose + charGLBAimWeapon
+// so the off-hand stays locked on the gun across idle, walk, strafe, and
+// vertical pitch without dropping out.
 // Bone-local +Y runs head->tail on these rigs, so each bone's world
 // quat is rebuilt with +Y aimed along its segment.
 const _ikS = new THREE.Vector3(), _ikT = new THREE.Vector3(),
@@ -969,8 +1040,9 @@ const _ikS = new THREE.Vector3(), _ikT = new THREE.Vector3(),
       _ikP = new THREE.Quaternion(), _ikC = new THREE.Quaternion(),
       _ikM = new THREE.Matrix4(), _ikR = new THREE.Vector3(),
       _ikPole = new THREE.Vector3(), _ikPerp = new THREE.Vector3(),
-      _ikF = new THREE.Vector3(), _ikB = new THREE.Vector3();
-function charGLBSupportArm(c, weaponGroup, fwdObj, active, dt) {
+      _ikF = new THREE.Vector3(), _ikB = new THREE.Vector3(),
+      _ikSide = new THREE.Vector3();
+function charGLBSupportArm(c, weaponGroup, fwdObj, active, dt, kind) {
   if (!c || !c.root || !weaponGroup || !weaponGroup.parent) return;
   if (c._ikBones === undefined) {
     const hands = [];
@@ -987,55 +1059,57 @@ function charGLBSupportArm(c, weaponGroup, fwdObj, active, dt) {
   }
   const B = c._ikBones;
   if (!B) return;
+  const h = Math.min(0.05, Math.max(0.0001, dt || 0.016));
   const tgt = active ? 1 : 0;
-  c._ikW = (c._ikW || 0) + (tgt - (c._ikW || 0)) * Math.min(1, (dt || 0.016) * 6);
+  c._ikW = (c._ikW || 0) + (tgt - (c._ikW || 0)) * Math.min(1, h * 8);
   const w = c._ikW;
   if (w < 0.02) return;
   c.root.updateWorldMatrix(true, true);
-  // grip point on the receiver — ~10cm ahead of the weapon origin,
-  // slightly below the bore. Kept short: the support arm only reaches
-  // ~0.54m and the weapon rides ~0.45m off the shoulder, so anything
-  // further leaves the hand hovering short of the gun.
-  // Wrist pulled back 2cm so the palm wraps the forend.
-  _ikT.set(0, -0.02, 0.10);
+  // Per-weapon support grip target: pistol cups the firing grip, rifle grips
+  // forward on the forend/handguard. Wrist pulled slightly back along barrel
+  // so the palm seats naturally on the gun.
+  const gripKind = kind || c._aimKind || 'rifle';
+  const gripOff = _SUPPORT_GRIP_OFFSETS[gripKind] || _SUPPORT_GRIP_OFFSETS.rifle;
+  _ikT.set(gripOff[0], gripOff[1], gripOff[2]);
   weaponGroup.localToWorld(_ikT);
   _ikB.set(0, 0, 1).applyQuaternion(weaponGroup.getWorldQuaternion(_ikQ));
-  _ikT.addScaledVector(_ikB, -0.02);
+  _ikT.addScaledVector(_ikB, gripKind === 'pistol' ? -0.015 : -0.02);
   B.ua.getWorldPosition(_ikS);
   B.fa.getWorldPosition(_ikE);
   B.sh.getWorldPosition(_ikW);
   const L1 = _ikE.distanceTo(_ikS), L2 = _ikW.distanceTo(_ikE);
   if (L1 < 1e-4 || L2 < 1e-4) return;
-  const maxD = (L1 + L2) * 0.97;
-  // if even the weapon origin is out of reach the support arm can't
-  // touch the gun at all — decay the blend and let the clip pose ride
-  // (a stretched arm reaching for a gun it can't hold looks worse
-  // than a natural one-hand carry)
-  if (_ikT.distanceTo(_ikS) > maxD * 1.02) {
-    c._ikW = (c._ikW || 0) * Math.max(0, 1 - Math.min(1, (dt || 0.016) * 6));
-    return;
-  }
-  // reach clamp that keeps the hand ON the gun: if the handguard point
-  // is out of reach, slide the target back along the weapon's own
-  // axis toward its origin until the arm can touch it — a sphere clamp
-  // would leave the hand hovering beside the gun instead
+  const maxD = (L1 + L2) * 0.99;
+  const minD = Math.max(0.04, Math.abs(L1 - L2) + 0.02);
+  // Reach clamp: NEVER drop _ikW to 0 when the target exceeds arm reach.
+  // First slide back along the weapon's own axis toward its origin if the
+  // origin is reachable; if even the origin exceeds reach, clamp the
+  // shoulder->target vector cleanly to maxD (0.99 * (L1 + L2)).
   _ikF.subVectors(_ikT, _ikS);
-  if (_ikF.length() > maxD) {
+  const rawDist = _ikF.length();
+  if (rawDist > maxD) {
     weaponGroup.getWorldPosition(_ikD);          // weapon origin O
-    _ikX.subVectors(_ikT, _ikD);                  // O -> rawT
-    let lo = 0, hi = 1;
-    for (let i = 0; i < 10; i++) {
-      const mid = (lo + hi) * 0.5;
-      _ikZ.copy(_ikD).addScaledVector(_ikX, mid);
-      if (_ikZ.distanceTo(_ikS) <= maxD) lo = mid; else hi = mid;
+    if (_ikD.distanceTo(_ikS) <= maxD) {
+      _ikX.subVectors(_ikT, _ikD);               // O -> rawT
+      let lo = 0, hi = 1;
+      for (let i = 0; i < 10; i++) {
+        const mid = (lo + hi) * 0.5;
+        _ikZ.copy(_ikD).addScaledVector(_ikX, mid);
+        if (_ikZ.distanceTo(_ikS) <= maxD) lo = mid; else hi = mid;
+      }
+      _ikT.copy(_ikD).addScaledVector(_ikX, lo);
+    } else if (rawDist > 1e-5) {
+      _ikT.copy(_ikS).addScaledVector(_ikF, maxD / rawDist);
     }
-    _ikT.copy(_ikD).addScaledVector(_ikX, lo);
+  } else if (rawDist > 1e-5 && rawDist < minD) {
+    _ikT.copy(_ikS).addScaledVector(_ikF, minD / rawDist);
   }
   _ikF.subVectors(_ikT, _ikS);
-  const D = _ikF.length();
+  const D = Math.min(maxD, _ikF.length());
   if (D < 1e-4) return;
   _ikF.normalize(); // S -> T axis
-  // pole: down + character-left, so the elbow drops naturally
+  // pole: down + slightly back + slightly outward on the support-arm side
+  // so the off-hand elbow drops naturally without clipping into the torso
   _ikPole.set(0, -1, 0);
   if (fwdObj) {
     fwdObj.updateWorldMatrix(true, false);
@@ -1043,16 +1117,21 @@ function charGLBSupportArm(c, weaponGroup, fwdObj, active, dt) {
     _ikR.set(0, 0, 1).applyQuaternion(_ikQ); _ikR.y = 0;
     if (_ikR.lengthSq() > 1e-6) {
       _ikR.normalize();
-      _ikPole.set(-_ikR.x, -1, -_ikR.z).normalize();
+      _ikSide.crossVectors(_ikR, _aimY.set(0, 1, 0)).normalize(); // support-arm outward side
+      _ikPole.set(
+        -_ikR.x * 0.55 + _ikSide.x * 0.35,
+        -1.0,
+        -_ikR.z * 0.55 + _ikSide.z * 0.35
+      ).normalize();
     }
   }
   // analytic elbow: a1 along S->T, h perpendicular toward the pole
   const a1 = (L1 * L1 - L2 * L2 + D * D) / (2 * D);
-  const h = Math.sqrt(Math.max(0, L1 * L1 - a1 * a1));
+  const hLen = Math.sqrt(Math.max(0, L1 * L1 - a1 * a1));
   _ikPerp.copy(_ikPole).addScaledVector(_ikF, -_ikPole.dot(_ikF));
   if (_ikPerp.lengthSq() < 1e-6) _ikPerp.set(0, 0, 1).addScaledVector(_ikF, -_ikF.z);
   _ikPerp.normalize();
-  _ikE.copy(_ikS).addScaledVector(_ikF, a1).addScaledVector(_ikPerp, h);
+  _ikE.copy(_ikS).addScaledVector(_ikF, a1).addScaledVector(_ikPerp, hLen);
   const aimBone = (bone, from, to) => {
     _ikD.subVectors(to, from);
     if (_ikD.lengthSq() < 1e-8) return;
@@ -1133,6 +1212,12 @@ const _PALM_OFFSETS = {
   LeftHand:  [0.08, 6.4, 0.70],
   RightHand: [0.15, 6.5, 1.00],
 };
+// Off-hand (support) IK grip points in weaponGroup-local metres:
+// pistol cups the firing grip; rifle grips forward on the forend/handguard.
+const _SUPPORT_GRIP_OFFSETS = {
+  pistol: [-0.020, -0.055, -0.005],
+  rifle:  [ 0.000, -0.018,  0.220],
+};
 function charGLBAttachWeapon(c, weaponGroup, boneRe, fwdObj) {
   if (!c || !weaponGroup) return false;
   let bone = null;
@@ -1142,14 +1227,14 @@ function charGLBAttachWeapon(c, weaponGroup, boneRe, fwdObj) {
     _wpF.set(0, 0, 1).applyQuaternion(_wpQ); _wpF.y = 0;
     if (_wpF.lengthSq() > 1e-6) {
       _wpF.normalize();
-      _wpR.crossVectors(_wpU, _wpF).normalize(); // up × fwd = right
-      c.root.updateWorldMatrix(true, false);
+      _wpR.crossVectors(_wpU, _wpF).normalize(); // up × fwd = weapon-hand side
+      c.root.updateWorldMatrix(true, true);
       c.root.getWorldPosition(_wpC);
       let best = -Infinity;
       c.root.traverse(o => {
         if (!(o.isBone || o.type === 'Bone') || !_HAND_SLOT_RE.test(o.name || '')) return;
         o.getWorldPosition(_wpP);
-        const lat = _wpP.clone().sub(_wpC).dot(_wpR);
+        const lat = _wpP.sub(_wpC).dot(_wpR);
         if (lat > best) { best = lat; bone = o; }
       });
     }
