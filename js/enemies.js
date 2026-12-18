@@ -1644,6 +1644,9 @@ function damageEnemy(e, dmg, point) {
   }
   if (e.gltf && typeof charGLBFlinch === 'function') {
     charGLBFlinch(e.gltf, Math.min(1, dmg / Math.max(18, e.maxHp * 0.35)));
+    if (typeof charGLBTriggerOverlay === 'function' && !e.tumbleActive && e.hp > 0) {
+      charGLBTriggerOverlay(e.gltf, 'hit', 0.45);
+    }
   }
   if (e.hp <= 0) killEnemy(e);
 }
@@ -1853,15 +1856,22 @@ function killEnemy(e) {
   e.tumbleVx = Math.max(-5.5, Math.min(5.5, e.tumbleVx || 0));
   e.tumbleVy = Math.max(-4.5, Math.min(4.5, e.tumbleVy || 0));
   e.tumbleVz = Math.max(-5.5, Math.min(5.5, e.tumbleVz || 0));
+  if (e.gltf && typeof charGLBStopOverlay === 'function') charGLBStopOverlay(e.gltf);
   // procedural damped crumple with joint constraints
   ragdollStart(e, e.kbx, e.kbz);
   const kp = e.body.position;
   const kGround = enemyGroundHeight(kp.x, kp.z) + e.lift;
   const killedAirborne = kp.y > kGround + 0.35 || Math.abs(e.vy || 0) > 1.8 || Math.hypot(e.kbx || 0, e.kbz || 0) > 5.5;
   e._dieHideT = 0;
-  if (!killedAirborne && e.gltf && typeof charGLBSetAnim === 'function' && charGLBSetAnim(e.gltf, 'death')) {
-    e._dieHideT = 1.25;
-    if (e.gltf.mixer) e.gltf.mixer.update(0.001); // start the clip this frame
+  e._dieClipAct = null;
+  if (!killedAirborne && e.gltf && typeof charGLBSetAnim === 'function') {
+    const dAct = charGLBSetAnim(e.gltf, 'death', 'full');
+    if (dAct) {
+      // Brief initial death-clip stagger before smooth handoff into full-body ragdollTick
+      e._dieHideT = 0.50;
+      e._dieClipAct = dAct;
+      if (e.gltf.mixer) e.gltf.mixer.update(0.001);
+    }
   }
   e.respawnT = (e.stats && e.stats.respawn) || (e.boss ? 120 : ENEMY.respawnTime); // bosses return slowly
   // a still-attached axe drops with the body instead of vanishing with the rig
@@ -2281,6 +2291,10 @@ function gunShot(e, playerPos) {
   scene.add(mesh);
   shots.push({ mesh, x: sx, y: sy, z: sz, vx, vy, vz, dmg: g.dmg, life: g.range / g.speed + 0.25, ox: sx, oz: sz });
   e._gunRecoil = 1.0;
+  if (e.gltf && typeof charGLBTriggerOverlay === 'function') {
+    const useMixFire = e.kind !== 'cop' && typeof charGLBHasMixamo === 'function' && charGLBHasMixamo(e.gltf, 'rifle_fire');
+    charGLBTriggerOverlay(e.gltf, useMixFire ? 'rifle_fire' : 'shoot', useMixFire ? 0.62 : 0.42);
+  }
   if (typeof fxMuzzle === 'function') fxMuzzle(sx, sy, sz, e.kind === 'rifleman' ? 0xffb050 : 0x9fdcff);
   if (typeof audioEnemyShot === 'function') audioEnemyShot(dist);
   else if (typeof audioShoot === 'function') audioShoot();
@@ -2408,22 +2422,38 @@ function updateEnemies(dt, time, playerPos) {
           }
 
           e.mesh.position.set(p.x, p.y - e.lift, p.z);
-          if (e.gltf && e._dieHideT) e.gltf.mixer.update(adt);
+          // Smooth death-clip -> ragdollTick handoff: let the 11-bone partial 'death' clip
+          // play for the initial collapse impulse (~0.48s), fade its weight out smoothly,
+          // then hand full control to damped ragdollTick + ground keel-over so corpses never
+          // freeze rigidly upright on the partial clip.
+          const dieClipDur = e._dieHideT || 0;
+          if (e.gltf && dieClipDur > 0 && e.dieT < dieClipDur) {
+            if (e._dieClipAct && e.dieT > 0.16) {
+              const wFade = Math.max(0, 1 - (e.dieT - 0.16) / Math.max(0.08, dieClipDur - 0.16));
+              e._dieClipAct.setEffectiveWeight(wFade);
+            }
+            e.gltf.mixer.update(adt);
+          } else if (e._dieClipAct) {
+            e._dieClipAct.setEffectiveWeight(0);
+            e._dieClipAct.stop();
+            e._dieClipAct = null;
+          }
 
-          // Damped torso keel-over & anatomically constrained primitive limb settle (zero wild flail)
+          // Damped torso keel-over & anatomically constrained limb settle (zero wild flail)
           const dampSpin = Math.exp(-(e._deadGrounded ? 12.0 : 2.8) * adt);
           e.tumbleVx = (e.tumbleVx || 0) * dampSpin;
           e.tumbleVy = (e.tumbleVy || 0) * dampSpin;
           e.tumbleVz = (e.tumbleVz || 0) * dampSpin;
-          if (!e._dieHideT && e.tilt) {
-            const targetPitch = e._deadGrounded ? -1.45 : Math.max(-1.45, Math.min(1.1, (e.tilt.rotation.x || 0) + (e.tumbleVx || -2.2) * adt));
-            const tkA = 1 - Math.exp(-(e._deadGrounded ? 8.5 : 5.5) * adt);
+          if (e.tilt) {
+            const keelBlend = dieClipDur > 0 ? Math.max(0, Math.min(1, (e.dieT - 0.14) / 0.45)) : 1;
+            const targetPitch = e._deadGrounded
+              ? (-1.42 * keelBlend)
+              : Math.max(-1.45, Math.min(1.1, (e.tilt.rotation.x || 0) + (e.tumbleVx || -2.2) * adt));
+            const tkA = 1 - Math.exp(-(e._deadGrounded ? 8.0 : 5.5) * adt);
             e.tilt.rotation.x += (targetPitch - e.tilt.rotation.x) * tkA;
             e.tilt.rotation.z += (0 - e.tilt.rotation.z) * tkA;
             e.tilt.rotation.y += (0 - e.tilt.rotation.y) * tkA;
             e.tilt.position.set(0, 0.16 * Math.min(1, Math.abs(e.tilt.rotation.x) / 1.45), 0);
-          } else if (e.tilt) {
-            e.tilt.rotation.x = 0; e.tilt.rotation.z = 0; e.tilt.rotation.y = 0;
           }
           // Damped spring settle for primitive limbs (constrained within natural angles)
           const lv = e._deadLimbV || (e._deadLimbV = { legL: 0, legR: 0, armL: 0, armR: 0 });
@@ -2444,7 +2474,7 @@ function updateEnemies(dt, time, playerPos) {
           if (e.mesh.visible) ragdollTick(e, adt);
 
           // Only transition to timed fading corpse AFTER the body has landed and settled on the ground
-          const settleDur = e._dieHideT ? 1.1 : 0.65;
+          const settleDur = dieClipDur > 0 ? 0.85 : 0.65;
           if (e._deadGrounded && (e._deadGroundT || 0) >= settleDur && e.mesh.visible) {
             if (e.stats.corpse) makeCorpse(e);
             e.mesh.visible = false;
@@ -3025,17 +3055,33 @@ function updateEnemies(dt, time, playerPos) {
     // and low-pass filtered horizontal ground speed so patrol stays in relaxed walk
     // and pursuit transitions smoothly into sprint with phase-matched crossfades.
     if (e.gltf) {
+      if (typeof charGLBBindMixamo === 'function') charGLBBindMixamo(e.gltf);
       const spd = e.loco ? e.loco.smoothSpd : (e._realSpd || 0);
       const fwdDot = e.loco ? e.loco.fwdDot : 1;
       const rightDot = e.loco ? e.loco.rightDot : 0;
       const locoState = e.loco ? e.loco.state : (spd > 2.65 && fwdDot >= 0.25 ? 'run' : spd > 0.30 ? 'walk' : 'idle');
       const inGunBand = e.stats.gun && dist > e.stats.attackRange * 0.8 && dist < (e.stats.gun.range || 24);
-      const want = (airborne || e.tumbleActive) ? 'hit'
+      const gunKind = (e.kind === 'cop') ? 'pistol' : 'rifle';
+      const hasWeapon = !(e.axe && e.axe.detached);
+      // Keep base clip strictly on full-body locomotion ('walk'/'run') or 'idle'
+      // so partial 6-9 bone clips ('rifle_fire', 'hit_reaction') never freeze legs mid-stride;
+      // prefer full-body Mixamo FBX weapon clips when loaded, falling back seamlessly to embedded GLBs.
+      const baseWant = (airborne || e.tumbleActive) ? 'hit'
         : locoState !== 'idle' ? (fwdDot < -0.15 ? 'walk' : locoState)
-        : e.swingT > 0 ? (e.stats.gun ? 'shoot' : 'attack')
         : 'idle';
-      charGLBSetAnim(e.gltf, want);
+      let want = baseWant;
+      if (e.stats.gun && hasWeapon && !(airborne || e.tumbleActive) && typeof charGLBHasMixamo === 'function') {
+        if (gunKind === 'rifle') {
+          if (baseWant === 'run' && charGLBHasMixamo(e.gltf, 'rifle_run')) want = 'rifle_run';
+          else if (baseWant === 'walk' && charGLBHasMixamo(e.gltf, 'rifle_walk')) want = 'rifle_walk';
+          else if (baseWant === 'idle' && charGLBHasMixamo(e.gltf, 'rifle_idle')) want = 'rifle_idle';
+        } else if (gunKind === 'pistol') {
+          if (baseWant === 'idle' && charGLBHasMixamo(e.gltf, 'pistol_idle')) want = 'pistol_idle';
+        }
+      }
+      charGLBSetAnim(e.gltf, want, (airborne || e.tumbleActive) ? 'full' : undefined);
       if (typeof charGLBSetSpeed === 'function') charGLBSetSpeed(e.gltf, want, spd, animDt, fwdDot, rightDot);
+      if (typeof charGLBUpdateOverlay === 'function') charGLBUpdateOverlay(e.gltf, animDt);
       // LOD animation cadence: nearby units (<40m) update every frame with full
       // IK/aim; mid units (40-75m) update at half-rate; far units (>75m) at quarter-rate.
       let didAnim = true;
@@ -3052,44 +3098,53 @@ function updateEnemies(dt, time, playerPos) {
       } else {
         e.gltf.mixer.update(Math.min(0.08, animDt + (e._animAcc || 0)));
         e._animAcc = 0;
-        if (want === 'idle' && typeof charGLBBreathe === 'function') charGLBBreathe(e.gltf, time, e.phase);
-        if (typeof charGLBApplyFlinch === 'function') charGLBApplyFlinch(e.gltf, animDt, e.mesh);
         if (svd < 24 * 24 && typeof charGLBLookAt === 'function') {
           charGLBLookAt(e.gltf, animDt, playerPos, e.mesh, want === 'death' ? 0 : 0.85);
         }
       }
       if (e._gunRecoil) {
-        e._gunRecoil *= Math.exp(-11 * animDt);
+        e._gunRecoil *= Math.exp(-13 * animDt);
         if (e._gunRecoil < 0.005) e._gunRecoil = 0;
       }
-      // Skeleton world-matrix weapon stance + alignment + 2-bone support-arm IK
-      // run up to 75m so mid-range gunmen hold crisp stances without snapping limp.
-      if (didAnim && svd < 75 * 75 && e.stats.gun) {
-        const gunKind = (e.kind === 'cop') ? 'pistol' : 'rifle';
-        const hasWeapon = !(e.axe && e.axe.detached);
-        const aimEngaged = hasWeapon && (inGunBand || e.swingT > 0 || (e._fireWindup || 0) > 0 ||
-          e.aiState === 'attack' || (e.aiState === 'chase' && dist < (e.stats.gun.range || 24) * 1.25));
-        const aimTarget = (!hasWeapon || want === 'hit' || want === 'death') ? 0
-          : aimEngaged ? 1
-          : (e.aiState === 'search' ? 0.65 : 0);
-        let aimPitch = 0;
-        if (aimEngaged) {
-          const eyeY = p.y + 0.65;
-          const tgtY = playerPos.y + 1.1;
-          const hDist = Math.max(1.0, Math.hypot(playerPos.x - p.x, playerPos.z - p.z));
-          aimPitch = Math.max(-0.6109, Math.min(0.6109, Math.atan2(tgtY - eyeY, hDist)));
+      // Post-mixer procedural life, flinch, weapon stances/IK, and melee swings up to 75m
+      if (didAnim && svd < 75 * 75) {
+        if (!(airborne || e.tumbleActive) && typeof charGLBBreathe === 'function') {
+          charGLBBreathe(e.gltf, time, e.phase, animDt, baseWant === 'idle', e.mesh);
         }
-        const aimOpts = e._aimOpts || (e._aimOpts = { kind: gunKind, pitch: 0, recoil: 0 });
-        aimOpts.kind = gunKind;
-        aimOpts.pitch = aimPitch;
-        aimOpts.recoil = e._gunRecoil || 0;
-        if (typeof charGLBAimPose === 'function')
-          charGLBAimPose(e.gltf, animDt, aimTarget, e.mesh, aimOpts);
-        if (hasWeapon && e._glbRig && e._glbRig.weaponGroup && typeof charGLBAimWeapon === 'function')
-          charGLBAimWeapon(e.gltf, e._glbRig.weaponGroup, e.mesh, aimOpts);
-        if (hasWeapon && e._glbRig && e._glbRig.weaponGroup && typeof charGLBSupportArm === 'function')
-          charGLBSupportArm(e.gltf, e._glbRig.weaponGroup, e.mesh,
-            (want === 'idle' || want === 'walk' || want === 'run' || want === 'shoot') ? 1 : 0, animDt, gunKind);
+        if (typeof charGLBApplyFlinch === 'function') {
+          charGLBApplyFlinch(e.gltf, animDt, e.mesh);
+        }
+        if (e.stats.gun) {
+          const mixamoActive = (typeof charGLBIsMixamoActive === 'function') && charGLBIsMixamoActive(e.gltf);
+          const aimEngaged = hasWeapon && (inGunBand || e.swingT > 0 || (e._fireWindup || 0) > 0 ||
+            e.aiState === 'attack' || (e.aiState === 'chase' && dist < (e.stats.gun.range || 24) * 1.25));
+          const aimTarget = (!hasWeapon || baseWant === 'hit' || baseWant === 'death') ? 0
+            : aimEngaged ? 1
+            : (e.aiState === 'search' ? 0.65 : 0);
+          let aimPitch = 0;
+          if (aimEngaged) {
+            const eyeY = p.y + 0.65;
+            const tgtY = playerPos.y + 1.1;
+            const hDist = Math.max(1.0, Math.hypot(playerPos.x - p.x, playerPos.z - p.z));
+            const maxPitch = mixamoActive ? 0.5236 : 0.6109; // ±30° on Mixamo, ±35° fallback
+            aimPitch = Math.max(-maxPitch, Math.min(maxPitch, Math.atan2(tgtY - eyeY, hDist)));
+          }
+          const aimOpts = e._aimOpts || (e._aimOpts = { kind: gunKind, pitch: 0, recoil: 0, mixamoActive: false });
+          aimOpts.kind = gunKind;
+          aimOpts.pitch = aimPitch;
+          aimOpts.recoil = e._gunRecoil || 0;
+          aimOpts.mixamoActive = mixamoActive;
+          if (typeof charGLBAimPose === 'function')
+            charGLBAimPose(e.gltf, animDt, aimTarget, e.mesh, aimOpts);
+          if (hasWeapon && e._glbRig && e._glbRig.weaponGroup && typeof charGLBAimWeapon === 'function')
+            charGLBAimWeapon(e.gltf, e._glbRig.weaponGroup, e.mesh, aimOpts);
+          if (hasWeapon && e._glbRig && e._glbRig.weaponGroup && typeof charGLBSupportArm === 'function')
+            charGLBSupportArm(e.gltf, e._glbRig.weaponGroup, e.mesh,
+              (!mixamoActive && (baseWant === 'idle' || baseWant === 'walk' || baseWant === 'run' || baseWant === 'shoot')) ? 1 : 0, animDt, gunKind);
+        } else if (!(airborne || e.tumbleActive) && typeof charGLBMeleeSwing === 'function') {
+          const meleeReady = (e.aiState === 'chase' || e.aiState === 'attack');
+          charGLBMeleeSwing(e.gltf, animDt, e.swingT, SWING_TIME, e.mesh, meleeReady);
+        }
       }
     }
     ragdollTick(e, animDt);

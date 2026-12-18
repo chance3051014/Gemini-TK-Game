@@ -123,11 +123,28 @@ function initUI() {
       if (typeof toggleGodMode === 'function') toggleGodMode();
     });
   }
+  const hud = document.getElementById('hud');
+  if (hud && typeof hud.appendChild === 'function' && typeof document.createElement === 'function') {
+    const tp = document.createElement('div');
+    tp.id = 'timePauseTag';
+    tp.className = 'hidden';
+    tp.textContent = 'TIME PAUSED [T]';
+    tp.style.cssText =
+      'position:absolute;right:18px;top:234px;width:180px;height:22px;line-height:20px;' +
+      'font-family:ui-monospace,"SFMono-Regular",Consolas,monospace;font-size:10px;font-weight:700;' +
+      'letter-spacing:1.2px;text-align:center;color:#fff6cf;background:rgba(74,52,12,.86);' +
+      'border:1px solid rgba(255,208,76,.88);border-radius:3px;pointer-events:none;' +
+      'box-shadow:0 0 12px rgba(255,196,64,.42);text-shadow:0 1px 2px rgba(0,0,0,.9);';
+    hud.appendChild(tp);
+    refs.timePauseTag = tp;
+  }
   uiSyncGodMode();
+  uiSyncTimePause();
 
   window.addEventListener('keydown', (e) => {
     if (e.code === 'KeyH' && !e.repeat) refs.help.classList.toggle('hidden');
     if (e.code === 'KeyP' && !e.repeat && typeof toggleProf === 'function') toggleProf();
+    if (e.code === 'KeyT' && !e.repeat && typeof toggleTimePause === 'function') toggleTimePause();
     if (e.code === 'KeyG' && !e.repeat && typeof applyGraphicsQuality === 'function') {
       const order = ['low', 'medium', 'high'];
       const cur = typeof gfxTierName === 'function' ? gfxTierName() : 'medium';
@@ -163,6 +180,13 @@ function uiSyncGodMode() {
   }
   if (refs.hpWrap) refs.hpWrap.classList.toggle('god', on);
   if (refs.hpGodBadge) refs.hpGodBadge.classList.toggle('hidden', !on);
+}
+
+let _lastTimePauseUi = null;
+function uiSyncTimePause() {
+  const on = typeof window !== 'undefined' && !!window.TIME_PAUSE;
+  _lastTimePauseUi = on;
+  if (refs.timePauseTag) refs.timePauseTag.classList.toggle('hidden', !on);
 }
 
 function resetCharacter() {
@@ -300,6 +324,8 @@ function uiUpdate(dt) {
   dmgFlash = Math.max(0, dmgFlash - dt * 1.8);
   const isGod = typeof player !== 'undefined' && !!player.god;
   if (isGod !== _lastGodUi) uiSyncGodMode();
+  const isTimePaused = typeof window !== 'undefined' && !!window.TIME_PAUSE;
+  if (isTimePaused !== _lastTimePauseUi) uiSyncTimePause();
   const hpFrac = Math.max(0, player.hp / PLAYER.hpMax);
   refs.hpFill.style.width = (hpFrac * 100).toFixed(1) + '%';
   refs.hpFill.style.background = isGod

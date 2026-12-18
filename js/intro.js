@@ -16,22 +16,22 @@ const INTRO_T = 44;          // cutscene duration (s)
 const INTRO_PATH_END = 46;   // path keys extend past T so the
                              // camera's look-ahead never degenerates
 
-// walk path: [t, x, z] — south spawn pad → village south edge.
-// Mostly straight up the road (x≈200) with a gentle weave so the
+// walk path: [t, x, z] — Central Civic Spine south boulevard → (0, 24) crossroads.
+// Mostly straight up the boulevard (x≈0) with a gentle weave so the
 // horizon doesn't feel rail-straight.
 const INTRO_PATH = [
-  [0.0,  200.0, 650.0],
-  [4.0,  200.6, 640.0],
-  [8.0,  199.4, 630.0],
-  [12.0, 200.9, 620.0],
-  [16.0, 201.6, 610.0],
-  [20.0, 199.7, 600.0],
-  [24.0, 200.4, 590.0],
-  [28.0, 201.2, 580.0],
-  [32.0, 199.6, 570.0],
-  [36.0, 200.3, 560.0],
-  [40.0, 200.0, 552.0],
-  [46.0, 200.0, 544.0],
+  [0.0,   0.0, 130.0],
+  [4.0,   0.6, 120.0],
+  [8.0,  -0.6, 110.0],
+  [12.0,  0.9, 100.0],
+  [16.0,  1.6,  90.0],
+  [20.0, -0.3,  80.0],
+  [24.0,  0.4,  70.0],
+  [28.0,  1.2,  60.0],
+  [32.0, -0.4,  50.0],
+  [36.0,  0.3,  40.0],
+  [40.0,  0.0,  32.0],
+  [46.0,  0.0,  24.0],
 ];
 
 // Dan's script — he does all the talking; the player is silent POV.
@@ -45,13 +45,13 @@ const INTRO_LINES = [
   { t: 33.5, dur: 5.6, text: 'Report to the liaison at the north checkpoint when you\'re ready. I\'ll vouch for you.' },
 ];
 
-// background pedestrians — townsfolk walking south (+z) toward the
-// spawn pad, passing the player on the road edges
+// background pedestrians — townsfolk walking south (+z) along the
+// Central Civic Spine sidewalks, passing the player
 const INTRO_PEDS = [
-  { x: 195.6, z: 618, v: 1.7, shirt: 0x6b5a3e, hat: 0x4a3b28 },
-  { x: 204.4, z: 600, v: 1.5, shirt: 0x3e5a6b, hat: 0x2e3b28 },
-  { x: 196.9, z: 584, v: 1.9, shirt: 0x6b3e46, hat: 0x503028 },
-  { x: 203.6, z: 566, v: 1.6, shirt: 0x5a6b3e, hat: 0x3a3428 },
+  { x: -4.4, z: 98, v: 1.7, shirt: 0x6b5a3e, hat: 0x4a3b28 },
+  { x:  4.6, z: 80, v: 1.5, shirt: 0x3e5a6b, hat: 0x2e3b28 },
+  { x: -5.2, z: 64, v: 1.9, shirt: 0x6b3e46, hat: 0x503028 },
+  { x:  5.4, z: 46, v: 1.6, shirt: 0x5a6b3e, hat: 0x3a3428 },
 ];
 
 const INTRO = {
@@ -373,7 +373,7 @@ function updateIntro(dt, time) {
       if (typeof charGLBSetSpeed === 'function') charGLBSetSpeed(p.rig.gltf, pState, pSpd, pedDt);
       p.rig.gltf.mixer.update(pedDt);
     }
-    if (p.z > 668) { scene.remove(p.rig.group); INTRO.peds.splice(i, 1); }
+    if (p.z > 148) { scene.remove(p.rig.group); INTRO.peds.splice(i, 1); }
   }
 
   // ---- camera: eye height on the path + walk bob + handheld sway ----

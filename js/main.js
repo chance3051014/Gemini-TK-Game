@@ -56,6 +56,23 @@ function triggerHitStop(dur) {
   _hitStopT = Math.min(0.075, Math.max(_hitStopT, dur));
 }
 
+if (typeof window !== 'undefined' && typeof window.TIME_PAUSE !== 'boolean') {
+  window.TIME_PAUSE = false;
+}
+function toggleTimePause(force) {
+  const next = (typeof force === 'boolean') ? force : !window.TIME_PAUSE;
+  window.TIME_PAUSE = !!next;
+  if (typeof uiSyncTimePause === 'function') uiSyncTimePause();
+  if (typeof audioUi === 'function') audioUi();
+  if (typeof uiToast === 'function') {
+    uiToast(
+      window.TIME_PAUSE ? 'TIME PAUSED [T]' : 'TIME RESUMED',
+      window.TIME_PAUSE ? 'world frozen · WASD + hover free to inspect' : 'simulation & physics resumed'
+    );
+  }
+  return window.TIME_PAUSE;
+}
+
 // Rolling 5-second session summary accumulator (zero extra perf.now() calls)
 const TK_SUM = {
   frames: 0,
@@ -527,7 +544,24 @@ function loop() {
   _inFrame = true;
   _resetFrameBuf();
   const active = uiStartedFlag() && !isPaused();
-  if (active) {
+  const timePaused = typeof window !== 'undefined' && !!window.TIME_PAUSE;
+  if (active && timePaused) {
+    // Dev photo-mode / pose-inspection freeze: keep camera look & WASD + hover
+    // navigation alive without draining TK energy, while halting physics, AI,
+    // animation mixers, vehicles, projectiles, and damage/knockback.
+    const savedTk = (typeof tk !== 'undefined' && tk) ? tk.energy : null;
+    updatePlayer(rawDt, time);
+    if (savedTk !== null && typeof tk !== 'undefined' && tk) tk.energy = savedTk;
+    profMark('player');
+
+    updateWorld(player.pos, 0);
+    profMark('world');
+    updateLighting(0, time, player.pos.x, player.pos.y, player.pos.z);
+    updateProps(player.pos);
+    if (typeof updatePhCulling === 'function') updatePhCulling(player.pos.x, player.pos.z, 0);
+    profMark('lightProps');
+    if (typeof audioUpdateAmbience === 'function') audioUpdateAmbience(0, 0, 0, false, 0);
+  } else if (active) {
     if (_hitStopT > 0) {
       _hitStopT = Math.max(0, _hitStopT - rawDt);
       dt = rawDt * 0.06;
@@ -585,11 +619,11 @@ function loop() {
   if (typeof pumpBuildingQueue === 'function') pumpBuildingQueue();
   // intro cutscene runs even before uiStarted resolves its first frames —
   // it owns the camera until it hands control back
-  if (typeof updateIntro === 'function') updateIntro(dt, time);
+  if (!timePaused && typeof updateIntro === 'function') updateIntro(dt, time);
   profMark('queue');
   flushInstanceUpdates();
   profMark('flush');
-  uiUpdate(dt);
+  uiUpdate(timePaused ? rawDt : dt);
   profMark('ui');
   if (typeof pumpTextureUploads === 'function') pumpTextureUploads(active ? 2 : 6);
   renderFrame();

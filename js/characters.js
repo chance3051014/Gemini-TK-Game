@@ -45,6 +45,48 @@ const _gltfCache = new Map();    // url -> gltf {scene, animations}
 const _gltfPending = new Map();  // url -> Promise
 const _gltfFailed = new Set();   // url -> permanently failed (stop per-frame retry loops)
 
+// Shared async asset load queue: caps concurrent GLB/FBX fetches to avoid
+// HTTP 429 rate limits and retries transient errors with exponential backoff.
+const _CHAR_MAX_CONCURRENT = 2;
+const _CHAR_RETRY_BACKOFFS = [800, 1600, 3200];
+const _charLoadQueue = [];
+let _charActiveLoads = 0;
+
+function _charPumpLoadQueue() {
+  while (_charActiveLoads < _CHAR_MAX_CONCURRENT && _charLoadQueue.length > 0) {
+    const task = _charLoadQueue.shift();
+    _charActiveLoads++;
+    Promise.resolve()
+      .then(task.run)
+      .then(
+        val => { _charActiveLoads--; _charPumpLoadQueue(); task.res(val); },
+        err => { _charActiveLoads--; _charPumpLoadQueue(); task.rej(err); }
+      );
+  }
+}
+
+function _charEnqueueLoad(run) {
+  return new Promise((res, rej) => {
+    _charLoadQueue.push({ run, res, rej });
+    _charPumpLoadQueue();
+  });
+}
+
+function _charLoadWithRetry(attemptFn) {
+  const maxRetries = _CHAR_RETRY_BACKOFFS.length;
+  function step(attempt) {
+    return _charEnqueueLoad(() => attemptFn(attempt)).catch(err => {
+      if (attempt >= maxRetries) throw err;
+      const delay = _CHAR_RETRY_BACKOFFS[attempt];
+      return new Promise(resolve => {
+        const t = setTimeout(resolve, delay);
+        if (t && typeof t.unref === 'function') t.unref();
+      }).then(() => step(attempt + 1));
+    });
+  }
+  return step(0);
+}
+
 function charGLBLoad(url) {
   if (_gltfCache.has(url)) return Promise.resolve(_gltfCache.get(url));
   if (_gltfPending.has(url)) return _gltfPending.get(url);
@@ -54,10 +96,14 @@ function charGLBLoad(url) {
     console.warn('[chars] GLTFLoader unavailable — characters stay primitive');
     return Promise.reject(new Error('GLTFLoader unavailable'));
   }
-  const p = new Promise((res, rej) => {
-    const fetchUrl = url.includes('?') ? url : url + '?v=4';
-    _gltfLoader.load(fetchUrl, g => { _gltfCache.set(url, g); res(g); }, undefined,
+  const fetchUrl = url.includes('?') ? url : url + '?v=4';
+  const p = _charLoadWithRetry(() => new Promise((res, rej) => {
+    _gltfLoader.load(fetchUrl, res, undefined,
       ev => rej(ev instanceof Error ? ev : new Error('GLB load failed: ' + url)));
+  })).then(g => {
+    _gltfCache.set(url, g);
+    _gltfPending.delete(url);
+    return g;
   });
   _gltfPending.set(url, p);
   p.catch(err => {
@@ -89,6 +135,396 @@ function preloadCharacters() {
   });
 }
 preloadCharacters();
+
+// ---------- Mixamo FBX runtime animation clips (Blender-free) ----------
+// Loads external Mixamo FBX clips via THREE.FBXLoader + fflate, retargets
+// Mixamo T-pose bone tracks onto each Grab3D model's exact bind pose (fixing
+// swapped Spine/Spine02 hierarchy, per-rig A-pose->T-pose orientation, and
+// differing local bone axes; locking Hips X/Z to bind pose to prevent root
+// drift while preserving scaled vertical bob), and binds lazily onto every
+// humanoid AnimationMixer. Falls back silently to embedded GLB clips +
+// procedural stances if any FBX is missing.
+const CHAR_MIXAMO_CLIPS = {
+  rifle_idle:  'assets/animations/mixamo/Rifle Aiming Idle.fbx',
+  rifle_fire:  'assets/animations/mixamo/Firing Rifle.fbx',
+  rifle_walk:  'assets/animations/mixamo/Walk With Rifle.fbx',
+  rifle_run:   'assets/animations/mixamo/Rifle Run.fbx',
+  pistol_idle: 'assets/animations/mixamo/Pistol Idle.fbx',
+};
+
+// Grab3D hierarchy runs Hips -> Spine02 (lower waist) -> Spine01 (mid) -> Spine (chest),
+// which is inverted vs Mixamo's Hips -> Spine -> Spine1 -> Spine2.
+const _MIXAMO_BONE_MAP = {
+  hips: 'Hips',
+  spine: 'Spine02',
+  spine1: 'Spine01', spine01: 'Spine01',
+  spine2: 'Spine', spine02: 'Spine',
+  neck: 'neck',
+  head: 'Head',
+  leftshoulder: 'LeftShoulder', leftarm: 'LeftArm', leftforearm: 'LeftForeArm', lefthand: 'LeftHand',
+  rightshoulder: 'RightShoulder', rightarm: 'RightArm', rightforearm: 'RightForeArm', righthand: 'RightHand',
+  leftupleg: 'LeftUpLeg', leftleg: 'LeftLeg', leftfoot: 'LeftFoot', lefttoebase: 'LeftToeBase',
+  rightupleg: 'RightUpLeg', rightleg: 'RightLeg', rightfoot: 'RightFoot', righttoebase: 'RightToeBase',
+};
+
+// Segment child hints used to compute shortest-arc bind alignment (e.g. Grab3D A-pose -> Mixamo T-pose).
+const _MIXAMO_CHILD_HINT = {
+  Spine02: 'Spine01', Spine01: 'Spine', Spine: 'neck', neck: 'Head',
+  LeftShoulder: 'LeftArm', LeftArm: 'LeftForeArm', LeftForeArm: 'LeftHand',
+  RightShoulder: 'RightArm', RightArm: 'RightForeArm', RightForeArm: 'RightHand',
+  LeftUpLeg: 'LeftLeg', LeftLeg: 'LeftFoot', LeftFoot: 'LeftToeBase',
+  RightUpLeg: 'RightLeg', RightLeg: 'RightFoot', RightFoot: 'RightToeBase',
+};
+const _MIXAMO_LEAF_PARENT = {
+  LeftHand: 'LeftForeArm', RightHand: 'RightForeArm',
+  LeftToeBase: 'LeftFoot', RightToeBase: 'RightFoot',
+};
+
+const _fbxLoader = (typeof THREE !== 'undefined' && typeof THREE.FBXLoader === 'function')
+  ? new THREE.FBXLoader() : null;
+const _mixamoRaw = new Map();      // clipKey -> { fbx, rawClip }
+const _mixamoClips = new Map();    // `${modelKey}:${clipKey}` -> retargeted THREE.AnimationClip
+const _mixamoPending = new Map();  // clipKey -> Promise
+const _mixamoFailed = new Set();   // clipKey -> permanently failed (no retry spam)
+let _mixamoVersion = 0;
+
+function _remapMixamoBoneName(rawName) {
+  if (!rawName) return null;
+  let leaf = rawName;
+  const slash = Math.max(leaf.lastIndexOf('/'), leaf.lastIndexOf('|'));
+  if (slash >= 0) leaf = leaf.slice(slash + 1);
+  // Strip Mixamo rig prefixes ('mixamorig:', 'mixamorig1:', 'mixamorig_', 'mixamorig')
+  leaf = leaf.replace(/^mixamorig\d*[:_]?/i, '').trim();
+  const mapped = _MIXAMO_BONE_MAP[leaf.toLowerCase()];
+  return mapped || null;
+}
+
+function _mixamoBoneDir(a, b, va, vb) {
+  if (!a || !b) return null;
+  a.getWorldPosition(va);
+  b.getWorldPosition(vb);
+  const d = vb.sub(va);
+  return d.lengthSq() > 1e-8 ? d.normalize().clone() : null;
+}
+
+// Retarget a raw Mixamo FBX clip onto a specific Grab3D target bind pose:
+//   W_target(t) = W_src(t) * W_src_bind^-1 * O_align * W_tgt_bind
+// where O_align aligns target's bind limb vector onto Mixamo's T-pose vector.
+function _retargetMixamoClip(clipKey, rawEntry, targetScene) {
+  if (!rawEntry || !rawEntry.rawClip || !rawEntry.fbx || !targetScene) return null;
+  const { fbx, rawClip } = rawEntry;
+  if (!rawClip.tracks || !rawClip.tracks.length) return null;
+
+  fbx.updateMatrixWorld(true);
+  targetScene.updateMatrixWorld(true);
+
+  const srcByTgt = {};
+  fbx.traverse(o => {
+    if (!o.isBone && o.type !== 'Bone') return;
+    const tn = _remapMixamoBoneName(o.name);
+    if (tn && !srcByTgt[tn]) srcByTgt[tn] = o;
+  });
+
+  const tgtByTgt = {};
+  const tgtByLower = {};
+  targetScene.traverse(o => {
+    if (!o.isBone && o.type !== 'Bone') return;
+    const low = (o.name || '').toLowerCase();
+    if (!tgtByLower[low]) tgtByLower[low] = o;
+  });
+  for (const k in _MIXAMO_BONE_MAP) {
+    const tn = _MIXAMO_BONE_MAP[k];
+    if (!tgtByTgt[tn]) {
+      const found = tgtByLower[tn.toLowerCase()];
+      if (found) tgtByTgt[tn] = found;
+    }
+  }
+
+  const va = new THREE.Vector3(), vb = new THREE.Vector3();
+  const wS0 = new THREE.Quaternion(), wT0 = new THREE.Quaternion();
+  const C = {};
+  for (const tn in tgtByTgt) {
+    const sb = srcByTgt[tn], tb = tgtByTgt[tn];
+    if (!sb || !tb) continue;
+    sb.getWorldQuaternion(wS0);
+    tb.getWorldQuaternion(wT0);
+    const oAlign = new THREE.Quaternion();
+    const childName = _MIXAMO_CHILD_HINT[tn];
+    if (childName && childName !== tn) {
+      const dT = _mixamoBoneDir(tb, tgtByTgt[childName], va, vb);
+      const dS = _mixamoBoneDir(sb, srcByTgt[childName], va, vb);
+      if (dT && dS) oAlign.setFromUnitVectors(dT, dS);
+    } else if (_MIXAMO_LEAF_PARENT[tn]) {
+      const pName = _MIXAMO_LEAF_PARENT[tn];
+      const dT = _mixamoBoneDir(tgtByTgt[pName], tb, va, vb);
+      const dS = _mixamoBoneDir(srcByTgt[pName], sb, va, vb);
+      if (dT && dS) oAlign.setFromUnitVectors(dT, dS);
+    }
+    C[tn] = wS0.clone().invert().multiply(oAlign).multiply(wT0);
+  }
+
+  const tracks = [];
+  const seenQuat = new Set();
+  let sawHipPos = false;
+  const q = new THREE.Quaternion();
+  const prevQ = new THREE.Quaternion();
+  const wParT = new THREE.Quaternion();
+  const wParS = new THREE.Quaternion();
+
+  for (let i = 0; i < rawClip.tracks.length; i++) {
+    const tr = rawClip.tracks[i];
+    if (!tr || !tr.name) continue;
+    const dot = tr.name.lastIndexOf('.');
+    if (dot < 0) continue;
+    const prop = tr.name.slice(dot + 1);
+    const tn = _remapMixamoBoneName(tr.name.slice(0, dot));
+    if (!tn) continue;
+    const tb = tgtByTgt[tn];
+    if (!tb) continue;
+
+    if (prop === 'position' && tn === 'Hips' && !sawHipPos) {
+      sawHipPos = true;
+      const sb = srcByTgt['Hips'];
+      const srcBindY = sb ? sb.position.y : 0;
+      const tgtBindX = tb.position.x, tgtBindY = tb.position.y, tgtBindZ = tb.position.z;
+      const yScale = (srcBindY > 1e-3 && tgtBindY > 1e-3) ? (tgtBindY / srcBindY) : 1;
+      const vals = new Float32Array(tr.values.length);
+      for (let j = 0; j < tr.values.length; j += 3) {
+        vals[j]     = tgtBindX; // drop horizontal X drift
+        vals[j + 1] = tgtBindY + (tr.values[j + 1] - srcBindY) * yScale; // preserve vertical bob/crouch
+        vals[j + 2] = tgtBindZ; // drop horizontal Z drift
+      }
+      tracks.push(new THREE.VectorKeyframeTrack(tb.name + '.position', tr.times.slice(), vals));
+      continue;
+    }
+
+    if (prop !== 'quaternion' || seenQuat.has(tn) || !C[tn]) continue;
+    seenQuat.add(tn);
+
+    const par = tb.parent;
+    let cParInv = null;
+    if (par && (par.isBone || par.type === 'Bone')) {
+      for (const pKey in tgtByTgt) {
+        if (tgtByTgt[pKey] === par && C[pKey]) {
+          cParInv = C[pKey].clone().invert();
+          break;
+        }
+      }
+    }
+    if (!cParInv) {
+      if (par) par.getWorldQuaternion(wParT); else wParT.identity();
+      const sb = srcByTgt[tn];
+      if (sb && sb.parent) sb.parent.getWorldQuaternion(wParS); else wParS.identity();
+      cParInv = wParT.clone().invert().multiply(wParS);
+    }
+
+    const cSelf = C[tn];
+    const vals = new Float32Array(tr.values.length);
+    for (let j = 0; j < tr.values.length; j += 4) {
+      q.set(tr.values[j], tr.values[j + 1], tr.values[j + 2], tr.values[j + 3]).normalize();
+      q.premultiply(cParInv).multiply(cSelf).normalize();
+      if (j > 0 && q.dot(prevQ) < 0) q.set(-q.x, -q.y, -q.z, -q.w);
+      prevQ.copy(q);
+      vals[j] = q.x; vals[j + 1] = q.y; vals[j + 2] = q.z; vals[j + 3] = q.w;
+    }
+    tracks.push(new THREE.QuaternionKeyframeTrack(tb.name + '.quaternion', tr.times.slice(), vals));
+  }
+
+  if (!tracks.length) return null;
+  const dur = (Number.isFinite(rawClip.duration) && rawClip.duration > 0.01) ? rawClip.duration : -1;
+  const clip = new THREE.AnimationClip(clipKey, dur, tracks);
+  clip.userData = { mixamo: true, mixamoKey: clipKey };
+  return clip;
+}
+
+// Walk With Rifle.fbx authors a static 1-keyframe low-pelvis carry on all 8 arm
+// bones (hands down at Hips height ~0.96m). Transfer Rifle Aiming Idle's upper-body
+// arm pose into Walk With Rifle's chest (Spine) frame so walking riflemen hold
+// their weapon at chest/shoulder aiming height instead of snapping down to pelvis.
+function _applyRifleWalkReadyArms(walkClip, modelKey, targetScene) {
+  if (!walkClip || !targetScene || !_mixamoRaw.has('rifle_idle')) return false;
+  const idleClip = _getMixamoClipForModel('rifle_idle', modelKey, targetScene);
+  if (!idleClip) return false;
+  const getBone = (root, name) => {
+    let found = null;
+    root.traverse(o => { if (!found && (o.isBone || o.type === 'Bone') && o.name === name) found = o; });
+    return found;
+  };
+
+  // Evaluate both clips at t=0 on isolated clones so cached scenes stay pristine
+  const sWalk = THREE.SkeletonUtils.clone(targetScene);
+  const mWalk = new THREE.AnimationMixer(sWalk);
+  mWalk.clipAction(walkClip).play();
+  mWalk.setTime(0);
+  sWalk.updateMatrixWorld(true);
+
+  const sIdle = THREE.SkeletonUtils.clone(targetScene);
+  const mIdle = new THREE.AnimationMixer(sIdle);
+  mIdle.clipAction(idleClip).play();
+  mIdle.setTime(0);
+  sIdle.updateMatrixWorld(true);
+
+  const chestWalk = getBone(sWalk, 'Spine');
+  if (!chestWalk) return false;
+  const wChestWalk = new THREE.Quaternion();
+  chestWalk.getWorldQuaternion(wChestWalk);
+  const wChestWalkInv = wChestWalk.clone().invert();
+
+  const armTracks = {};
+  for (const side of ['Left', 'Right']) {
+    const shIdle = getBone(sIdle, side + 'Shoulder');
+    if (shIdle) {
+      const wShIdle = new THREE.Quaternion();
+      shIdle.getWorldQuaternion(wShIdle);
+      const qSh = wChestWalkInv.clone().multiply(wShIdle);
+      armTracks[side + 'Shoulder.quaternion'] = new THREE.QuaternionKeyframeTrack(
+        side + 'Shoulder.quaternion', [0], [qSh.x, qSh.y, qSh.z, qSh.w]
+      );
+    }
+    for (const seg of ['Arm', 'ForeArm', 'Hand']) {
+      const bIdle = getBone(sIdle, side + seg);
+      if (bIdle) {
+        const q = bIdle.quaternion;
+        armTracks[side + seg + '.quaternion'] = new THREE.QuaternionKeyframeTrack(
+          side + seg + '.quaternion', [0], [q.x, q.y, q.z, q.w]
+        );
+      }
+    }
+  }
+
+  walkClip.tracks = walkClip.tracks.map(tr => armTracks[tr.name] || tr);
+  if (walkClip.userData) walkClip.userData.hasReadyArms = true;
+  return true;
+}
+
+function _getMixamoClipForModel(clipKey, modelKey, fallbackRoot) {
+  const rawEntry = _mixamoRaw.get(clipKey);
+  if (!rawEntry) return null;
+  const cacheKey = (modelKey || 'default') + ':' + clipKey;
+  if (_mixamoClips.has(cacheKey)) return _mixamoClips.get(cacheKey);
+  const url = modelKey && CHAR_GLB[modelKey];
+  const cachedGltf = url && _gltfCache.get(url);
+  const targetScene = (cachedGltf && cachedGltf.scene) || fallbackRoot;
+  if (!targetScene) return null;
+  const clip = _retargetMixamoClip(clipKey, rawEntry, targetScene);
+  if (clip) {
+    if (clipKey === 'rifle_walk') _applyRifleWalkReadyArms(clip, modelKey, targetScene);
+    _mixamoClips.set(cacheKey, clip);
+  }
+  return clip;
+}
+
+function charMixamoLoad(key) {
+  if (_mixamoRaw.has(key)) return Promise.resolve(_mixamoRaw.get(key));
+  if (_mixamoPending.has(key)) return _mixamoPending.get(key);
+  if (_mixamoFailed.has(key)) return Promise.reject(new Error('Mixamo FBX previously failed: ' + key));
+  const url = CHAR_MIXAMO_CLIPS[key];
+  if (!url || !_fbxLoader) {
+    _mixamoFailed.add(key);
+    return Promise.reject(new Error('FBXLoader or clip URL unavailable: ' + key));
+  }
+  const encoded = encodeURI(url);
+  const fetchUrl = encoded.includes('?') ? encoded : encoded + '?v=1';
+  const p = _charLoadWithRetry(() => new Promise((res, rej) => {
+    _fbxLoader.load(
+      fetchUrl,
+      res,
+      undefined,
+      ev => rej(ev instanceof Error ? ev : new Error('Mixamo FBX load failed: ' + url))
+    );
+  })).then(fbx => {
+    const anims = fbx && fbx.animations;
+    const rawClip = anims && anims.length ? (anims.find(a => a && a.tracks && a.tracks.length) || anims[0]) : null;
+    if (!rawClip) throw new Error('No valid humanoid bone tracks in FBX: ' + url);
+    const entry = { fbx, rawClip };
+    _mixamoRaw.set(key, entry);
+    // If rifle_idle finished after rifle_walk was already retargeted, rebuild
+    // rifle_walk so its static pelvis-level arms lift to ready aiming height.
+    if (key === 'rifle_idle') {
+      for (const ck of [..._mixamoClips.keys()]) {
+        if (ck.endsWith(':rifle_walk')) {
+          const cClip = _mixamoClips.get(ck);
+          if (!cClip || !cClip.userData || !cClip.userData.hasReadyArms) _mixamoClips.delete(ck);
+        }
+      }
+    }
+    _mixamoVersion++;
+    _mixamoPending.delete(key);
+    return entry;
+  });
+  _mixamoPending.set(key, p);
+  p.catch(err => {
+    _mixamoPending.delete(key);
+    _mixamoFailed.add(key);
+    console.warn('[chars] Mixamo clip fallback (using embedded GLB):', key, '-', err && err.message);
+  });
+  return p;
+}
+
+function preloadMixamoClips() {
+  if (!_fbxLoader) return;
+  const keys = Object.keys(CHAR_MIXAMO_CLIPS);
+  Promise.allSettled(keys.map(charMixamoLoad)).then(rs => {
+    const ok = rs.filter(r => r.status === 'fulfilled').length;
+    if (ok > 0) console.info(`[chars] ${ok}/${keys.length} Mixamo FBX clips loaded`);
+  });
+}
+preloadMixamoClips();
+
+function charGLBBindMixamo(c) {
+  if (!c || !c.mixer || !c.actions) return false;
+  if (c._mixamoVer === _mixamoVersion) return !!(c._mixamoKeys && c._mixamoKeys.size);
+  c._mixamoVer = _mixamoVersion;
+  if (!_mixamoRaw.size) return false;
+  if (!c._mixamoKeys) c._mixamoKeys = new Set();
+  let bound = false;
+  _mixamoRaw.forEach((_, key) => {
+    const oldAct = c.actions[key];
+    const oldClip = oldAct && oldAct.getClip && oldAct.getClip();
+    const needsReadyUpgrade = key === 'rifle_walk' && _mixamoRaw.has('rifle_idle') &&
+      (!oldClip || !oldClip.userData || !oldClip.userData.hasReadyArms);
+    if (!c._mixamoKeys.has(key) || needsReadyUpgrade) {
+      const clip = _getMixamoClipForModel(key, c.modelKey, c.root);
+      if (clip && clip !== oldClip) {
+        const wasCurrent = oldAct && c.current === oldAct;
+        const prevTime = oldAct ? oldAct.time : 0;
+        if (oldAct) {
+          oldAct.setEffectiveWeight(0);
+          oldAct.stop();
+          if (oldClip) c.mixer.uncacheClip(oldClip);
+        }
+        const nextAct = c.mixer.clipAction(clip);
+        c.actions[key] = nextAct;
+        c._mixamoKeys.add(key);
+        if (wasCurrent) {
+          nextAct.reset();
+          nextAct.time = prevTime;
+          nextAct.setEffectiveWeight(1).play();
+          c.current = nextAct;
+        }
+        bound = true;
+      }
+    }
+  });
+  return bound || c._mixamoKeys.size > 0;
+}
+
+function charGLBHasMixamo(c, key) {
+  return !!(c && c._mixamoKeys && c._mixamoKeys.has(key) && c.actions && c.actions[key]);
+}
+
+function charGLBIsMixamoActive(c) {
+  if (!c) return false;
+  if (c.current && c.current.getClip) {
+    const clip = c.current.getClip();
+    if (clip && clip.userData && clip.userData.mixamo) return true;
+  }
+  if (c._overlay && c._overlay.act && c._overlay.act.getClip) {
+    const oClip = c._overlay.act.getClip();
+    if (oClip && oClip.userData && oClip.userData.mixamo) return true;
+  }
+  return false;
+}
 
 // Upload textures for loaded models and run ONE batched compile while still
 // on the title screen. Never run full-scene renderer.compile(scene, camera)
@@ -269,6 +705,16 @@ function charGLBSpawn(key, height, opts) {
       }
     });
   }
+  // Snapshot neutral lower-body + clavicle bind quaternions before any clip runs
+  // so partial clips ('idle', 'rifle_fire', 'hit_reaction') never freeze legs mid-stride.
+  const standBind = [];
+  root.traverse(o => {
+    if (!o.isBone && o.type !== 'Bone') return;
+    const n = o.name || '';
+    if (/^(hips|pelvis)$|upleg|thigh|leftleg|rightleg|shin|calf|foot|toe|shoulder|clavicle/i.test(n) && !/end|ik|twist/i.test(n)) {
+      standBind.push({ bone: o, quat: o.quaternion.clone() });
+    }
+  });
   const mixer = new THREE.AnimationMixer(root);
   const actions = {};
   for (const clip of g.animations || []) actions[clip.name.toLowerCase()] = mixer.clipAction(clip);
@@ -278,8 +724,11 @@ function charGLBSpawn(key, height, opts) {
   // is disabled — different bind conventions produced broken limb poses.
   const walkClip = charWalkOverride(key, root);
   if (walkClip) actions['walk'] = mixer.clipAction(walkClip);
-  return { root, mixer, actions, current: null, height: h * s,
-           alias: CHAR_CLIP_ALIAS[key] || null };
+  const handle = { root, mixer, actions, current: null, height: h * s,
+                   alias: CHAR_CLIP_ALIAS[key] || null, standBind,
+                   modelKey: key, _mixamoVer: -1, _mixamoKeys: null };
+  charGLBBindMixamo(handle);
+  return handle;
 }
 
 let _soldierWalkClip = null;
@@ -296,9 +745,14 @@ function charWalkOverride(key, root) {
 // Preferred clip names per state — first match wins, then prefix match so
 // 'death' finds 'death_a'/'death_b' and 'walk' finds 'walking_a'.
 const CHAR_ANIM_PREFS = {
-  idle:   ['idle', 'unarmed_idle', 'idle_fight'],
-  walk:   ['walk', 'walking_a', 'walking_b', 'walking_c', 'walk_carry', 'rifle_walk', 'pistol_walk'],
-  run:    ['run', 'running_a', 'running_b', 'run_carry', 'sprint', 'rifle_run'],
+  idle:        ['idle', 'unarmed_idle', 'idle_fight'],
+  walk:        ['walk', 'walking_a', 'walking_b', 'walking_c', 'walk_carry', 'rifle_walk', 'pistol_walk'],
+  run:         ['run', 'running_a', 'running_b', 'run_carry', 'sprint', 'rifle_run'],
+  rifle_idle:  ['rifle_idle', 'idle', 'unarmed_idle'],
+  rifle_walk:  ['rifle_walk', 'walk', 'walking_a'],
+  rifle_run:   ['rifle_run', 'run', 'running_a'],
+  rifle_fire:  ['rifle_fire', 'shoot', 'idle'],
+  pistol_idle: ['pistol_idle', 'idle', 'unarmed_idle'],
   attack: ['1h_melee_attack_chop', '1h_melee_attack_slice_diagonal',
            'swordslash', 'unarmed_melee_attack_punch_a', 'punch', 'kick',
            'stealth_kill_attacker'],
@@ -309,16 +763,11 @@ const CHAR_ANIM_PREFS = {
   death:  ['death', 'death_a', 'death_b', 'death_walking'],
 };
 // one-shot clips freeze on their last frame instead of looping
-const CHAR_ANIM_ONCE = new Set(['attack', 'shoot', 'hit', 'death']);
+const CHAR_ANIM_ONCE = new Set(['attack', 'shoot', 'rifle_fire', 'hit', 'death']);
 
-// Models with no melee clip alias locomotion-gap states onto 'walk'.
-// The Grab3D rigs carry retargeted idle/rifle_fire/hit_reaction/death
-// clips (tools/retarget_char.py); only 'attack' still needs an alias.
-const CHAR_CLIP_ALIAS = {
-  scifi_soldier: { attack: 'walk' },
-  soldier_camo:  { attack: 'walk' },
-  rogue_hooded:  { attack: 'walk' },
-};
+// Melee attacks are now driven by procedural torso+arm arcs (charGLBMeleeSwing)
+// over live locomotion rather than aliasing 'attack' onto slow 0.4x walk.
+const CHAR_CLIP_ALIAS = {};
 
 // ---------- velocity-driven humanoid locomotion engine ----------
 // Shared across enemy troops (enemies.js), sidewalk strollers / townsfolk
@@ -606,52 +1055,148 @@ function locoApplyRig(loco, rig, dt, opts) {
   }
 }
 
-function charGLBSetAnim(c, want, fade) {
-  if (!c) return null;
+function _charResolveAction(c, want) {
+  if (!c || !c.actions) return null;
   const alias = c.alias && c.alias[want];
   const pref = CHAR_ANIM_PREFS[alias || want] || [alias || want];
-  let act = null;
   for (const p of pref) {
-    if (c.actions[p]) { act = c.actions[p]; break; }
+    if (c.actions[p]) return c.actions[p];
     for (const k in c.actions) {
-      if (k.indexOf(p) === 0) { act = c.actions[k]; break; }
+      if (k.indexOf(p) === 0) return c.actions[k];
     }
-    if (act) break;
   }
+  return null;
+}
+
+// Non-destructive upper-body overlay for partial clips ('rifle_fire', 'hit_reaction')
+// so lower-body walk/run/idle stays live underneath instead of freezing legs mid-stride.
+function charGLBTriggerOverlay(c, want, weight) {
+  if (!c || !c.actions) return null;
+  const act = _charResolveAction(c, want);
+  if (!act || act === c.current) return null;
+  if (c._overlay && c._overlay.act && c._overlay.act !== act) {
+    c._overlay.act.stop();
+  }
+  const clip = act.getClip && act.getClip();
+  const dur = Math.min(0.45, Math.max(0.18, (clip && clip.duration) || 0.30));
+  const w = weight != null ? weight : (want === 'shoot' ? 0.45 : 0.55);
+  act.setLoop(THREE.LoopOnce, 1);
+  act.clampWhenFinished = false;
+  act.timeScale = 1.0;
+  act.reset().setEffectiveWeight(w).play();
+  c._overlay = { act, t: 0, dur, weight: w };
+  return act;
+}
+
+function charGLBUpdateOverlay(c, dt) {
+  const ov = c && c._overlay;
+  if (!ov || !ov.act) return;
+  ov.t += locoClampDt(dt);
+  if (ov.t >= ov.dur) {
+    ov.act.setEffectiveWeight(0);
+    ov.act.stop();
+    c._overlay = null;
+    return;
+  }
+  const fadeStart = ov.dur * 0.62;
+  if (ov.t > fadeStart) {
+    const k = Math.max(0, 1 - (ov.t - fadeStart) / Math.max(0.04, ov.dur - fadeStart));
+    ov.act.setEffectiveWeight(ov.weight * k);
+  }
+}
+
+function charGLBStopOverlay(c) {
+  if (c && c._overlay && c._overlay.act) {
+    c._overlay.act.setEffectiveWeight(0);
+    c._overlay.act.stop();
+    c._overlay = null;
+  }
+}
+
+function charGLBSetAnim(c, want, fade) {
+  if (!c) return null;
+  charGLBBindMixamo(c);
+  // Never replace live grounded locomotion with partial upper-body clips
+  // ('shoot' / 'rifle_fire' / 'hit') or non-existent 'attack' — route them
+  // into the non-destructive overlay so legs/pelvis keep moving naturally.
+  const isLiveBase = c._wantState === 'walk' || c._wantState === 'run' || c._wantState === 'idle' ||
+    c._wantState === 'rifle_walk' || c._wantState === 'rifle_run' ||
+    c._wantState === 'rifle_idle' || c._wantState === 'pistol_idle';
+  if ((want === 'shoot' || want === 'rifle_fire' || want === 'hit') && fade !== 'full' && c.current && isLiveBase) {
+    return charGLBTriggerOverlay(c, want);
+  }
+  if (want === 'attack' && c.current && isLiveBase) {
+    return c.current;
+  }
+  const alias = c.alias && c.alias[want];
+  const act = _charResolveAction(c, want);
   if (!act) return null;
   // aliased states always loop — the alias target is a locomotion clip, not
   // a one-shot, even when the requested state (hit/shoot) is normally once
   const once = CHAR_ANIM_ONCE.has(want) && !alias;
-  const ts = alias ? (want === 'idle' ? 0.06 : want === 'shoot' || want === 'attack' ? 0.4 : 0.7) : 1;
+  const ts = alias ? (want === 'idle' ? 0.06 : 0.7) : 1;
   // State-tuned crossfade durations: snappy for combat reactions, silky for locomotion
-  const fDur = fade != null ? fade
-    : (want === 'hit' || want === 'shoot' || want === 'attack') ? 0.10
+  const fDur = (typeof fade === 'number') ? fade
+    : (want === 'hit' || want === 'shoot' || want === 'rifle_fire' || want === 'attack') ? 0.10
     : (want === 'death') ? 0.14
+    : (want === 'idle' || want === 'rifle_idle' || want === 'pistol_idle') ? 0.22
     : 0.28;
   const prevState = c._wantState;
   const prev = c.current;
   c._wantState = want;
+  if (want === 'death') charGLBStopOverlay(c);
   if (prev === act) {
+    act.enabled = true;
+    act.setEffectiveWeight(1);
     if (once && !act.isRunning()) act.reset().play();
     if (!c._speedDriven) act.timeScale = ts;
     return act;
   }
+  const ovAct = c._overlay && c._overlay.act;
+  const prevClip = prev && prev.getClip && prev.getClip();
+  const nextClip = act.getClip && act.getClip();
+  const prevIsMix = !!(prevClip && prevClip.userData && prevClip.userData.mixamo);
+  const nextIsMix = !!(nextClip && nextClip.userData && nextClip.userData.mixamo);
+  // Immediately kill any lingering 3rd+ action so old GLB locomotion clips
+  // can never retain partial blend weights across rapid transitions.
+  for (const k in c.actions) {
+    const a = c.actions[k];
+    if (!a || a === act || a === prev || a === ovAct) continue;
+    a.setEffectiveWeight(0);
+    a.stop();
+  }
   act.setLoop(once ? THREE.LoopOnce : THREE.LoopRepeat, once ? 1 : Infinity);
   act.clampWhenFinished = once;
   act.timeScale = ts;
+  act.enabled = true;
   // Phase-matched walk <-> run crossfade prevents mid-stride foot popping
-  const isLocoSwap = (prevState === 'walk' && want === 'run') || (prevState === 'run' && want === 'walk');
-  if (prev) prev.fadeOut(fDur);
+  const prevWalk = prevState === 'walk' || prevState === 'rifle_walk';
+  const prevRun  = prevState === 'run'  || prevState === 'rifle_run';
+  const nextWalk = want === 'walk'      || want === 'rifle_walk';
+  const nextRun  = want === 'run'       || want === 'rifle_run';
+  const isLocoSwap = (prevWalk && nextRun) || (prevRun && nextWalk);
+  const hardCutMixamo = prev && (nextIsMix !== prevIsMix);
+  if (prev) {
+    if (hardCutMixamo) {
+      prev.setEffectiveWeight(0);
+      prev.stop();
+    } else {
+      prev.fadeOut(fDur);
+    }
+  }
   act.reset();
   if (isLocoSwap && prev) {
-    const prevClip = prev.getClip && prev.getClip();
-    const nextClip = act.getClip && act.getClip();
     if (prevClip && nextClip && prevClip.duration > 0.01 && nextClip.duration > 0.01) {
       const norm = (((prev.time % prevClip.duration) + prevClip.duration) % prevClip.duration) / prevClip.duration;
       act.time = norm * nextClip.duration;
     }
   }
-  act.fadeIn(fDur).play();
+  act.setEffectiveWeight(1);
+  if (hardCutMixamo || !prev) {
+    act.play();
+  } else {
+    act.fadeIn(fDur).play();
+  }
   c.current = act;
   return act;
 }
@@ -663,15 +1208,17 @@ function charGLBSetSpeed(c, want, speed, dt, fwdDot, rightDot) {
   if (!c || !c.current) return;
   const alias = c.alias && c.alias[want];
   if (alias) { c._speedDriven = false; return; }
-  if (want === 'walk' || want === 'run') {
+  const isWalk = want === 'walk' || want === 'rifle_walk';
+  const isRun  = want === 'run'  || want === 'rifle_run';
+  if (isWalk || isRun) {
     const h = locoClampDt(dt);
     const fd = Number.isFinite(fwdDot) ? fwdDot : 1;
     const rd = Number.isFinite(rightDot) ? rightDot : 0;
     const isBack = fd < -0.15;
     const isStrafe = !isBack && Math.abs(fd) < 0.35 && Math.abs(rd) > 0.40;
-    const refSpd = (want === 'run' && !isBack) ? LOCO_CFG.runRefSpd : LOCO_CFG.walkRefSpd;
-    const minTs = (want === 'run' && !isBack) ? 0.78 : 0.48;
-    const maxTs = isBack ? 0.98 : isStrafe ? 0.85 : (want === 'run' ? 1.35 : 1.22);
+    const refSpd = (isRun && !isBack) ? LOCO_CFG.runRefSpd : LOCO_CFG.walkRefSpd;
+    const minTs = (isRun && !isBack) ? 0.78 : 0.48;
+    const maxTs = isBack ? 0.98 : isStrafe ? 0.85 : (isRun ? 1.35 : 1.22);
     const spd = Number.isFinite(speed) ? Math.max(0, speed) : refSpd;
     let target = Math.max(minTs, Math.min(maxTs, spd / refSpd));
     if (isBack) {
@@ -702,10 +1249,13 @@ function _charMotionBones(c) {
   c.root.traverse(o => {
     if (!o.isBone && o.type !== 'Bone') return;
     const n = o.name || '';
-    if (/spine2|chest|upperchest/i.test(n) && !b.chest) b.chest = o;
+    if (/^(hips|pelvis)$/i.test(n) && !b.hips) b.hips = o;
+    else if (/spine2|chest|upperchest/i.test(n) && !b.chest) b.chest = o;
     else if (/spine/i.test(n) && !/end|ik|twist/i.test(n) && !b.spine) b.spine = o;
     else if (/^neck/i.test(n) && !b.neck) b.neck = o;
     else if (/^head$/i.test(n) && !b.head) b.head = o;
+    else if (/leftshoulder|clavicle_l|shoulder_l/i.test(n) && !b.clavL) b.clavL = o;
+    else if (/rightshoulder|clavicle_r|shoulder_r/i.test(n) && !b.clavR) b.clavR = o;
     else if (/leftarm|upperarm_l/i.test(n) && !b.uaL) b.uaL = o;
     else if (/rightarm|upperarm_r/i.test(n) && !b.uaR) b.uaR = o;
     else if (/leftforearm|lowerarm_l/i.test(n) && !b.faL) b.faL = o;
@@ -723,14 +1273,63 @@ const _lkHeadP = new THREE.Vector3(), _lkTo = new THREE.Vector3(),
       _lkFwd = new THREE.Vector3(), _lkRight = new THREE.Vector3(),
       _lkQ = new THREE.Quaternion(), _lkUp = new THREE.Vector3(0, 1, 0);
 
-// Subtle organic idle chest breathing — call AFTER mixer.update
-function charGLBBreathe(c, time, phase) {
+// Organic breathing, clavicle lift, subtle standing weight shift, and grounded
+// lower-body bind recovery so partial 'idle' clips never freeze legs mid-stride.
+// Phase-offset per entity so squads never breathe in unison. Call AFTER mixer.update.
+function charGLBBreathe(c, time, phase, dt, isIdle, fwdObj) {
   const b = _charMotionBones(c);
   if (!b) return;
-  const t = (time || 0) * 1.9 + (phase || 0);
-  const br = Math.sin(t) * 0.022;
-  if (b.chest) b.chest.rotation.x += br;
-  else if (b.spine) b.spine.rotation.x += br * 0.8;
+  const h = locoClampDt(dt || 0.016);
+  const idleGoal = (isIdle === undefined) ? 1 : (isIdle ? 1 : 0);
+  c._idleW = (c._idleW === undefined ? idleGoal : c._idleW) + (idleGoal - (c._idleW === undefined ? idleGoal : c._idleW)) * Math.min(1, h * 7.5);
+  const iw = c._idleW;
+
+  const mixamoActive = charGLBIsMixamoActive(c);
+  // Full-body Mixamo clips own their torso breathing/sway and have per-rig
+  // non-identity clavicle/hip local axes — skip Euler breathing offsets so we
+  // never twist shoulders/chest/hips on Mixamo locomotion or idle clips.
+  if (mixamoActive) return;
+  // Return un-animated lower-body & clavicle bones cleanly to standing bind pose
+  // when idle on partial embedded GLB clips.
+  if (iw > 0.02 && c.standBind && c.standBind.length) {
+    const kBind = Math.min(0.92, iw * 0.88);
+    for (let i = 0; i < c.standBind.length; i++) {
+      const sb = c.standBind[i];
+      sb.bone.quaternion.slerp(sb.quat, kBind);
+    }
+  }
+
+  const ph = phase || 0;
+  const tB = (time || 0) * 1.65 + ph;
+  const tS = (time || 0) * 0.56 + ph * 1.73;
+  const tH = (time || 0) * 0.41 + ph * 2.17;
+  const breath = Math.sin(tB);
+  const mixScale = 1.0;
+  const sway = Math.sin(tS) * iw * mixScale;
+  const amp = (0.55 + 0.45 * iw) * mixScale;
+
+  if (b.chest) {
+    b.chest.rotation.x += breath * 0.026 * amp;
+    b.chest.rotation.z += sway * 0.024;
+  }
+  if (b.spine) {
+    b.spine.rotation.x += breath * 0.014 * amp;
+    b.spine.rotation.z += sway * 0.018;
+  }
+  // Clavicles rise gently on inhale
+  const clavLift = (breath * 0.5 + 0.5) * 0.032 * amp;
+  if (b.clavL) b.clavL.rotation.z += clavLift;
+  if (b.clavR) b.clavR.rotation.z -= clavLift;
+  // Subtle weight shift on hips + relaxed idle head observation
+  if (b.hips && iw > 0.02) {
+    b.hips.rotation.z += -sway * 0.022;
+    b.hips.rotation.y += Math.sin(tS * 0.7) * 0.028 * iw;
+  }
+  if (b.head && iw > 0.02) {
+    b.head.rotation.x += -breath * 0.016 * iw;
+    b.head.rotation.y += Math.sin(tH) * 0.045 * iw;
+    b.head.rotation.z += Math.cos(tH * 0.8) * 0.022 * iw;
+  }
 }
 
 // Clamped smooth head/neck look-at toward targetPos — call AFTER mixer.update
@@ -860,75 +1459,59 @@ const _fixRight = new THREE.Vector3(), _fixQ = new THREE.Quaternion();
 
 // Aim pose for gun enemies — additive world-axis bone rotations applied
 // after mixer.update (same post-mixer contract as charGLBBoneRot). Two
-// clean procedural stance profiles (pistol = extended two-handed combat
-// stance; rifle = shouldered forward-leaning ADS) plus clamped vertical
-// pitch tracking (±35°) and snappy decaying firing recoil.
+// clean procedural stance profiles (pistol = slightly bent two-hand combat
+// pose; rifle = bent-elbow shouldered forward-leaning ADS) plus clamped
+// vertical pitch tracking (±35°) and snappy decaying firing recoil.
 const _AIM_PROFILES = {
   pistol: {
-    spinePitch: 0.16, spineYaw: 0.08,
-    wUpperPitch: -1.52, wUpperYaw: -0.18,
-    wForePitch: -0.18,  wForeYaw: -0.06,
-    sUpperPitch: -1.36, sUpperYaw: 0.24,
-    sForePitch: -0.22,
-    headPitch: -0.14, headYaw: -0.07, headRoll: 0.02,
-    recoilArm: -0.26, recoilFore: -0.18, recoilSpine: -0.05,
-    recoilBarrel: 0.20,
+    spinePitch: 0.18, spineYaw: 0.10,
+    wUpperPitch: -1.18, wUpperYaw: -0.22, wUpperRoll: 0.16,
+    wForePitch: -0.52,  wForeYaw: -0.08,
+    sUpperPitch: -1.12, sUpperYaw: 0.28,
+    sForePitch: -0.48,
+    headPitch: -0.15, headYaw: -0.09, headRoll: 0.03,
+    recoilArm: -0.24, recoilFore: -0.18, recoilWrist: -0.26, recoilSpine: -0.06,
+    recoilBarrel: 0.22,
   },
   rifle: {
-    spinePitch: 0.36, spineYaw: 0.24,
-    wUpperPitch: -1.32, wUpperYaw: -0.12,
-    wForePitch: -0.82,  wForeYaw: -0.18,
-    sUpperPitch: -1.25, sUpperYaw: 0.22,
-    sForePitch: -0.45,
-    headPitch: -0.30, headYaw: -0.20, headRoll: 0.14,
-    recoilArm: -0.18, recoilFore: -0.12, recoilSpine: -0.09,
-    recoilBarrel: 0.13,
+    spinePitch: 0.36, spineYaw: 0.26,
+    wUpperPitch: -1.06, wUpperYaw: -0.14, wUpperRoll: 0.24,
+    wForePitch: -1.04,  wForeYaw: -0.22,
+    sUpperPitch: -1.10, sUpperYaw: 0.26,
+    sForePitch: -0.62,
+    headPitch: -0.30, headYaw: -0.22, headRoll: 0.16,
+    recoilArm: -0.18, recoilFore: -0.14, recoilWrist: -0.16, recoilSpine: -0.09,
+    recoilBarrel: 0.14,
   },
 };
-const _AIM_MAX_PITCH = 35 * Math.PI / 180; // ±35° vertical pitch clamp
+const _AIM_MAX_PITCH = 35 * Math.PI / 180;        // ±35° fallback vertical pitch clamp
+const _AIM_MIXAMO_MAX_PITCH = 30 * Math.PI / 180; // ±30° Mixamo post-mixer pitch clamp
 const _aimV = new THREE.Vector3(), _aimV2 = new THREE.Vector3(),
       _aimF = new THREE.Vector3(), _aimR = new THREE.Vector3(), _aimC = new THREE.Vector3(),
       _aimY = new THREE.Vector3(0, 1, 0);
-function charGLBAimPose(c, dt, target, fwdObj, opts) {
-  if (!c || !c.root) return;
-  const h = Math.min(0.05, Math.max(0.0001, dt || 0.016));
-  const tgt = (typeof target === 'number') ? Math.max(0, Math.min(1, target)) : (target ? 1 : 0);
-  c._aimAmt = (c._aimAmt || 0) + (tgt - (c._aimAmt || 0)) * Math.min(1, h * 7);
-  const kind = (opts && opts.kind) || c._aimKind || 'rifle';
-  c._aimKind = kind;
-  const rawPitch = (opts && typeof opts.pitch === 'number' && Number.isFinite(opts.pitch))
-    ? Math.max(-_AIM_MAX_PITCH, Math.min(_AIM_MAX_PITCH, opts.pitch)) : 0;
-  c._aimPitch = (c._aimPitch || 0) + (rawPitch - (c._aimPitch || 0)) * Math.min(1, h * 10);
-  if (opts && typeof opts.recoil === 'number') {
-    c._aimRecoil = Math.max(0, Math.min(1.5, opts.recoil));
-  } else if (c._aimRecoil) {
-    c._aimRecoil *= Math.exp(-11 * h);
-    if (c._aimRecoil < 0.005) c._aimRecoil = 0;
-  }
-  const a = c._aimAmt;
-  if (a < 0.02) return;
-  if (c._aimBones === undefined) {
-    const bs = {};
-    c.root.traverse(o => {
-      if (!o.isBone && o.type !== 'Bone') return;
-      const n = o.name || '';
-      if (/spine/i.test(n) && !/end|ik|twist/i.test(n)) (bs.spine = bs.spine || []).push(o);
-      else if (/rightarm|upperarm_r/i.test(n)) bs.uaR = o;
-      else if (/rightforearm|lowerarm_r|rightlowerarm/i.test(n)) bs.faR = o;
-      else if (/leftarm|upperarm_l/i.test(n)) bs.uaL = o;
-      else if (/leftforearm|lowerarm_l|leftlowerarm/i.test(n)) bs.faL = o;
-      else if (/righthand|hand_r/i.test(n)) bs.hR = o;
-      else if (/lefthand|hand_l/i.test(n)) bs.hL = o;
-      else if (/^head$|^neck$/i.test(n)) bs.head = o;
-    });
-    c._aimBones = (bs.spine && bs.spine.length) ? bs : null;
-  }
-  const bs = c._aimBones;
-  if (!bs) return;
+
+function _charAimBones(c) {
+  if (!c || !c.root) return null;
+  if (c._aimBones !== undefined) return c._aimBones;
+  const bs = {};
+  c.root.traverse(o => {
+    if (!o.isBone && o.type !== 'Bone') return;
+    const n = o.name || '';
+    if (/spine/i.test(n) && !/end|ik|twist/i.test(n)) (bs.spine = bs.spine || []).push(o);
+    else if (/rightarm|upperarm_r/i.test(n)) bs.uaR = o;
+    else if (/rightforearm|lowerarm_r|rightlowerarm/i.test(n)) bs.faR = o;
+    else if (/leftarm|upperarm_l/i.test(n)) bs.uaL = o;
+    else if (/leftforearm|lowerarm_l|leftlowerarm/i.test(n)) bs.faL = o;
+    else if (/righthand|hand_r/i.test(n)) bs.hR = o;
+    else if (/lefthand|hand_l/i.test(n)) bs.hL = o;
+    else if (/^head$|^neck$/i.test(n)) bs.head = o;
+  });
+  c._aimBones = (bs.spine && bs.spine.length) ? bs : null;
+  return c._aimBones;
+}
+
+function _charResolveWeaponSide(c, bs, fwdObj) {
   c.root.updateWorldMatrix(true, false);
-  // character weapon-side axis from the rig's facing — bone names on the Grab3D
-  // rigs are mirrored ("LeftHand" sits on the anatomical right/weapon side), so
-  // hand world position along `right = up × fwd` identifies the weapon arm.
   let right = null;
   _aimF.set(0, 0, 1);
   if (fwdObj) {
@@ -937,7 +1520,7 @@ function charGLBAimPose(c, dt, target, fwdObj, opts) {
     _aimF.set(0, 0, 1).applyQuaternion(_fixQ); _aimF.y = 0;
     if (_aimF.lengthSq() > 1e-6) {
       _aimF.normalize();
-      right = _aimR.crossVectors(_aimY.set(0, 1, 0), _aimF).normalize();
+      right = _aimR.crossVectors(_aimY.set(0, 1, 0), _aimF).normalize(); // up × fwd = pitch axis (+X; negative pitch swings arm forward +Z)
     }
   }
   if (!right) {
@@ -946,46 +1529,173 @@ function charGLBAimPose(c, dt, target, fwdObj, opts) {
     right.y = 0; right.normalize();
     _aimF.crossVectors(right, _aimY.set(0, 1, 0)).normalize();
   }
-  if (!right || right.lengthSq() < 0.5) return;
-  // weapon arm = the arm chain on the anatomical right (weapon side)
-  let w = { u: bs.uaR, f: bs.faR }, s = { u: bs.uaL, f: bs.faL };
+  if (!right || right.lengthSq() < 0.5) return null;
+  // weapon arm = the arm chain on the anatomical right (fwd × up = -right; RightHand on Grab3D & Mixamo)
+  let w = { u: bs.uaR, f: bs.faR, h: bs.hR }, s = { u: bs.uaL, f: bs.faL, h: bs.hL };
+  let wOnRight = true;
   if (bs.hR && bs.hL && bs.spine && bs.spine.length) {
     bs.spine[0].getWorldPosition(_aimC);
     bs.hR.getWorldPosition(_aimV); _aimV.sub(_aimC);
     bs.hL.getWorldPosition(_aimV2); _aimV2.sub(_aimC);
-    const latR = _aimV.dot(right), latL = _aimV2.dot(right);
-    if (latL > latR) { w = { u: bs.uaL, f: bs.faL }; s = { u: bs.uaR, f: bs.faR }; }
+    const latR = -_aimV.dot(right), latL = -_aimV2.dot(right);
+    if (latL > latR) {
+      w = { u: bs.uaL, f: bs.faL, h: bs.hL };
+      s = { u: bs.uaR, f: bs.faR, h: bs.hR };
+      wOnRight = false;
+    }
   }
+  return { right, latSign: wOnRight ? -1 : 1, w, s };
+}
+
+function charGLBAimPose(c, dt, target, fwdObj, opts) {
+  if (!c || !c.root) return;
+  const h = Math.min(0.05, Math.max(0.0001, dt || 0.016));
+  const tgt = (typeof target === 'number') ? Math.max(0, Math.min(1, target)) : (target ? 1 : 0);
+  c._aimAmt = (c._aimAmt || 0) + (tgt - (c._aimAmt || 0)) * Math.min(1, h * 7.5);
+  const kind = (opts && opts.kind) || c._aimKind || 'rifle';
+  c._aimKind = kind;
+  const mixamoActive = !!(opts && opts.mixamoActive) || charGLBIsMixamoActive(c);
+  const maxPitch = mixamoActive ? _AIM_MIXAMO_MAX_PITCH : _AIM_MAX_PITCH;
+  const rawPitch = (opts && typeof opts.pitch === 'number' && Number.isFinite(opts.pitch))
+    ? Math.max(-maxPitch, Math.min(maxPitch, opts.pitch)) : 0;
+  c._aimPitch = (c._aimPitch || 0) + (rawPitch - (c._aimPitch || 0)) * Math.min(1, h * 10);
+  if (opts && typeof opts.recoil === 'number') {
+    c._aimRecoil = Math.max(0, Math.min(1.5, opts.recoil));
+  } else if (c._aimRecoil) {
+    c._aimRecoil *= Math.exp(-13 * h);
+    if (c._aimRecoil < 0.005) c._aimRecoil = 0;
+  }
+  const a = c._aimAmt;
+  if (a < 0.02) return;
+  const bs = _charAimBones(c);
+  if (!bs) return;
+  const side = _charResolveWeaponSide(c, bs, fwdObj);
+  if (!side) return;
+  const { right, latSign, w, s } = side;
   const prof = _AIM_PROFILES[kind] || _AIM_PROFILES.rifle;
   const pAim = (c._aimPitch || 0) * a;
   const rec = (c._aimRecoil || 0) * a;
-  const up = _aimY.set(0, 1, 0);
   const spine = bs.spine;
   const nSp = Math.min(spine.length, 3);
+  if (mixamoActive) {
+    // Full-body Mixamo clip owns spine, shoulders, and arm stance. Apply gentle
+    // vertical aim pitch + firing recoil kick to the upper chest BEFORE locking
+    // the weapon to the grip hand so arms, hands, and rifle move together as one
+    // rigid assembly without dipping or twisting the gun independently of the hands.
+    const chestBone = spine[spine.length - 1];
+    const chestPitch = -pAim * 0.65 + prof.recoilSpine * 0.65 * rec;
+    if (chestBone && Math.abs(chestPitch) > 1e-4) {
+      charGLBBoneRot(chestBone, right, chestPitch);
+    }
+    return;
+  }
+  const up = _aimY.set(0, 1, 0);
   const spPitchPer = (prof.spinePitch * a - pAim * 0.42 + prof.recoilSpine * rec) / nSp;
-  const spYawPer = (prof.spineYaw * a) / nSp;
+  const spYawPer = (prof.spineYaw * latSign * a) / nSp;
   for (let i = 0; i < nSp; i++) {
     charGLBBoneRot(spine[i], right, spPitchPer);
     if (spYawPer) charGLBBoneRot(spine[i], up, spYawPer);
   }
   if (w.u) {
+    if (prof.wUpperRoll && _aimF.lengthSq() > 0.5) charGLBBoneRot(w.u, _aimF, prof.wUpperRoll * a);
     charGLBBoneRot(w.u, right, prof.wUpperPitch * a - pAim * 0.58 + prof.recoilArm * rec);
-    if (prof.wUpperYaw) charGLBBoneRot(w.u, up, prof.wUpperYaw * a);
+    if (prof.wUpperYaw) charGLBBoneRot(w.u, up, prof.wUpperYaw * latSign * a);
   }
   if (w.f) {
     charGLBBoneRot(w.f, right, prof.wForePitch * a + prof.recoilFore * rec);
-    if (prof.wForeYaw) charGLBBoneRot(w.f, up, prof.wForeYaw * a);
+    if (prof.wForeYaw) charGLBBoneRot(w.f, up, prof.wForeYaw * latSign * a);
+  }
+  if (w.h && rec > 0.01 && prof.recoilWrist) {
+    charGLBBoneRot(w.h, right, prof.recoilWrist * rec);
   }
   if (s.u) {
     charGLBBoneRot(s.u, right, prof.sUpperPitch * a - pAim * 0.45 + prof.recoilArm * 0.45 * rec);
-    if (prof.sUpperYaw) charGLBBoneRot(s.u, up, prof.sUpperYaw * a);
+    if (prof.sUpperYaw) charGLBBoneRot(s.u, up, prof.sUpperYaw * latSign * a);
   }
   if (s.f) charGLBBoneRot(s.f, right, prof.sForePitch * a);
   if (bs.head) {
     charGLBBoneRot(bs.head, right, prof.headPitch * a - pAim * 0.25);
-    if (prof.headYaw) charGLBBoneRot(bs.head, up, prof.headYaw * a);
-    if (prof.headRoll && _aimF.lengthSq() > 0.5) charGLBBoneRot(bs.head, _aimF, -prof.headRoll * a);
+    if (prof.headYaw) charGLBBoneRot(bs.head, up, prof.headYaw * latSign * a);
+    if (prof.headRoll && _aimF.lengthSq() > 0.5) charGLBBoneRot(bs.head, _aimF, -prof.headRoll * latSign * a);
   }
+}
+
+// Crisp procedural melee swing arc (torso windup + diagonal weapon-arm slash +
+// follow-through) plus combat-ready bent-elbow guard for melee troops (enforcer, rebel).
+// Runs post-mixer over live locomotion so legs keep stepping cleanly during swings.
+function charGLBMeleeSwing(c, dt, swingT, swingDur, fwdObj, readyGuard) {
+  if (!c || !c.root) return;
+  const h = locoClampDt(dt || 0.016);
+  const gTgt = readyGuard ? 1 : 0;
+  c._meleeGuardW = (c._meleeGuardW || 0) + (gTgt - (c._meleeGuardW || 0)) * Math.min(1, h * 6.5);
+  const swinging = swingT > 0 && swingDur > 0.01;
+  if (!swinging && c._meleeGuardW < 0.02) return;
+  const bs = _charAimBones(c);
+  if (!bs) return;
+  const side = _charResolveWeaponSide(c, bs, fwdObj);
+  if (!side) return;
+  const { right, latSign, w, s } = side;
+  const up = _aimY.set(0, 1, 0);
+  const spine = bs.spine;
+  const nSp = Math.min(spine.length, 3);
+
+  let spPitch = 0, spYaw = 0, wUP = 0, wUY = 0, wUR = 0, wFP = 0, sUP = 0, sUY = 0, sFP = 0;
+  const gw = c._meleeGuardW;
+  if (gw > 0.02) {
+    spPitch += 0.14 * gw;
+    spYaw   += 0.18 * gw;
+    wUP     += -0.68 * gw;
+    wUR     += 0.22 * gw;
+    wFP     += -0.82 * gw;
+    sUP     += -0.45 * gw;
+    sUY     += 0.18 * gw;
+    sFP     += -0.55 * gw;
+  }
+
+  if (swinging) {
+    const u = Math.max(0, Math.min(1, 1 - swingT / swingDur));
+    const smooth = (a, b, x) => {
+      const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
+      return t * t * (3 - 2 * t);
+    };
+    let wind = 0, slash = 0, recov = 1;
+    if (u < 0.28) {
+      wind = smooth(0, 0.28, u);
+    } else if (u < 0.62) {
+      const k = (u - 0.28) / 0.34;
+      const pow = 1 - (1 - k) * (1 - k) * (1 - k); // fast snap strike
+      wind = 1 - pow;
+      slash = pow;
+    } else {
+      recov = 1 - smooth(0.62, 1.0, u);
+      slash = recov;
+    }
+    spPitch += (-0.14 * wind + 0.32 * slash);
+    spYaw   += ( 0.44 * wind - 0.56 * slash);
+    wUP     += (-1.55 * wind - 0.55 * slash);
+    wUY     += ( 0.52 * wind - 0.88 * slash);
+    wUR     += ( 0.42 * wind - 0.18 * slash);
+    wFP     += (-0.65 * wind + 0.48 * slash);
+    sUP     += (-0.52 * wind + 0.28 * slash);
+    sUY     += ( 0.25 * wind - 0.22 * slash);
+  }
+
+  for (let i = 0; i < nSp; i++) {
+    if (spPitch) charGLBBoneRot(spine[i], right, spPitch / nSp);
+    if (spYaw)   charGLBBoneRot(spine[i], up, (spYaw * latSign) / nSp);
+  }
+  if (w.u) {
+    if (wUR && _aimF.lengthSq() > 0.5) charGLBBoneRot(w.u, _aimF, wUR);
+    if (wUP) charGLBBoneRot(w.u, right, wUP);
+    if (wUY) charGLBBoneRot(w.u, up, wUY * latSign);
+  }
+  if (w.f && wFP) charGLBBoneRot(w.f, right, wFP);
+  if (s.u) {
+    if (sUP) charGLBBoneRot(s.u, right, sUP);
+    if (sUY) charGLBBoneRot(s.u, up, sUY * latSign);
+  }
+  if (s.f && sFP) charGLBBoneRot(s.f, right, sFP);
+  if (bs.head && spYaw) charGLBBoneRot(bs.head, up, -spYaw * latSign * 0.7);
 }
 
 // Per-frame weapon orientation — the hand bone's animated twist would
@@ -994,8 +1704,58 @@ function charGLBAimPose(c, dt, target, fwdObj, opts) {
 // aligned with the character's facing + vertical aim pitch + firing recoil
 // kick, while the bone owns position so the weapon rides the hand cleanly.
 const _wpQ2 = new THREE.Quaternion();
+const _mixamoWeaponPoseCache = new Map();
+function _getMixamoWeaponLocalPose(c, par, kind, clipKey) {
+  const modelKey = (c && c.modelKey) || '';
+  const cacheKey = modelKey + ':' + clipKey + ':' + kind + ':' + (par.name || '');
+  if (_mixamoWeaponPoseCache.has(cacheKey)) return _mixamoWeaponPoseCache.get(cacheKey);
+  const url = modelKey && CHAR_GLB[modelKey];
+  const g = url && _gltfCache.get(url);
+  const clip = (g && g.scene && clipKey) ? _getMixamoClipForModel(clipKey, modelKey, g.scene) : null;
+  const seat = _WEAPON_SEAT_OFFSETS[kind];
+  if (!g || !g.scene || !clip || !seat) return null;
+  // Evaluate the clip at t=0 on an isolated clone (identity world facing +Z)
+  // so no mid-stride torso twist is baked into the fixed hand-local attachment.
+  const sc = THREE.SkeletonUtils.clone(g.scene);
+  const mx = new THREE.AnimationMixer(sc);
+  mx.clipAction(clip).play();
+  mx.setTime(0);
+  sc.updateMatrixWorld(true);
+  let parClone = null;
+  sc.traverse(o => { if (!parClone && (o.isBone || o.type === 'Bone') && o.name === par.name) parClone = o; });
+  if (!parClone) return null;
+  const qInv = new THREE.Quaternion();
+  parClone.getWorldQuaternion(qInv).invert();
+  const pOff = new THREE.Vector3(seat[0], seat[1], seat[2]).applyQuaternion(qInv);
+  const entry = { px: pOff.x, py: pOff.y, pz: pOff.z, quat: qInv };
+  _mixamoWeaponPoseCache.set(cacheKey, entry);
+  return entry;
+}
+
 function charGLBAimWeapon(c, weaponGroup, fwdObj, opts) {
   if (!c || !weaponGroup || !fwdObj || !weaponGroup.parent) return;
+  const kind = (opts && opts.kind) || c._aimKind || 'rifle';
+  const par = weaponGroup.parent;
+  const palm = _PALM_OFFSETS[par.name];
+  const seat = _WEAPON_SEAT_OFFSETS[kind];
+  const mixamoActive = !!(opts && opts.mixamoActive) || charGLBIsMixamoActive(c);
+  if (mixamoActive) {
+    // Lock weapon strictly to the weapon hand bone's local attachment (fixed local
+    // position + rotation) so Mixamo clips such as Walk With Rifle carry the gun
+    // naturally with both hands instead of overriding world pitch every frame.
+    const actClip = c.current && c.current.getClip && c.current.getClip();
+    const clipKey = (actClip && actClip.userData && actClip.userData.mixamoKey) || c._wantState || '';
+    const locked = _getMixamoWeaponLocalPose(c, par, kind, clipKey);
+    if (locked && palm) {
+      weaponGroup.position.set(
+        locked.px * weaponGroup.scale.x,
+        palm[1] + locked.py * weaponGroup.scale.y,
+        locked.pz * weaponGroup.scale.z
+      );
+      weaponGroup.quaternion.copy(locked.quat);
+      return;
+    }
+  }
   fwdObj.updateWorldMatrix(true, false);
   fwdObj.getWorldQuaternion(_wpQ);
   _wpZ.set(0, 0, 1).applyQuaternion(_wpQ); _wpZ.y = 0;
@@ -1003,14 +1763,15 @@ function charGLBAimWeapon(c, weaponGroup, fwdObj, opts) {
   _wpZ.normalize();
   _wpY.set(0, 1, 0);
   _wpX.crossVectors(_wpY, _wpZ).normalize();
-  const kind = (opts && opts.kind) || c._aimKind || 'rifle';
   const prof = _AIM_PROFILES[kind] || _AIM_PROFILES.rifle;
+  const maxPitch = mixamoActive ? _AIM_MIXAMO_MAX_PITCH : _AIM_MAX_PITCH;
   const aimW = c._aimAmt || 0;
   const pitch = (opts && typeof opts.pitch === 'number' && Number.isFinite(opts.pitch))
-    ? Math.max(-_AIM_MAX_PITCH, Math.min(_AIM_MAX_PITCH, opts.pitch)) * aimW
+    ? Math.max(-maxPitch, Math.min(maxPitch, opts.pitch)) * aimW
     : (c._aimPitch || 0) * aimW;
   const rec = (opts && typeof opts.recoil === 'number' ? opts.recoil : (c._aimRecoil || 0)) * aimW;
-  const elev = Math.max(-0.72, Math.min(0.72, pitch + rec * prof.recoilBarrel));
+  const barrelRec = mixamoActive ? prof.recoilBarrel * 0.75 : prof.recoilBarrel;
+  const elev = Math.max(-0.72, Math.min(0.72, pitch + rec * barrelRec));
   if (Math.abs(elev) > 1e-4) {
     const ce = Math.cos(elev), se = Math.sin(elev);
     _wpZ.multiplyScalar(ce);
@@ -1020,9 +1781,21 @@ function charGLBAimWeapon(c, weaponGroup, fwdObj, opts) {
   }
   _wpM.makeBasis(_wpX, _wpY, _wpZ);
   _wpQ2.setFromRotationMatrix(_wpM);
-  const par = weaponGroup.parent;
   par.updateWorldMatrix(true, false);
-  par.getWorldQuaternion(_wpQ).invert().multiply(_wpQ2);
+  par.getWorldQuaternion(_wpQ).invert();
+  if (palm && seat) {
+    _wpP.set(0, 0, 0)
+      .addScaledVector(_wpX, seat[0])
+      .addScaledVector(_wpY, seat[1])
+      .addScaledVector(_wpZ, seat[2])
+      .applyQuaternion(_wpQ);
+    weaponGroup.position.set(
+      _wpP.x * weaponGroup.scale.x,
+      palm[1] + _wpP.y * weaponGroup.scale.y,
+      _wpP.z * weaponGroup.scale.z
+    );
+  }
+  _wpQ.multiply(_wpQ2);
   weaponGroup.quaternion.copy(_wpQ);
 }
 
@@ -1030,7 +1803,8 @@ function charGLBAimWeapon(c, weaponGroup, fwdObj, opts) {
 // is solved onto the gun's grip/handguard each frame with an analytic
 // two-bone IK. Runs after mixer.update + charGLBAimPose + charGLBAimWeapon
 // so the off-hand stays locked on the gun across idle, walk, strafe, and
-// vertical pitch without dropping out.
+// vertical pitch with a natural bent, outward-flared elbow (maxD = 0.86).
+// Automatically bypasses when a Mixamo clip is driving the arms.
 // Bone-local +Y runs head->tail on these rigs, so each bone's world
 // quat is rebuilt with +Y aimed along its segment.
 const _ikS = new THREE.Vector3(), _ikT = new THREE.Vector3(),
@@ -1060,14 +1834,13 @@ function charGLBSupportArm(c, weaponGroup, fwdObj, active, dt, kind) {
   const B = c._ikBones;
   if (!B) return;
   const h = Math.min(0.05, Math.max(0.0001, dt || 0.016));
-  const tgt = active ? 1 : 0;
+  const tgt = (active && !charGLBIsMixamoActive(c)) ? 1 : 0;
   c._ikW = (c._ikW || 0) + (tgt - (c._ikW || 0)) * Math.min(1, h * 8);
   const w = c._ikW;
   if (w < 0.02) return;
   c.root.updateWorldMatrix(true, true);
-  // Per-weapon support grip target: pistol cups the firing grip, rifle grips
-  // forward on the forend/handguard. Wrist pulled slightly back along barrel
-  // so the palm seats naturally on the gun.
+  // Per-weapon support grip target: pistol cups close near the firing grip,
+  // rifle grips forward on the forend/handguard.
   const gripKind = kind || c._aimKind || 'rifle';
   const gripOff = _SUPPORT_GRIP_OFFSETS[gripKind] || _SUPPORT_GRIP_OFFSETS.rifle;
   _ikT.set(gripOff[0], gripOff[1], gripOff[2]);
@@ -1079,12 +1852,13 @@ function charGLBSupportArm(c, weaponGroup, fwdObj, active, dt, kind) {
   B.sh.getWorldPosition(_ikW);
   const L1 = _ikE.distanceTo(_ikS), L2 = _ikW.distanceTo(_ikE);
   if (L1 < 1e-4 || L2 < 1e-4) return;
-  const maxD = (L1 + L2) * 0.99;
+  // Keep a visible natural bend on rifles (0.92) while allowing a slightly
+  // fuller two-handed extension on pistols (0.96) so the off-hand reaches the grip.
+  const maxD = (L1 + L2) * (gripKind === 'pistol' ? 0.96 : 0.92);
   const minD = Math.max(0.04, Math.abs(L1 - L2) + 0.02);
-  // Reach clamp: NEVER drop _ikW to 0 when the target exceeds arm reach.
-  // First slide back along the weapon's own axis toward its origin if the
-  // origin is reachable; if even the origin exceeds reach, clamp the
-  // shoulder->target vector cleanly to maxD (0.99 * (L1 + L2)).
+  // Reach clamp: NEVER drop _ikW to 0 when target exceeds maxD. Slide back
+  // along the weapon axis if the weapon origin is within maxD, otherwise
+  // clamp the shoulder->target vector cleanly to maxD.
   _ikF.subVectors(_ikT, _ikS);
   const rawDist = _ikF.length();
   if (rawDist > maxD) {
@@ -1108,8 +1882,8 @@ function charGLBSupportArm(c, weaponGroup, fwdObj, active, dt, kind) {
   const D = Math.min(maxD, _ikF.length());
   if (D < 1e-4) return;
   _ikF.normalize(); // S -> T axis
-  // pole: down + slightly back + slightly outward on the support-arm side
-  // so the off-hand elbow drops naturally without clipping into the torso
+  // Pole: down + backward + strong outward lateral bias on the support-arm side
+  // so the elbow flares naturally down-and-out rather than tucking flat against ribs.
   _ikPole.set(0, -1, 0);
   if (fwdObj) {
     fwdObj.updateWorldMatrix(true, false);
@@ -1117,15 +1891,15 @@ function charGLBSupportArm(c, weaponGroup, fwdObj, active, dt, kind) {
     _ikR.set(0, 0, 1).applyQuaternion(_ikQ); _ikR.y = 0;
     if (_ikR.lengthSq() > 1e-6) {
       _ikR.normalize();
-      _ikSide.crossVectors(_ikR, _aimY.set(0, 1, 0)).normalize(); // support-arm outward side
+      _ikSide.crossVectors(_aimY.set(0, 1, 0), _ikR).normalize(); // up × fwd = support-arm outward side (+X)
       _ikPole.set(
-        -_ikR.x * 0.55 + _ikSide.x * 0.35,
-        -1.0,
-        -_ikR.z * 0.55 + _ikSide.z * 0.35
+        -_ikR.x * 0.42 + _ikSide.x * 0.68,
+        -0.82,
+        -_ikR.z * 0.42 + _ikSide.z * 0.68
       ).normalize();
     }
   }
-  // analytic elbow: a1 along S->T, h perpendicular toward the pole
+  // analytic elbow: a1 along S->T, hLen perpendicular toward the flared pole
   const a1 = (L1 * L1 - L2 * L2 + D * D) / (2 * D);
   const hLen = Math.sqrt(Math.max(0, L1 * L1 - a1 * a1));
   _ikPerp.copy(_ikPole).addScaledVector(_ikF, -_ikPole.dot(_ikF));
@@ -1197,26 +1971,30 @@ const _wpQ = new THREE.Quaternion(), _wpM = new THREE.Matrix4(),
       _wpX = new THREE.Vector3(), _wpY = new THREE.Vector3(), _wpZ = new THREE.Vector3(),
       _wpR = new THREE.Vector3(), _wpF = new THREE.Vector3(), _wpP = new THREE.Vector3(),
       _wpC = new THREE.Vector3(), _wpU = new THREE.Vector3(0, 1, 0);
-// hand-slot candidates — Grab3D rigs mirror the L/R names ("RightHand"
-// sits on the anatomical left), so when a facing object is available the
-// hand on the true right is picked by world position, not by name
+// hand-slot candidates — when a facing object is available, pick the hand on
+// the character's anatomical right (fwd × up = -X = RightHand on Grab3D & Mixamo)
 const _HAND_SLOT_RE = /righthand|right_hand|handslot[._]?r|fist[._]?r|hand[._]?r|handr|lefthand|left_hand|handslot[._]?l|fist[._]?l|hand[._]?l|handl/i;
 // Palm-center offsets in bone-local units, measured from the GLB skin
 // weights (joint-local centroid of verts weighted >0.3 to each hand
-// bone). Bone-local Y runs wrist->fingertips, so ~7.5 units (~7.5 cm
+// bone). Bone-local Y runs wrist->fingertips, so ~6.5 units (~6.5 cm
 // after the rig's 0.01 bone scale) lands mid-palm — the gun's grip
 // then sits inside the fist instead of floating at the wrist joint.
-// NOTE: Grab3D rigs mirror L/R names — 'LeftHand' is the anatomical
-// right (weapon) hand on soldier_camo/scifi_soldier/rogue_hooded.
 const _PALM_OFFSETS = {
   LeftHand:  [0.08, 6.4, 0.70],
-  RightHand: [0.15, 6.5, 1.00],
+  RightHand: [0.15, 6.5, 0.45],
+};
+// World/weapon-frame grip seat offsets (metres along left _wpX, up _wpY, barrel _wpZ)
+// applied from palm center (0, palmY, 0) in charGLBAimWeapon so receiver/stock/slide
+// sit cleanly outside the palm across rigs with different RightHand local twists.
+const _WEAPON_SEAT_OFFSETS = {
+  rifle:  [ 0.022, 0.095, 0.092],
+  pistol: [ 0.012, 0.022, 0.012],
 };
 // Off-hand (support) IK grip points in weaponGroup-local metres:
-// pistol cups the firing grip; rifle grips forward on the forend/handguard.
+// pistol cups close underneath the firing hand/grip; rifle cradles underneath the handguard.
 const _SUPPORT_GRIP_OFFSETS = {
-  pistol: [-0.020, -0.055, -0.005],
-  rifle:  [ 0.000, -0.018,  0.220],
+  pistol: [ 0.042, -0.090, -0.012],
+  rifle:  [ 0.045, -0.075,  0.240],
 };
 function charGLBAttachWeapon(c, weaponGroup, boneRe, fwdObj) {
   if (!c || !weaponGroup) return false;
@@ -1227,7 +2005,7 @@ function charGLBAttachWeapon(c, weaponGroup, boneRe, fwdObj) {
     _wpF.set(0, 0, 1).applyQuaternion(_wpQ); _wpF.y = 0;
     if (_wpF.lengthSq() > 1e-6) {
       _wpF.normalize();
-      _wpR.crossVectors(_wpU, _wpF).normalize(); // up × fwd = weapon-hand side
+      _wpR.crossVectors(_wpF, _wpU).normalize(); // fwd × up = anatomical right (-X = RightHand)
       c.root.updateWorldMatrix(true, true);
       c.root.getWorldPosition(_wpC);
       let best = -Infinity;
