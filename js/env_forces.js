@@ -172,10 +172,10 @@ function applyShockwave(w, radius, dt) {
   // nature — shockwaves can uproot parked trees/rocks/bushes too
   for (const rec of natureRecords) {
     if (rec.dead || w.affected.has(rec) || rec.state === 'held') continue;
-    const b = rec.body;
-    if (b.type === CANNON.Body.KINEMATIC) continue;
-    if (!inBand(b.position.y)) continue;
-    const dx = b.position.x - ox, dz = b.position.z - oz;
+    if (rec._body && rec._body.type === CANNON.Body.KINEMATIC) continue;
+    const np = rec._body ? rec._body.position : rec.pos;
+    if (!inBand(np.y)) continue;
+    const dx = np.x - ox, dz = np.z - oz;
     const dist = Math.sqrt(dx * dx + dz * dz);
     if (dist > radius) continue;
     w.affected.add(rec);
@@ -184,6 +184,7 @@ function applyShockwave(w, radius, dt) {
     const dirz = dist > 0.05 ? dz / dist : 0;
     const power = (8 + 50 / (rec.mass + 8)) * fall;
     ensureNatureBody(rec);
+    const b = rec.body;
     b.type = CANNON.Body.DYNAMIC;
     b.allowSleep = true;
     rec.state = 'dynamic';
@@ -271,7 +272,7 @@ function applyShockwave(w, radius, dt) {
     if (rec.dead) continue;
     for (const block of rec.blocks) {
       if (block.state !== 'static' || w.affected.has(block)) continue;
-      const p = block.body.position;
+      const p = block.body ? block.body.position : block.pos;
       if (!inBand(p.y)) continue;
       const dx = p.x - ox, dz = p.z - oz;
       const dist = Math.sqrt(dx * dx + dz * dz);
@@ -378,17 +379,18 @@ function applyTractor(w, dt) {
   // nature — parked trees/rocks/bushes get plowed loose toward the point
   for (const rec of natureRecords) {
     if (rec.dead || rec.state === 'held') continue;
-    const b = rec.body;
-    if (b.type === CANNON.Body.KINEMATIC) continue;
-    const a = tractorAccel(w, b.position.x, b.position.y, b.position.z);
+    if (rec._body && rec._body.type === CANNON.Body.KINEMATIC) continue;
+    const np = rec._body ? rec._body.position : rec.pos;
+    const a = tractorAccel(w, np.x, np.y, np.z);
     if (!a) continue;
     if (!rec.bodyAdded) {
       ensureNatureBody(rec);
-      b.type = CANNON.Body.DYNAMIC;
-      b.allowSleep = true;
+      rec.body.type = CANNON.Body.DYNAMIC;
+      rec.body.allowSleep = true;
       rec.state = 'dynamic';
       rec.restT = 0;
     }
+    const b = rec.body;
     b.velocity.x += a.x * dt;
     b.velocity.y += a.y * dt;
     b.velocity.z += a.z * dt;
@@ -446,7 +448,7 @@ function applyTractor(w, dt) {
   for (const rec of buildingRecords) {
     if (rec.dead) continue;
     for (const block of rec.blocks) {
-      const p = block.body.position;
+      const p = block.body ? block.body.position : block.pos;
       if (block.state === 'static') {
         if (w.affected.has(block)) continue;
         const dx = w.ox - p.x, dy = w.oy - p.y, dz = w.oz - p.z;

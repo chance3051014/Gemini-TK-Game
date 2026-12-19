@@ -449,10 +449,13 @@ function makeBuildingBlock(rec, s) {
   const tag = (s.tag && typeof s.tag === 'string')
     ? s.tag
     : (s.isInterior ? 'INT_space' : 'EXT_facade');
+  const halfRy = (rec.def.ry || 0) * 0.5;
   const block = {
     rec, spec: s, mat, mass, pool: alloc.pool, slot: alloc.slot,
     state: 'static', tag,
     cx: s.x, cy: s.y, cz: s.z,
+    pos: { x: wx, y: wy, z: wz },
+    quat: { x: 0, y: Math.sin(halfRy), z: 0, w: Math.cos(halfRy) },
     hx: s.w / 2, hy: s.h / 2, hz: s.d / 2,
     minX: s.x - s.w / 2, maxX: s.x + s.w / 2,
     minY: s.y - s.h / 2, maxY: s.y + s.h / 2,
@@ -481,30 +484,16 @@ function makeBuildingBlock(rec, s) {
     else if (typeof window !== 'undefined' && window.INT_SPACES) window.INT_SPACES.push(spaceRec);
   }
 
-  const body = new CANNON.Body({ mass: 0, position: new CANNON.Vec3(wx, wy, wz) });
-  body.quaternion.setFromAxisAngle(_CY, rec.def.ry);
-  body.addShape(new CANNON.Box(new CANNON.Vec3(s.w / 2, s.h / 2, s.d / 2)));
-  // NOT added to PHYS_WORLD — the building's compound body covers this
-  // block until the building is first touched; blockPhysicsReady adds
-  // it on demand. bodyInWorld tracks that deferred add.
-  // own collision group: static blocks never pair with each other —
-  // ~3000 city blocks were generating tens of thousands of dead pairs
-  body.collisionFilterGroup = CANNON_GROUP_BUILDING;
-  body.collisionFilterMask = ~CANNON_GROUP_BUILDING;
-  body.__buildingBlock = block;
-  body.addEventListener('collide', (e) => onBuildingBlockCollide(block, e));
-  block.body = body;
   if (rec.compoundBodies.length) {
-    // compound coverage — spec coords are building-local and the
-    // sub-compound's yaw maps them to world exactly like wx/wz above.
-    // (empty once the building finished materializing — a touched tower
-    // can still be mid-generation, and its late blocks go straight in)
+    // Compound coverage — defer per-block CANNON.Body creation completely until
+    // the building is disturbed (ensureBuildingBlockBody creates it on demand).
     const cshape = new CANNON.Box(new CANNON.Vec3(s.w / 2, s.h / 2, s.d / 2));
     const owner = compoundSubBody(rec, s.x, s.y, s.z);
     owner.addShape(cshape, new CANNON.Vec3(s.x, s.y, s.z));
     block.compoundShape = cshape;
     block.compoundOwner = owner;
   } else {
+    const body = ensureBuildingBlockBody(block);
     PHYS_WORLD.addBody(body);
     block.bodyInWorld = true;
   }
@@ -537,8 +526,26 @@ function makeBuildingBlock(rec, s) {
   return block;
 }
 
+// Lazily construct a building block's individual CANNON.Body on first disturbance/grab/materialization.
+function ensureBuildingBlockBody(block) {
+  if (!block) return null;
+  if (block.body) return block.body;
+  const p = block.pos;
+  const body = new CANNON.Body({ mass: 0, position: new CANNON.Vec3(p.x, p.y, p.z) });
+  body.quaternion.setFromAxisAngle(_CY, block.rec.def.ry || 0);
+  body.addShape(new CANNON.Box(new CANNON.Vec3(block.hx, block.hy, block.hz)));
+  // own collision group: static blocks never pair with each other
+  body.collisionFilterGroup = CANNON_GROUP_BUILDING;
+  body.collisionFilterMask = ~CANNON_GROUP_BUILDING;
+  body.__buildingBlock = block;
+  body.addEventListener('collide', (e) => onBuildingBlockCollide(block, e));
+  block.body = body;
+  return body;
+}
+
 function writeBuildingBlockMatrix(block) {
-  const p = block.body.position, q = block.body.quaternion;
+  const p = block.body ? block.body.position : block.pos;
+  const q = block.body ? block.body.quaternion : block.quat;
   _ev.set(p.x, p.y, p.z);
   _bq.set(q.x, q.y, q.z, q.w);
   const fs = (block.fadeScale !== undefined && block.fadeScale > 0 && block.fadeScale < 1) ? block.fadeScale : 1.0;
@@ -561,7 +568,7 @@ function removeBuildingAABB(block) {
 // AABB from the body transform (same yaw-only math as makeBuildingBlock,
 // valid because an unmoved pin guarantees the original orientation)
 function buildingBlockRestStatic(block) {
-  const b = block.body, p = b.position;
+  const b = ensureBuildingBlockBody(block), p = b.position;
   const c = Math.abs(block.rec.cos), sn = Math.abs(block.rec.sin);
   const ex = block.hx * c + block.hz * sn;
   const ez = block.hx * sn + block.hz * c;
@@ -604,7 +611,7 @@ function updateBuildingDamageVisual(block) {
 
 function hitBuildingBlock(block, impact, fromPos) {
   if (!block || block.rec.dead || !fromPos) return;
-  const p = block.body.position;
+  const p = block.body ? block.body.position : block.pos;
   // Damage accumulates on any solid hit, even below the dislodge
   // threshold — repeated strikes crack a block until it shatters.
   if (impact > 2 && (block.state === 'static' || block.state === 'dynamic')) {
@@ -672,7 +679,10 @@ function compoundContactPoint(cb, contact) {
   // bi.position + ri = world contact point) — no quaternion needed
   const onBi = contact.bi === cb;
   const r = onBi ? contact.ri : contact.rj;
-  return { x: cb.position.x + r.x, y: cb.position.y + r.y, z: cb.position.z + r.z };
+  _cp.x = cb.position.x + r.x;
+  _cp.y = cb.position.y + r.y;
+  _cp.z = cb.position.z + r.z;
+  return _cp;
 }
 function buildingBlockAtPoint(rec, x, y, z) {
   let best = null, bestD = Infinity;
@@ -727,7 +737,8 @@ function ensureBuildingMaterialized(rec) {
 }
 function blockPhysicsReady(block) {
   if (block.bodyInWorld) return;
-  PHYS_WORLD.addBody(block.body);
+  const b = ensureBuildingBlockBody(block);
+  PHYS_WORLD.addBody(b);
   block.bodyInWorld = true;
 }
 // Shape drops are QUEUED, never applied inline: compoundDropShape runs
@@ -767,7 +778,7 @@ function activateBuildingBlock(block, dx, dy, dz, speed) {
   if (!block || block.state !== 'static' || block.rec.dead) return false;
   const collapse = speed <= 0;
   if (collapse) {
-    const p0 = block.body.position;
+    const p0 = block.body ? block.body.position : block.pos;
     const pd = typeof distToPlayer === 'function' ? distToPlayer(p0.x, p0.y, p0.z) : 0;
     const overCap = activeCollapseRubble >= BUILDING_COLLAPSE.maxActive
       || (block.rec.collapseAwake || 0) >= BUILDING_COLLAPSE.perBuilding
@@ -781,7 +792,7 @@ function activateBuildingBlock(block, dx, dy, dz, speed) {
   block.collapse = collapse;
   block.rubbleT = performance.now(); block.settleT = 0;
   removeBuildingAABB(block);
-  const b = block.body;
+  const b = ensureBuildingBlockBody(block);
   b.type = CANNON.Body.DYNAMIC;
   b.collisionFilterGroup = 1; b.collisionFilterMask = -1;
   b.mass = block.mass;
@@ -841,7 +852,7 @@ function buildingBlockFromHit(object, instanceId) {
 }
 function buildingGrab(block) {
   if (!block || block.state === 'dead') return false;
-  const b = block.body;
+  const b = ensureBuildingBlockBody(block);
   if (block.state === 'static') {
     removeBuildingAABB(block);
     block.rec.staticCount--;
@@ -1031,7 +1042,7 @@ function buildingClusterCollide(h, time) {
     for (const h2 of hits) {
       if (time - (h2.blk._heldHitT || -9) > 0.18) {
         h2.blk._heldHitT = time;
-        hitBuildingBlock(h2.blk, impact, h2.blk.body.position);
+        hitBuildingBlock(h2.blk, impact, h2.blk.body ? h2.blk.body.position : h2.blk.pos);
       }
     }
   }
@@ -1357,7 +1368,7 @@ function heldPlowCollide(h) {
   // parked nature isn't in the physics world — plow it loose toward the hold
   for (const rec of natureRecords) {
     if (rec.dead || rec.bodyAdded || rec.state === 'held') continue;
-    const np = rec.body.position;
+    const np = rec._body ? rec._body.position : rec.pos;
     const rr = (rec.radius || 1) + 1.3;
     const dx = np.x - p.x, dy = np.y - p.y, dz = np.z - p.z;
     if (dx * dx + dy * dy + dz * dz > rr * rr) continue;
@@ -1380,10 +1391,28 @@ function heldPlowCollide(h) {
 
 function rayAabbT(ox, oy, oz, dx, dy, dz, b) {
   let t0 = 0, t1 = Infinity;
-  const axes = [[ox, dx, b.minX, b.maxX], [oy, dy, b.y0, b.y1], [oz, dz, b.minZ, b.maxZ]];
-  for (const [o, d, lo, hi] of axes) {
-    if (Math.abs(d) < 1e-8) { if (o < lo || o > hi) return -1; continue; }
-    let ta = (lo - o) / d, tb = (hi - o) / d;
+  // Unrolled 3-axis slab test (zero per-call array allocations)
+  if (Math.abs(dx) < 1e-8) { if (ox < b.minX || ox > b.maxX) return -1; }
+  else {
+    let ta = (b.minX - ox) / dx, tb = (b.maxX - ox) / dx;
+    if (ta > tb) { const q = ta; ta = tb; tb = q; }
+    if (ta > t0) t0 = ta;
+    if (tb < t1) t1 = tb;
+    if (t0 > t1) return -1;
+  }
+  const by0 = b.y0 !== undefined ? b.y0 : b.minY;
+  const by1 = b.y1 !== undefined ? b.y1 : b.maxY;
+  if (Math.abs(dy) < 1e-8) { if (oy < by0 || oy > by1) return -1; }
+  else {
+    let ta = (by0 - oy) / dy, tb = (by1 - oy) / dy;
+    if (ta > tb) { const q = ta; ta = tb; tb = q; }
+    if (ta > t0) t0 = ta;
+    if (tb < t1) t1 = tb;
+    if (t0 > t1) return -1;
+  }
+  if (Math.abs(dz) < 1e-8) { if (oz < b.minZ || oz > b.maxZ) return -1; }
+  else {
+    let ta = (b.minZ - oz) / dz, tb = (b.maxZ - oz) / dz;
     if (ta > tb) { const q = ta; ta = tb; tb = q; }
     if (ta > t0) t0 = ta;
     if (tb < t1) t1 = tb;
@@ -1464,12 +1493,13 @@ function heldWorldHalfExtents(h, out) {
   out.z = Math.abs(e[2]) * l.hx + Math.abs(e[6]) * l.hy + Math.abs(e[10]) * l.hz;
   return out;
 }
+const _heldWhScratch = { x: 0, y: 0, z: 0 };
 function heldPropCollide(h) {
   const rec = h.rec, b = h.body;
   if (!rec || rec.dead || !b) return;
   const p = b.position;
   const sp = Math.sqrt(b.velocity.x * b.velocity.x + b.velocity.y * b.velocity.y + b.velocity.z * b.velocity.z);
-  const wh = { x: 0, y: 0, z: 0 };
+  const wh = _heldWhScratch;
   heldWorldHalfExtents(h, wh);
   wh.x += 0.15; wh.y += 0.15; wh.z += 0.15;
   const hx0 = p.x - wh.x, hx1 = p.x + wh.x;
@@ -1546,7 +1576,7 @@ function updateBuildingSupport(rec) {
     if (!ok) {
       activateBuildingBlock(block, 0, -0.2, 0, 0);
       if (typeof audioRubbleCollapse === 'function' && typeof player !== 'undefined' && player) {
-        const bp = block.body ? block.body.position : block;
+        const bp = block.body ? block.body.position : block.pos;
         audioRubbleCollapse(Math.hypot((bp.x || 0) - player.pos.x, (bp.z || 0) - player.pos.z));
       }
     }
@@ -1556,7 +1586,7 @@ function updateBuildingSupport(rec) {
 let _bldgFxBudget = 8;
 function breakBuildingBlock(block) {
   if (block.state === 'dead') return;
-  const p = block.body.position;
+  const p = block.body ? block.body.position : block.pos;
   if (_bldgFxBudget > 0) {
     _bldgFxBudget--;
     fxDebris(p.x, p.y, p.z, block.mat === 'rust' ? 0x7d4a33 : 0x8a8578);
@@ -1574,8 +1604,8 @@ function killBuildingBlock(block) {
   if (block.state === 'dead') return;
   const wasStatic = block.state === 'static';
   block.state = 'dead';
-  if (block.body && block.body.position && typeof wakeNearbyDynamicBodies === 'function') {
-    const bp = block.body.position;
+  const bp = block.body ? block.body.position : block.pos;
+  if (bp && typeof wakeNearbyDynamicBodies === 'function') {
     wakeNearbyDynamicBodies(bp.x, bp.y, bp.z, Math.max(block.hx, block.hy, block.hz) * 2.5 + 3.2, block.body);
   }
   if (typeof occupationBlockDestroyed === 'function') occupationBlockDestroyed(block);

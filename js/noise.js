@@ -67,9 +67,10 @@ function falloff(d, r) { return 1 - ss(0, r, d); } // 1 at d=0 → 0 at d=r
 //     and distant horizon ridges (bounded slope, zero walls/cliffs).
 function baseHeight(x, z) {
   if (typeof WORLD_MASTER_PLAN === 'undefined' || !WORLD_MASTER_PLAN) return 0;
+  const carve = (typeof southRiverCarve === 'function') ? southRiverCarve(x, z) : 0;
   const r = Math.hypot(x, z);
   const rInner = (typeof URBAN_PLAN_BOUNDS !== 'undefined' && URBAN_PLAN_BOUNDS.plateauRadius) || 310;
-  if (r <= rInner) return 0;
+  if (r <= rInner) return carve;
   const rOuter = (typeof URBAN_PLAN_BOUNDS !== 'undefined' && URBAN_PLAN_BOUNDS.transitionRadius) || 680;
   const blend = ss(rInner, rOuter, r);
   const farBlend = ss(rOuter * 0.85, 1450, r);
@@ -79,7 +80,7 @@ function baseHeight(x, z) {
   const raw = Math.max(0, rolling + micro) + ridges * farBlend;
   // Cap maximum upslope outward from the urban plateau to keep horizon open and natural
   const maxRise = (r - rInner) * 0.14;
-  return Math.min(maxRise, raw * blend);
+  return Math.min(maxRise, raw * blend) + carve;
 }
 
 // Precompute flatten targets — POIs sit on guaranteed dry, buildable ground

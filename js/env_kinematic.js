@@ -28,7 +28,8 @@ function rebuildNatureGrid(dt) {
   _natureGrid = new Map();
   for (const rec of natureRecords) {
     if (rec.dead || rec.bodyAdded) continue; // only parked records
-    const p = rec.body.position;
+    const p = rec._body ? rec._body.position : (rec.pos || (rec.body && rec.body.position));
+    if (!p) continue;
     let r, y0, y1;
     if (rec.kind === 'tree' && rec.state === 'standing') {
       const gy = p.y - 1.6 * rec.scale;

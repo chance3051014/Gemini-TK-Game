@@ -773,32 +773,26 @@ function makeNatureRecord(kind, chunkKey, x, z, s, rot, hue, detailOrOpts) {
     if (slots.main < 0) return null;
   }
 
-  // Build physical body (1 single compound collider per tree; centered Box for rock/bush)
-  let body;
-  if (kind === 'tree') {
-    body = buildTreeCompoundBody(x, posY, z, s, rot);
+  // Store lightweight rest transform; defer CANNON.Body + shape creation until
+  // disturbed/grabbed (ensureNatureBody creates the body lazily on demand).
+  let qx = 0, qy = 0, qz = 0, qw = 1;
+  if (kind === 'rock') {
+    _eq.setFromEuler(_ee.set(rot, rot * 1.7, rot * 0.6));
+    qx = _eq.x; qy = _eq.y; qz = _eq.z; qw = _eq.w;
   } else {
-    body = new CANNON.Body({ mass, position: new CANNON.Vec3(x, posY, z) });
-    if (kind === 'rock') {
-      body.addShape(new CANNON.Box(new CANNON.Vec3(0.75 * s, 0.55 * s, 0.75 * s)));
-    } else {
-      body.addShape(new CANNON.Box(new CANNON.Vec3(0.62 * s, 0.44 * s, 0.62 * s)));
-    }
-    body.updateMassProperties();
-    body.type = CANNON.Body.STATIC;
-    body.allowSleep = true;
-    if (typeof applyDynamicBodyDefaults === 'function') applyDynamicBodyDefaults(body);
-    if (kind === 'rock') {
-      _eq.setFromEuler(_ee.set(rot, rot * 1.7, rot * 0.6));
-      body.quaternion.set(_eq.x, _eq.y, _eq.z, _eq.w);
-    } else {
-      body.quaternion.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), rot);
-    }
+    const half = rot * 0.5;
+    qy = Math.sin(half); qw = Math.cos(half);
   }
 
   const rec = {
     id: ++natureSeq,
-    kind, chunkKey, body, slots,
+    kind, chunkKey,
+    _body: null,
+    get body() { return this._body || _createNatureBody(this); },
+    set body(v) { this._body = v; },
+    pos: { x, y: posY, z },
+    quat: { x: qx, y: qy, z: qz, w: qw },
+    slots,
     scale: s, hue, rot,
     mass, radius, clearance, targetRadius, breakImpact, hitR, hitHH,
     canopyOffY, canopyR,
@@ -808,7 +802,7 @@ function makeNatureRecord(kind, chunkKey, x, z, s, rot, hue, detailOrOpts) {
     archetype: treeStyle ? treeStyle.archetype : null,
     state: 'standing',       // standing | held | dynamic | resting | fallen | dead
     restT: 0,
-    bodyAdded: false,         // bodies join PHYS_WORLD only when disturbed
+    bodyAdded: false,         // bodies created & join PHYS_WORLD only when disturbed
     dead: false,
   };
 
@@ -821,8 +815,6 @@ function makeNatureRecord(kind, chunkKey, x, z, s, rot, hue, detailOrOpts) {
   } else {
     naturePools[kind === 'rock' ? 'rock' : 'bush'].slots[slots.main] = rec;
   }
-
-  body.addEventListener('collide', (e) => onNatureCollide(rec, e));
 
   natureRecords.push(rec);
   writeNatureMatrix(rec);
@@ -837,7 +829,7 @@ function natureConceal(x, z) {
   let score = 0;
   for (const rec of natureRecords) {
     if (rec.dead || rec.kind === 'rock' || rec.state !== 'standing') continue;
-    const bp = rec.body.position;
+    const bp = rec._body ? rec._body.position : rec.pos;
     const dx = bp.x - x, dz = bp.z - z;
     const d2 = dx * dx + dz * dz;
     if (d2 > 196) continue; // 14 m
@@ -865,19 +857,46 @@ function hideNatureSlots(rec) {
 
 function removeNatureBody(rec) {
   _activeNature.delete(rec);
-  if (rec.bodyAdded) {
-    PHYS_WORLD.removeBody(rec.body);
+  if (rec.bodyAdded && rec._body) {
+    PHYS_WORLD.removeBody(rec._body);
     rec.bodyAdded = false;
   }
 }
 
+function _createNatureBody(rec) {
+  if (rec._body) return rec._body;
+  let body;
+  const p = rec.pos, q = rec.quat, s = rec.scale;
+  if (rec.kind === 'tree') {
+    body = buildTreeCompoundBody(p.x, p.y, p.z, s, rec.rot);
+    body.quaternion.set(q.x, q.y, q.z, q.w);
+  } else {
+    body = new CANNON.Body({ mass: rec.mass, position: new CANNON.Vec3(p.x, p.y, p.z) });
+    if (rec.kind === 'rock') {
+      body.addShape(new CANNON.Box(new CANNON.Vec3(0.75 * s, 0.55 * s, 0.75 * s)));
+    } else {
+      body.addShape(new CANNON.Box(new CANNON.Vec3(0.62 * s, 0.44 * s, 0.62 * s)));
+    }
+    body.updateMassProperties();
+    body.type = CANNON.Body.STATIC;
+    body.allowSleep = true;
+    if (typeof applyDynamicBodyDefaults === 'function') applyDynamicBodyDefaults(body);
+    body.quaternion.set(q.x, q.y, q.z, q.w);
+  }
+  body.addEventListener('collide', (e) => onNatureCollide(rec, e));
+  rec._body = body;
+  return body;
+}
+
 function ensureNatureBody(rec) {
+  const b = rec._body || _createNatureBody(rec);
   if (!rec.bodyAdded) {
-    PHYS_WORLD.addBody(rec.body);
+    PHYS_WORLD.addBody(b);
     rec.bodyAdded = true;
   }
   _activeNature.add(rec);
-  rec.body.wakeUp();
+  b.wakeUp();
+  return b;
 }
 
 function removeNatureRecord(rec, fx) {
@@ -895,7 +914,7 @@ function removeNatureRecord(rec, fx) {
     if (!list.length) natureByChunk.delete(rec.chunkKey);
   }
   if (fx) {
-    const p = rec.body.position;
+    const p = rec._body ? rec._body.position : rec.pos;
     fxDebris(p.x, p.y, p.z, rec.kind === 'tree' ? 0x6b4a2c : rec.kind === 'rock' ? 0x7a7f88 : 0x3a6b2c);
     audioBreak();
   }
@@ -905,7 +924,8 @@ function removeNatureRecord(rec, fx) {
 // decoupled visual matrix writer (reads body transform -> writes meshes)
 // ============================================================
 function writeNatureMatrix(rec) {
-  const p = rec.body.position, q = rec.body.quaternion;
+  const p = rec._body ? rec._body.position : rec.pos;
+  const q = rec._body ? rec._body.quaternion : rec.quat;
   if (rec.kind !== 'tree') {
     const poolName = rec.kind === 'rock' ? 'rock' : 'bush';
     _em.compose(_ev.set(p.x, p.y, p.z), _eq.set(q.x, q.y, q.z, q.w),
@@ -1159,6 +1179,8 @@ function natureRelease(rec, speed) {
     b.velocity.set(0, 0, 0);
     b.angularVelocity.set(0, 0, 0);
     b.type = CANNON.Body.STATIC;
+    rec.pos.x = b.position.x; rec.pos.y = b.position.y; rec.pos.z = b.position.z;
+    rec.quat.x = b.quaternion.x; rec.quat.y = b.quaternion.y; rec.quat.z = b.quaternion.z; rec.quat.w = b.quaternion.w;
     removeNatureBody(rec);
     rec.state = 'standing';
     rec.restT = 0;
@@ -1169,6 +1191,8 @@ function natureRelease(rec, speed) {
     b.velocity.set(0, 0, 0);
     b.angularVelocity.set(0, 0, 0);
     b.type = CANNON.Body.STATIC;
+    rec.pos.x = b.position.x; rec.pos.y = b.position.y; rec.pos.z = b.position.z;
+    rec.quat.x = b.quaternion.x; rec.quat.y = b.quaternion.y; rec.quat.z = b.quaternion.z; rec.quat.w = b.quaternion.w;
     removeNatureBody(rec);
     rec.state = rec.kind === 'tree' ? 'fallen' : 'resting';
     rec.restT = 0;
@@ -1357,6 +1381,8 @@ function parkNature(rec) {
   } else {
     rec.state = 'resting';
   }
+  rec.pos.x = b.position.x; rec.pos.y = b.position.y; rec.pos.z = b.position.z;
+  rec.quat.x = b.quaternion.x; rec.quat.y = b.quaternion.y; rec.quat.z = b.quaternion.z; rec.quat.w = b.quaternion.w;
   writeNatureMatrix(rec);
 }
 
@@ -1365,7 +1391,7 @@ function natureColliders(px, pz, y0, y1) {
   const pr = PLAYER_RADIUS * 0.6;
   for (const rec of natureRecords) {
     if (rec.dead) continue;
-    const p = rec.body.position;
+    const p = rec._body ? rec._body.position : rec.pos;
     let r, cy0, cy1;
     if (rec.kind === 'tree' && rec.state === 'standing') {
       const gy = p.y - TREE_PHYSICS_SPEC.trunkHalfH * rec.scale;
@@ -1407,13 +1433,13 @@ function natureRaycast(origin, dir, maxDist) {
   const offer = (rec, dist) => {
     if (best && dist >= best.dist) return;
     best = {
-      kind: 'nature', rec, dist, body: rec.body,
+      kind: 'nature', rec, dist, body: rec._body,
       point: new THREE.Vector3(origin.x + dir.x * dist, origin.y + dir.y * dist, origin.z + dir.z * dist),
     };
   };
   for (const rec of natureRecords) {
     if (rec.dead) continue;
-    const p = rec.body.position;
+    const p = rec._body ? rec._body.position : rec.pos;
     if (rec.kind === 'tree' && rec.state === 'standing') {
       // 1) Trunk vertical capsule (matches Shape 0)
       const r = rec.hitR, y0 = p.y - rec.hitHH, y1 = p.y + rec.hitHH;
@@ -1459,7 +1485,7 @@ function natureRaycast(origin, dir, maxDist) {
         origin.x, origin.y, origin.z, dir.x, dir.y, dir.z,
         p.x, p.y, p.z, rec.targetRadius, maxDist
       );
-      const q = rec.body.quaternion;
+      const q = rec._body ? rec._body.quaternion : rec.quat;
       _ev2.set(0, rec.canopyOffY, 0).applyQuaternion(_eq.set(q.x, q.y, q.z, q.w));
       const ch = _rayHitSphere(
         origin.x, origin.y, origin.z, dir.x, dir.y, dir.z,

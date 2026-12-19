@@ -14,6 +14,7 @@ function init() {
   if (typeof purgeAllWorldMeshes === 'function') purgeAllWorldMeshes();
   if (typeof MASTER_PLANNER !== 'undefined') MASTER_PLANNER.evaluateGlobalPlan({ force: true });
   if (typeof buildMasterPlanCity === 'function') buildMasterPlanCity();
+  if (typeof initSouthRiver === 'function') initSouthRiver();
   initLighting();
   initEnvironment();
   if (typeof initEnemies === 'function') initEnemies();
@@ -619,6 +620,7 @@ function loop() {
   if (typeof pumpBuildingQueue === 'function') pumpBuildingQueue();
   // intro cutscene runs even before uiStarted resolves its first frames —
   // it owns the camera until it hands control back
+  if (!timePaused && typeof updateSouthRiver === 'function') updateSouthRiver(dt, time);
   if (!timePaused && typeof updateIntro === 'function') updateIntro(dt, time);
   profMark('queue');
   flushInstanceUpdates();
@@ -653,6 +655,7 @@ function resetWorld() {
   if (typeof purgeAllWorldMeshes === 'function') purgeAllWorldMeshes();
   if (typeof MASTER_PLANNER !== 'undefined') MASTER_PLANNER.evaluateGlobalPlan({ force: true });
   if (typeof buildMasterPlanCity === 'function') buildMasterPlanCity();
+  if (typeof initSouthRiver === 'function') initSouthRiver();
   if (typeof resetEnemies === 'function') resetEnemies();
   if (typeof resetEnforcerVehicles === 'function') resetEnforcerVehicles();
   if (typeof sentryStandDown === 'function') sentryStandDown();

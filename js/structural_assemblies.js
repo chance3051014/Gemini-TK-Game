@@ -347,11 +347,15 @@
     const bQuat = new THREE.Quaternion().setFromAxisAngle(_up, b.ry || 0);
 
     // Helper to create one modular rigid-body component descriptor
+    const _planPos = new THREE.Vector3();
+    const _planQuat = new THREE.Quaternion();
+    const _planYawQ = new THREE.Quaternion();
     const addComp = (opts) => {
-      const worldPos = _localToWorld(b, gy, opts.lx, opts.ly, opts.lz, new THREE.Vector3());
-      const compQuat = bQuat.clone();
+      _localToWorld(b, gy, opts.lx, opts.ly, opts.lz, _planPos);
+      _planQuat.copy(bQuat);
       if (opts.localYaw) {
-        compQuat.multiply(new THREE.Quaternion().setFromAxisAngle(_up, opts.localYaw));
+        _planYawQ.setFromAxisAngle(_up, opts.localYaw);
+        _planQuat.multiply(_planYawQ);
       }
       const comp = {
         id: 'SC_' + (_compSeq++),
@@ -365,12 +369,12 @@
         localYaw: opts.localYaw || 0,
         dims: { x: opts.dx, y: opts.dy, z: opts.dz },
         halfExtents: { x: opts.dx * 0.5, y: opts.dy * 0.5, z: opts.dz * 0.5 },
-        initPos: worldPos.clone(),
-        initQuat: compQuat.clone(),
-        pos: worldPos.clone(),
-        quat: compQuat.clone(),
-        _lastValidPos: worldPos.clone(),
-        _lastValidQuat: compQuat.clone(),
+        initPos: _planPos.clone(),
+        initQuat: _planQuat.clone(),
+        pos: _planPos.clone(),
+        quat: _planQuat.clone(),
+        _lastValidPos: _planPos.clone(),
+        _lastValidQuat: _planQuat.clone(),
         _lastValidDims: { x: opts.dx, y: opts.dy, z: opts.dz },
         colorHex: opts.colorHex,
         shade: opts.shade !== undefined ? opts.shade : 1.0,

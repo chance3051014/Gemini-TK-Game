@@ -733,13 +733,10 @@ function charGLBSpawn(key, height, opts) {
 
 let _soldierWalkClip = null;
 function charWalkOverride(key, root) {
-  if (key !== 'rogue_hooded') return null; // same Grab3D rig as the soldiers
-  const sg = _gltfCache.get(CHAR_GLB.soldier_camo);
-  if (!sg) return null; // soldier still parsing — later spawns pick it up
-  if (!_soldierWalkClip) {
-    _soldierWalkClip = (sg.animations || []).find(c => /^walk$/i.test(c.name)) || null;
-  }
-  return _soldierWalkClip;
+  // Disabled: borrowing soldier_camo's walk clip copies absolute .position tracks
+  // from a taller skeleton onto rogue_hooded (stretching neck.y from 7.66 to 11.64, 1.52x).
+  // rogue_hooded ships its own native baked walk clip with matching proportions.
+  return null;
 }
 
 // Preferred clip names per state — first match wins, then prefix match so

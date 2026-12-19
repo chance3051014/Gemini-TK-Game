@@ -74,7 +74,7 @@ const URBAN_PLAN_BOUNDS = {
   transitionRadius: 680,   // smooth transition apron into continuous foothills
 };
 const CLEARINGS = [];
-const SPAWN = { x: 0, z: 24 }; // Central Civic Spine crossroads beside the Central Civic Plaza
+const SPAWN = { x: 0, z: 210 }; // Central Civic Spine south threshold (north of river bridge)
 
 // ---- Settlement (populated cleanly by MASTER_PLANNER Stage 2) ----
 const SETTLEMENT = {

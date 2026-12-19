@@ -29,7 +29,7 @@
 
   function _maxAniso() {
     if (typeof renderer !== 'undefined' && renderer && renderer.capabilities && renderer.capabilities.getMaxAnisotropy) {
-      return Math.min(8, renderer.capabilities.getMaxAnisotropy() || 4);
+      return Math.min(4, renderer.capabilities.getMaxAnisotropy() || 4);
     }
     return 4;
   }
@@ -63,6 +63,55 @@
     return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
   }
 
+  // Fast deterministic integer pixel hash [0..255] for crisp ImageData micro-grit
+  function _pixNoise(x, y, seed) {
+    let h = (Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) + Math.imul(seed | 0, 1442695041)) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 24) & 255;
+  }
+
+  // Apply fast tileable ImageData pixel micro-grit directly onto a canvas (zero string allocs)
+  function _applyPixelGrit(ctx, sz, amp, seed, mode) {
+    if (!ctx || !ctx.getImageData || !ctx.putImageData) return;
+    let img;
+    try { img = ctx.getImageData(0, 0, sz, sz); } catch (_) { return; }
+    const d = img.data;
+    if (!d || d.length < sz * sz * 4) return;
+    const half = amp * 0.5;
+    for (let y = 0; y < sz; y++) {
+      const row = y * sz;
+      const y2 = y >> 1;
+      for (let x = 0; x < sz; x++) {
+        const n1 = _pixNoise(x, y, seed);
+        const n2 = _pixNoise(x >> 1, y2, seed + 17);
+        let delta;
+        if (mode === 'broom') {
+          // Subtle horizontal broom-finish concrete grain + fine sand speckle
+          const streak = _pixNoise(x >> 3, y, seed + 41);
+          delta = ((n1 * 0.45 + n2 * 0.25 + streak * 0.30) / 255 - 0.5) * amp;
+        } else if (mode === 'aggregate') {
+          // Crisp mineral aggregate with occasional bright quartz / dark bitumen flecks
+          const speck = (n1 > 242) ? 14 : (n1 < 12 ? -10 : 0);
+          delta = ((n1 * 0.62 + n2 * 0.38) / 255) * amp - half + speck;
+        } else if (mode === 'brushed') {
+          // Brushed steel horizontal grain + subtle oxidation micro-pitting
+          const brush = _pixNoise(x >> 4, y, seed + 29);
+          delta = ((brush * 0.65 + n1 * 0.35) / 255 - 0.5) * amp;
+        } else {
+          delta = ((n1 * 0.65 + n2 * 0.35) / 255) * amp - half;
+        }
+        const i = (row + x) * 4;
+        const r = d[i] + delta;
+        const g = d[i + 1] + delta;
+        const b = d[i + 2] + delta;
+        d[i]     = r < 0 ? 0 : (r > 255 ? 255 : r);
+        d[i + 1] = g < 0 ? 0 : (g > 255 ? 255 : g);
+        d[i + 2] = b < 0 ? 0 : (b > 255 ? 255 : b);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
   // Multi-point footprint terrain sampling so no building, pad, or fixture ever floats
   function _sampleFootprintElevation(cx, cz, hx, hz, yaw) {
     if (typeof heightAt !== 'function') return { center: 0, min: 0, max: 0 };
@@ -83,65 +132,96 @@
     return { center, min: minY, max: maxY };
   }
 
-  // ---------- Linear Procedural Roughness / Micro-Surface Maps ----------
-  // Eliminates uniform plastic sheen on concrete, masonry, and oxidized steel
+  // ---------- 512px Linear Procedural Roughness / Micro-Surface Maps ----------
+  // Eliminates uniform plastic sheen on roads, concrete, masonry, and oxidized steel
   function getMPRoughnessMap(kind) {
     if (_mpDataTexCache[kind]) return _mpDataTexCache[kind];
-    const sz = 256;
+    const sz = 512;
     const canvas = document.createElement('canvas');
     canvas.width = sz;
     canvas.height = sz;
     const ctx = canvas.getContext('2d');
+    const img = ctx.createImageData(sz, sz);
+    const d = img.data;
 
-    if (kind === 'masonryRough') {
-      // High matte roughness (0.86..1.00 = 220..255) with rougher mortar & soot streaks
-      ctx.fillStyle = 'rgb(236,236,236)';
-      ctx.fillRect(0, 0, sz, sz);
-      for (let i = 0; i < 4600; i++) {
-        const x = (i * 89) % sz;
-        const y = ((i * 173) + Math.floor(i / sz) * 31) % sz;
-        const v = 216 + ((i * 23) % 40);
-        ctx.fillStyle = `rgb(${v},${v},${v})`;
-        ctx.fillRect(x, y, 2, 2);
+    if (kind === 'asphaltRough') {
+      // Matte aggregate (0.86..0.99 = 220..253) with subtly smoother tire wear tracks (0.76..0.85)
+      for (let y = 0; y < sz; y++) {
+        const row = y * sz;
+        for (let x = 0; x < sz; x++) {
+          const u = x / sz;
+          const t1 = Math.abs(u - 0.235);
+          const t2 = Math.abs(u - 0.765);
+          const tire = Math.max(0, 1 - Math.min(t1, t2) / 0.085);
+          const n1 = _pixNoise(x, y, 71);
+          const n2 = _pixNoise(x >> 1, y >> 1, 79);
+          const base = 236 - tire * 26 + ((n1 * 0.65 + n2 * 0.35) / 255 - 0.5) * 34;
+          const v = base < 186 ? 186 : (base > 254 ? 254 : base);
+          const i = (row + x) * 4;
+          d[i] = d[i + 1] = d[i + 2] = v;
+          d[i + 3] = 255;
+        }
       }
-      // Subtle weathered damp/soot matte streaks
-      for (let s = 0; s < 16; s++) {
+      ctx.putImageData(img, 0, 0);
+      // Slightly shinier sealed tar crack lines
+      ctx.strokeStyle = 'rgba(176,176,176,0.55)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(32, 80); ctx.lineTo(136, 184); ctx.lineTo(108, 310); ctx.lineTo(208, 420);
+      ctx.stroke();
+    } else if (kind === 'masonryRough') {
+      // High matte roughness (0.84..1.00 = 214..255) with crisp grit & rougher mortar/soot streaks
+      for (let y = 0; y < sz; y++) {
+        const row = y * sz;
+        for (let x = 0; x < sz; x++) {
+          const n1 = _pixNoise(x, y, 13);
+          const n2 = _pixNoise(x >> 1, y >> 1, 29);
+          const v = 216 + ((n1 * 0.6 + n2 * 0.4) / 255) * 39;
+          const i = (row + x) * 4;
+          d[i] = d[i + 1] = d[i + 2] = v;
+          d[i + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      for (let s = 0; s < 20; s++) {
         const sx = Math.floor(_hash(s * 67 + 3) * sz);
-        const sw = 6 + Math.floor(_hash(s * 29 + 7) * 18);
-        ctx.fillStyle = 'rgba(252,252,252,0.45)';
+        const sw = 10 + Math.floor(_hash(s * 29 + 7) * 28);
+        ctx.fillStyle = 'rgba(252,252,252,0.42)';
         ctx.fillRect(sx, 0, sw, sz);
       }
     } else if (kind === 'steelRough') {
-      // Oxidized architectural steel: brushed dull metal (0.54..0.86 = 138..220) + rough rust pits
-      ctx.fillStyle = 'rgb(168,168,168)';
-      ctx.fillRect(0, 0, sz, sz);
-      for (let y = 0; y < sz; y += 2) {
-        const v = 148 + Math.floor(_hash(y * 37 + 11) * 32);
-        ctx.fillStyle = `rgb(${v},${v},${v})`;
-        ctx.fillRect(0, y, sz, 2);
+      // Oxidized architectural steel: brushed dull metal (0.54..0.86) + rough rust pits
+      for (let y = 0; y < sz; y++) {
+        const row = y * sz;
+        const lineNoise = _pixNoise(7, y, 37);
+        for (let x = 0; x < sz; x++) {
+          const n1 = _pixNoise(x, y, 43);
+          const rust = _pixNoise(x >> 2, y >> 2, 53) > 208 ? 46 : 0;
+          const val = 148 + (lineNoise / 255) * 28 + (n1 / 255) * 20 + rust;
+          const v = val > 250 ? 250 : val;
+          const i = (row + x) * 4;
+          d[i] = d[i + 1] = d[i + 2] = v;
+          d[i + 3] = 255;
+        }
       }
-      // Rough matte oxidation/rust spots
-      for (let i = 0; i < 1800; i++) {
-        const x = (i * 71) % sz;
-        const y = (i * 139) % sz;
-        const v = 195 + ((i * 19) % 52);
-        ctx.fillStyle = `rgb(${v},${v},${v})`;
-        ctx.fillRect(x, y, 3, 2);
-      }
+      ctx.putImageData(img, 0, 0);
     } else {
-      // Concrete formwork roughness: matte pitted aggregate (0.88..1.00)
-      ctx.fillStyle = 'rgb(240,240,240)';
-      ctx.fillRect(0, 0, sz, sz);
-      for (let i = 0; i < 4200; i++) {
-        const x = (i * 79) % sz;
-        const y = ((i * 157) + Math.floor(i / sz) * 29) % sz;
-        const v = 222 + ((i * 17) % 34);
-        ctx.fillStyle = `rgb(${v},${v},${v})`;
-        ctx.fillRect(x, y, 2, 2);
+      // Concrete formwork & sidewalk roughness: matte pitted aggregate (0.85..1.00)
+      for (let y = 0; y < sz; y++) {
+        const row = y * sz;
+        for (let x = 0; x < sz; x++) {
+          const n1 = _pixNoise(x, y, 61);
+          const n2 = _pixNoise(x >> 1, y >> 1, 67);
+          const v = 220 + ((n1 * 0.62 + n2 * 0.38) / 255) * 35;
+          const i = (row + x) * 4;
+          d[i] = d[i + 1] = d[i + 2] = v;
+          d[i + 3] = 255;
+        }
       }
+      ctx.putImageData(img, 0, 0);
       ctx.strokeStyle = 'rgb(252,252,252)';
-      ctx.lineWidth = 2;
-      for (let y = 0; y < sz; y += 64) {
+      ctx.lineWidth = 3;
+      for (let y = 0; y < sz; y += 128) {
         ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(sz, y); ctx.stroke();
       }
     }
@@ -152,71 +232,112 @@
     return tex;
   }
 
-  // ---------- 512px Gritty Weathered Procedural PBR Canvas Textures ----------
+  // ---------- High-Res 512px / 1024px Gritty Weathered Procedural PBR Textures ----------
   function getMPTexture(kind) {
     if (_mpTexCache[kind]) return _mpTexCache[kind];
-    const isHiRes = (
+    const isHero1024 = (
+      kind === 'asphalt' ||
+      kind === 'sidewalk' ||
       kind === 'weatheredBrick' ||
       kind === 'weatheredLimestone' ||
-      kind === 'weatheredConcrete' ||
-      kind === 'urbanGlazing'
+      kind === 'weatheredConcrete'
     );
-    const sz = isHiRes ? 512 : 256;
+    const sz = isHero1024 ? 1024 : 512;
+    const sc = sz / 256; // scale factor relative to original 256px reference coords
     const canvas = document.createElement('canvas');
     canvas.width = sz;
     canvas.height = sz;
     const ctx = canvas.getContext('2d');
 
     if (kind === 'asphalt') {
+      // Exact base color #292d31 preserved for seamless z = 210 city-to-bridge match
       ctx.fillStyle = '#292d31';
       ctx.fillRect(0, 0, sz, sz);
-      for (let i = 0; i < 4800; i++) {
-        const x = (i * 73) % sz;
-        const y = ((i * 151) + Math.floor(i / sz) * 37) % sz;
-        const v = 32 + ((i * 29) % 28);
-        ctx.fillStyle = `rgb(${v},${v + 1},${v + 3})`;
-        ctx.fillRect(x, y, 2, 2);
+      // Subtle weathered patch tonal variation (neutral average)
+      for (let p = 0; p < 18; p++) {
+        const px = _hash(p * 41 + 3) * sz;
+        const py = _hash(p * 83 + 11) * sz;
+        const pr = (18 + _hash(p * 19 + 5) * 34) * sc;
+        ctx.fillStyle = (p & 1) ? 'rgba(54,59,64,0.10)' : 'rgba(22,25,28,0.10)';
+        ctx.beginPath(); ctx.arc(px, py, pr, 0, Math.PI * 2); ctx.fill();
       }
-      ctx.fillStyle = 'rgba(18,20,22,0.22)';
-      ctx.fillRect(42, 0, 36, sz);
-      ctx.fillRect(178, 0, 36, sz);
-      ctx.strokeStyle = 'rgba(14,15,16,0.45)';
+      // Subtle twin tire wear tracks matching original bands
+      ctx.fillStyle = 'rgba(18,20,22,0.20)';
+      ctx.fillRect(42 * sc, 0, 36 * sc, sz);
+      ctx.fillRect(178 * sc, 0, 36 * sc, sz);
+      // High-frequency crisp mineral aggregate grit via fast ImageData
+      _applyPixelGrit(ctx, sz, 24, 101, 'aggregate');
+      // Fine branching tar cracks (sharp at 1024px)
+      ctx.strokeStyle = 'rgba(13,14,16,0.52)';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(16 * sc, 40 * sc); ctx.lineTo(44 * sc, 68 * sc); ctx.lineTo(68 * sc, 92 * sc);
+      ctx.lineTo(60 * sc, 126 * sc); ctx.lineTo(54 * sc, 155 * sc); ctx.lineTo(82 * sc, 184 * sc); ctx.lineTo(104 * sc, 210 * sc);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(15,16,18,0.34)';
       ctx.lineWidth = 1.2;
       ctx.beginPath();
-      ctx.moveTo(16, 40); ctx.lineTo(68, 92); ctx.lineTo(54, 155); ctx.lineTo(104, 210);
+      ctx.moveTo(68 * sc, 92 * sc); ctx.lineTo(96 * sc, 106 * sc); ctx.lineTo(118 * sc, 118 * sc);
+      ctx.moveTo(192 * sc, 18 * sc); ctx.lineTo(176 * sc, 64 * sc); ctx.lineTo(186 * sc, 112 * sc);
       ctx.stroke();
     } else if (kind === 'sidewalk') {
+      // Exact base color #898c8d preserved for seamless z = 210 city-to-bridge match
       ctx.fillStyle = '#898c8d';
       ctx.fillRect(0, 0, sz, sz);
-      for (let i = 0; i < 2800; i++) {
-        const x = (i * 59) % sz;
-        const y = (i * 137) % sz;
-        const v = 120 + ((i * 19) % 28);
-        ctx.fillStyle = `rgb(${v},${v},${v - 2})`;
-        ctx.fillRect(x, y, 2, 2);
+      // Subtle per-slab tonal variation (centered around #898c8d)
+      const step = 64 * sc;
+      for (let gx = 0; gx < 4; gx++) {
+        for (let gy = 0; gy < 4; gy++) {
+          const delta = Math.round((_hash(gx * 29 + gy * 53 + 7) - 0.5) * 10);
+          const r = 137 + delta, g = 140 + delta, b = 141 + delta;
+          ctx.fillStyle = `rgb(${r},${g},${b})`;
+          ctx.fillRect(gx * step, gy * step, step, step);
+        }
       }
-      ctx.fillStyle = 'rgba(40,42,40,0.14)';
-      ctx.fillRect(0, 0, sz, 22);
-      ctx.fillRect(0, sz - 24, sz, 24);
-      ctx.strokeStyle = 'rgba(42,46,48,0.52)';
-      ctx.lineWidth = 2;
-      for (let k = 0; k < sz; k += 64) {
+      // Subtle curb-edge / gutter shadow bands matching original proportions
+      ctx.fillStyle = 'rgba(40,42,40,0.13)';
+      ctx.fillRect(0, 0, sz, 22 * sc);
+      ctx.fillRect(0, sz - 24 * sc, sz, 24 * sc);
+      // Crisp broom-finish concrete grain via fast ImageData
+      _applyPixelGrit(ctx, sz, 20, 203, 'broom');
+      // Crisp slab expansion joints + micro-bevel highlight
+      for (let k = 0; k < sz; k += step) {
+        ctx.fillStyle = 'rgba(182,186,186,0.22)';
+        ctx.fillRect(0, k + 2.5, sz, 2.0);
+        ctx.fillRect(k + 2.5, 0, 2.0, sz);
+        ctx.strokeStyle = 'rgba(42,46,48,0.56)';
+        ctx.lineWidth = 3.2;
         ctx.beginPath(); ctx.moveTo(0, k); ctx.lineTo(sz, k); ctx.stroke();
         ctx.beginPath(); ctx.moveTo(k, 0); ctx.lineTo(k, sz); ctx.stroke();
       }
+      // Subtle weathered hairline fracture inside one slab
+      ctx.strokeStyle = 'rgba(46,49,51,0.34)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(step * 1.15, step * 2.0);
+      ctx.lineTo(step * 1.38, step * 2.34);
+      ctx.lineTo(step * 1.52, step * 2.68);
+      ctx.lineTo(step * 1.72, step * 2.98);
+      ctx.stroke();
     } else if (kind === 'plaza') {
       ctx.fillStyle = '#828483';
       ctx.fillRect(0, 0, sz, sz);
+      const cell = sz / 4;
       for (let gx = 0; gx < 4; gx++) {
         for (let gy = 0; gy < 4; gy++) {
           const shade = 118 + ((gx * 7 + gy * 11) % 18);
           ctx.fillStyle = `rgb(${shade},${shade - 1},${shade - 4})`;
-          ctx.fillRect(gx * 64 + 2, gy * 64 + 2, 60, 60);
+          ctx.fillRect(gx * cell + 3, gy * cell + 3, cell - 6, cell - 6);
+          // Crisp chamfered paver highlight on top/left inner edge
+          ctx.fillStyle = 'rgba(218,220,218,0.16)';
+          ctx.fillRect(gx * cell + 3, gy * cell + 3, cell - 6, 3);
+          ctx.fillRect(gx * cell + 3, gy * cell + 3, 3, cell - 6);
         }
       }
-      ctx.strokeStyle = 'rgba(46,48,50,0.55)';
-      ctx.lineWidth = 2;
-      for (let k = 0; k <= sz; k += 64) {
+      _applyPixelGrit(ctx, sz, 20, 307, 'aggregate');
+      ctx.strokeStyle = 'rgba(44,46,48,0.60)';
+      ctx.lineWidth = 3.5;
+      for (let k = 0; k <= sz; k += cell) {
         ctx.beginPath(); ctx.moveTo(0, k); ctx.lineTo(sz, k); ctx.stroke();
         ctx.beginPath(); ctx.moveTo(k, 0); ctx.lineTo(k, sz); ctx.stroke();
       }
@@ -235,30 +356,32 @@
           const rCol = Math.round(144 + h * 42 - (h2 > 0.84 ? 32 : 0));
           const gCol = Math.round(116 + h * 32 - (h2 > 0.84 ? 26 : 0));
           const bCol = Math.round(102 + h * 24 - (h2 > 0.84 ? 22 : 0));
+          const bx = c * bw + offset + 3.0;
+          const by = r * bh + 2.8;
+          const w = bw - 6.0;
+          const ht = bh - 5.2;
           ctx.fillStyle = `rgb(${rCol},${gCol},${bCol})`;
-          ctx.fillRect(c * bw + offset + 1.5, r * bh + 1.4, bw - 3.0, bh - 2.6);
-          ctx.fillStyle = 'rgba(28,22,18,0.18)';
-          ctx.fillRect(c * bw + offset + 1.5, r * bh + bh - 3.4, bw - 3.0, 2.0);
+          ctx.fillRect(bx, by, w, ht);
+          // Crisp top sun catch & recessed bottom mortar shadow
+          ctx.fillStyle = 'rgba(224,210,196,0.12)';
+          ctx.fillRect(bx, by, w, 2.2);
+          ctx.fillStyle = 'rgba(26,20,16,0.22)';
+          ctx.fillRect(bx, by + ht - 3.6, w, 3.6);
         }
       }
-      for (let s = 0; s < 26; s++) {
+      for (let s = 0; s < 30; s++) {
         const sx = Math.floor(_hash(s * 113 + 5) * sz);
-        const sw = 6 + Math.floor(_hash(s * 41 + 9) * 20);
-        const sh = 90 + Math.floor(_hash(s * 67 + 3) * 340);
+        const sw = 10 + Math.floor(_hash(s * 41 + 9) * 38);
+        const sh = 160 + Math.floor(_hash(s * 67 + 3) * 620);
         const sy = Math.floor(_hash(s * 29 + 11) * (sz - sh * 0.5));
         const g = ctx.createLinearGradient(0, sy, 0, sy + sh);
-        g.addColorStop(0, 'rgba(22,20,18,0.30)');
-        g.addColorStop(0.55, 'rgba(30,28,26,0.14)');
+        g.addColorStop(0, 'rgba(22,20,18,0.28)');
+        g.addColorStop(0.55, 'rgba(30,28,26,0.12)');
         g.addColorStop(1, 'rgba(30,28,26,0)');
         ctx.fillStyle = g;
         ctx.fillRect(sx, sy, sw, sh);
       }
-      for (let i = 0; i < 6500; i++) {
-        const x = (i * 131) % sz;
-        const y = ((i * 257) + Math.floor(i / sz) * 43) % sz;
-        ctx.fillStyle = (i & 1) ? 'rgba(20,18,16,0.15)' : 'rgba(212,205,194,0.08)';
-        ctx.fillRect(x, y, 2, 2);
-      }
+      _applyPixelGrit(ctx, sz, 24, 409, 'aggregate');
     } else if (kind === 'weatheredLimestone') {
       ctx.fillStyle = '#c0bcb4';
       ctx.fillRect(0, 0, sz, sz);
@@ -271,101 +394,108 @@
         for (let c = -1; c <= cols; c++) {
           const h = _hash(r * 61 + c * 37 + 13);
           const v = Math.round(170 + h * 28);
+          const bx = c * cw + off + 3;
+          const by = r * rh + 3;
           ctx.fillStyle = `rgb(${v + 4},${v + 1},${v - 5})`;
-          ctx.fillRect(c * cw + off + 1.5, r * rh + 1.5, cw - 3, rh - 3);
+          ctx.fillRect(bx, by, cw - 6, rh - 6);
+          ctx.fillStyle = 'rgba(244,242,236,0.14)';
+          ctx.fillRect(bx, by, cw - 6, 3);
         }
-        ctx.fillStyle = 'rgba(52,50,46,0.40)';
-        ctx.fillRect(0, r * rh, sz, 2.2);
-        const dg = ctx.createLinearGradient(0, r * rh + 2, 0, r * rh + 12);
+        ctx.fillStyle = 'rgba(52,50,46,0.44)';
+        ctx.fillRect(0, r * rh, sz, 4.0);
+        const dg = ctx.createLinearGradient(0, r * rh + 4, 0, r * rh + 22);
         dg.addColorStop(0, 'rgba(40,38,36,0.18)');
         dg.addColorStop(1, 'rgba(40,38,36,0)');
         ctx.fillStyle = dg;
-        ctx.fillRect(0, r * rh + 2, sz, 10);
+        ctx.fillRect(0, r * rh + 4, sz, 18);
       }
-      for (let s = 0; s < 22; s++) {
+      for (let s = 0; s < 26; s++) {
         const sx = Math.floor(_hash(s * 89 + 7) * sz);
-        const sw = 8 + Math.floor(_hash(s * 43 + 19) * 26);
+        const sw = 14 + Math.floor(_hash(s * 43 + 19) * 48);
         const g = ctx.createLinearGradient(0, 0, 0, sz);
-        g.addColorStop(0, 'rgba(36,34,32,0.22)');
-        g.addColorStop(0.5, 'rgba(36,34,32,0.07)');
-        g.addColorStop(1, 'rgba(36,34,32,0.18)');
+        g.addColorStop(0, 'rgba(36,34,32,0.20)');
+        g.addColorStop(0.5, 'rgba(36,34,32,0.06)');
+        g.addColorStop(1, 'rgba(36,34,32,0.16)');
         ctx.fillStyle = g;
         ctx.fillRect(sx, 0, sw, sz);
       }
-      for (let i = 0; i < 5500; i++) {
-        const x = (i * 109) % sz;
-        const y = ((i * 223) + Math.floor(i / sz) * 53) % sz;
-        ctx.fillStyle = (i & 1) ? 'rgba(34,32,29,0.12)' : 'rgba(232,229,220,0.08)';
-        ctx.fillRect(x, y, 2, 2);
-      }
+      _applyPixelGrit(ctx, sz, 20, 521, 'broom');
     } else if (kind === 'weatheredConcrete') {
       ctx.fillStyle = '#a8aaac';
       ctx.fillRect(0, 0, sz, sz);
-      for (let py = 0; py < sz; py += 64) {
-        for (let px = 0; px < sz; px += 128) {
+      const pH = sz / 8;
+      const pW = sz / 4;
+      for (let py = 0; py < sz; py += pH) {
+        for (let px = 0; px < sz; px += pW) {
           const v = 152 + Math.floor(_hash(px * 7 + py * 13) * 24);
           ctx.fillStyle = `rgb(${v},${v},${v - 1})`;
-          ctx.fillRect(px + 1, py + 1, 126, 62);
+          ctx.fillRect(px + 2, py + 2, pW - 4, pH - 4);
+          // Subtle formwork edge highlight
+          ctx.fillStyle = 'rgba(220,224,226,0.12)';
+          ctx.fillRect(px + 2, py + 2, pW - 4, 2.5);
         }
       }
-      ctx.strokeStyle = 'rgba(46,48,52,0.44)';
-      ctx.lineWidth = 2;
-      for (let y = 0; y < sz; y += 64) {
+      ctx.strokeStyle = 'rgba(46,48,52,0.48)';
+      ctx.lineWidth = 3.5;
+      for (let y = 0; y < sz; y += pH) {
         ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(sz, y); ctx.stroke();
       }
-      for (let x = 0; x < sz; x += 128) {
+      for (let x = 0; x < sz; x += pW) {
         ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, sz); ctx.stroke();
       }
-      for (let y = 32; y < sz; y += 64) {
-        for (let x = 32; x < sz; x += 64) {
-          ctx.fillStyle = 'rgba(40,38,36,0.58)';
-          ctx.fillRect(x - 2, y - 2, 4, 4);
-          const rg = ctx.createLinearGradient(0, y + 2, 0, y + 30);
+      // Crisp tie-rod pits + oxidized drip stains
+      for (let y = pH * 0.5; y < sz; y += pH) {
+        for (let x = pW * 0.25; x < sz; x += pW * 0.5) {
+          ctx.fillStyle = 'rgba(36,34,32,0.64)';
+          ctx.beginPath(); ctx.arc(x, y, 4.5, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = 'rgba(186,188,190,0.28)';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath(); ctx.arc(x, y, 5.5, 0.2, Math.PI - 0.2); ctx.stroke();
+          const rg = ctx.createLinearGradient(0, y + 4, 0, y + 58);
           rg.addColorStop(0, 'rgba(84,54,36,0.28)');
           rg.addColorStop(1, 'rgba(84,54,36,0)');
           ctx.fillStyle = rg;
-          ctx.fillRect(x - 2, y + 2, 5, 28);
+          ctx.fillRect(x - 4, y + 4, 8, 54);
         }
       }
-      for (let s = 0; s < 28; s++) {
+      for (let s = 0; s < 30; s++) {
         const sx = Math.floor(_hash(s * 79 + 3) * sz);
-        const sw = 5 + Math.floor(_hash(s * 31 + 11) * 18);
-        ctx.fillStyle = 'rgba(28,30,32,0.14)';
+        const sw = 10 + Math.floor(_hash(s * 31 + 11) * 34);
+        ctx.fillStyle = 'rgba(28,30,32,0.13)';
         ctx.fillRect(sx, 0, sw, sz);
       }
-      for (let i = 0; i < 7000; i++) {
-        const x = (i * 97) % sz;
-        const y = ((i * 211) + Math.floor(i / sz) * 29) % sz;
-        ctx.fillStyle = (i & 1) ? 'rgba(26,28,30,0.15)' : 'rgba(216,218,220,0.08)';
-        ctx.fillRect(x, y, 2, 2);
-      }
+      _applyPixelGrit(ctx, sz, 24, 631, 'aggregate');
     } else if (kind === 'stoneTrim') {
       ctx.fillStyle = '#aeaba4';
       ctx.fillRect(0, 0, sz, sz);
-      for (let i = 0; i < 3600; i++) {
-        const x = (i * 71) % sz;
-        const y = (i * 163) % sz;
-        const v = 144 + ((i * 23) % 40);
-        ctx.fillStyle = `rgb(${v + 3},${v + 1},${v - 3})`;
-        ctx.fillRect(x, y, 2, 2);
-      }
+      _applyPixelGrit(ctx, sz, 26, 701, 'aggregate');
       ctx.fillStyle = 'rgba(30,28,26,0.28)';
-      ctx.fillRect(0, 0, sz, 14);
-      ctx.fillRect(0, sz - 18, sz, 18);
+      ctx.fillRect(0, 0, sz, 14 * sc);
+      ctx.fillRect(0, sz - 18 * sc, sz, 18 * sc);
+      ctx.fillStyle = 'rgba(226,224,218,0.16)';
+      ctx.fillRect(0, 14 * sc, sz, 3);
     } else if (kind === 'weatheredIron') {
       ctx.fillStyle = '#2d3135';
       ctx.fillRect(0, 0, sz, sz);
-      for (let i = 0; i < 3200; i++) {
-        const x = (i * 67) % sz;
-        const y = (i * 157) % sz;
-        const rust = (i % 9 === 0);
-        ctx.fillStyle = rust ? 'rgba(118,66,40,0.30)' : 'rgba(64,69,74,0.22)';
-        ctx.fillRect(x, y, 2, 2);
+      // Subtle rust blotches
+      for (let p = 0; p < 48; p++) {
+        const px = _hash(p * 67 + 3) * sz;
+        const py = _hash(p * 157 + 11) * sz;
+        const rw = 8 + _hash(p * 23 + 5) * 28;
+        const rh = 3 + _hash(p * 37 + 7) * 10;
+        ctx.fillStyle = (p % 3 === 0) ? 'rgba(118,66,40,0.26)' : 'rgba(64,69,74,0.20)';
+        ctx.fillRect(px, py, rw, rh);
       }
-      ctx.strokeStyle = 'rgba(16,18,20,0.58)';
-      ctx.lineWidth = 2;
-      for (let k = 0; k < sz; k += 64) {
+      _applyPixelGrit(ctx, sz, 22, 809, 'brushed');
+      ctx.strokeStyle = 'rgba(16,18,20,0.62)';
+      ctx.lineWidth = 3;
+      for (let k = 0; k < sz; k += 128) {
         ctx.beginPath(); ctx.moveTo(0, k); ctx.lineTo(sz, k); ctx.stroke();
+        // Rivet rows along plate seams
+        ctx.fillStyle = 'rgba(72,78,84,0.52)';
+        for (let rx = 16; rx < sz; rx += 32) {
+          ctx.beginPath(); ctx.arc(rx, k + 10, 2.5, 0, Math.PI * 2); ctx.fill();
+        }
       }
     } else if (kind === 'urbanGlazing') {
       ctx.fillStyle = '#161e24';
@@ -402,7 +532,6 @@
             }
           }
 
-          // Subtle muted urban sky-dust streak (no harsh plastic mirror sheen)
           ctx.fillStyle = 'rgba(168,184,196,0.05)';
           ctx.beginPath();
           ctx.moveTo(x0 + 10, y0 + 6);
@@ -419,39 +548,44 @@
     } else if (kind === 'roofCedar') {
       ctx.fillStyle = '#999288';
       ctx.fillRect(0, 0, sz, sz);
-      for (let x = 0; x < sz; x += 16) {
+      const rib = 16 * sc;
+      for (let x = 0; x < sz; x += rib) {
         const v = 134 + Math.floor(_hash(x * 17 + 3) * 30);
         ctx.fillStyle = `rgb(${v + 4},${v},${v - 5})`;
-        ctx.fillRect(x + 1, 0, 14, sz);
-        ctx.fillStyle = 'rgba(32,28,24,0.38)';
-        ctx.fillRect(x, 0, 1.5, sz);
+        ctx.fillRect(x + 2, 0, rib - 4, sz);
+        ctx.fillStyle = 'rgba(32,28,24,0.40)';
+        ctx.fillRect(x, 0, 2.5, sz);
       }
+      _applyPixelGrit(ctx, sz, 18, 907, 'aggregate');
       ctx.fillStyle = 'rgba(24,22,20,0.48)';
-      ctx.fillRect(0, 54, sz, 5);
-      ctx.fillRect(0, 142, sz, 5);
-      ctx.fillRect(0, 214, sz, 5);
+      ctx.fillRect(0, 54 * sc, sz, 5 * sc);
+      ctx.fillRect(0, 142 * sc, sz, 5 * sc);
+      ctx.fillRect(0, 214 * sc, sz, 5 * sc);
     } else if (kind === 'turf') {
-      // Rich grounded urban green-space lawn with subtle soil & mossy variation (matte, zero plastic glare)
+      // Rich grounded urban green-space lawn with crisp micro-blades & organic mottling
       ctx.fillStyle = '#44533c';
       ctx.fillRect(0, 0, sz, sz);
-      for (let i = 0; i < 4200; i++) {
-        const x = (i * 67) % sz;
-        const y = ((i * 149) + Math.floor(i / sz) * 23) % sz;
-        const g = 68 + ((i * 23) % 30);
-        const r = Math.round(g * (0.76 + ((i % 7) * 0.02)));
-        const b = Math.round(g * 0.62);
-        ctx.fillStyle = `rgb(${r},${g},${b})`;
-        ctx.fillRect(x, y, 2, 2);
-      }
-      // Subtle organic soil/clover mottling patches
-      for (let p = 0; p < 18; p++) {
+      for (let p = 0; p < 28; p++) {
         const px = Math.floor(_hash(p * 47 + 9) * sz);
         const py = Math.floor(_hash(p * 83 + 5) * sz);
-        const pr = 10 + Math.floor(_hash(p * 19 + 13) * 18);
-        ctx.fillStyle = (p & 1) ? 'rgba(54,68,44,0.16)' : 'rgba(72,66,52,0.12)';
+        const pr = (10 + Math.floor(_hash(p * 19 + 13) * 18)) * sc;
+        ctx.fillStyle = (p & 1) ? 'rgba(54,68,44,0.18)' : 'rgba(72,66,52,0.14)';
         ctx.beginPath();
         ctx.arc(px, py, pr, 0, Math.PI * 2);
         ctx.fill();
+      }
+      _applyPixelGrit(ctx, sz, 28, 991, 'aggregate');
+      // Crisp micro-blade directional texture strokes
+      ctx.lineWidth = 1.1;
+      for (let b = 0; b < 900; b++) {
+        const bx = _hash(b * 37 + 1) * sz;
+        const by = _hash(b * 73 + 5) * sz;
+        const lean = (_hash(b * 19 + 9) - 0.5) * 4;
+        ctx.strokeStyle = (b & 1) ? 'rgba(92,114,74,0.28)' : 'rgba(46,58,38,0.26)';
+        ctx.beginPath();
+        ctx.moveTo(bx, by);
+        ctx.lineTo(bx + lean, by - 4 - _hash(b * 11) * 4);
+        ctx.stroke();
       }
     }
 
@@ -477,7 +611,9 @@
       case 'asphalt':
         m = new THREE.MeshStandardMaterial({
           map: getMPTexture('asphalt'),
-          roughnessMap: getMPRoughnessMap('concreteRough'),
+          roughnessMap: getMPRoughnessMap('asphaltRough'),
+          bumpMap: getMPRoughnessMap('asphaltRough'),
+          bumpScale: 0.016,
           color: 0xffffff,
           roughness: 0.94,
           metalness: 0.0,
@@ -513,6 +649,8 @@
         m = new THREE.MeshStandardMaterial({
           map: getMPTexture('sidewalk'),
           roughnessMap: getMPRoughnessMap('concreteRough'),
+          bumpMap: getMPTexture('sidewalk'),
+          bumpScale: 0.014,
           color: 0xd8dad5,
           roughness: 0.94,
           metalness: 0.0,
@@ -534,6 +672,8 @@
         m = new THREE.MeshStandardMaterial({
           map: getMPTexture('plaza'),
           roughnessMap: getMPRoughnessMap('concreteRough'),
+          bumpMap: getMPTexture('plaza'),
+          bumpScale: 0.016,
           color: 0xd4d6d3,
           roughness: 0.93,
           metalness: 0.0,
@@ -545,6 +685,8 @@
         m = new THREE.MeshStandardMaterial({
           map: getMPTexture('plaza'),
           roughnessMap: getMPRoughnessMap('concreteRough'),
+          bumpMap: getMPTexture('plaza'),
+          bumpScale: 0.014,
           color: 0xb2b5b8,
           roughness: 0.94,
           metalness: 0.0,

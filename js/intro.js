@@ -12,37 +12,44 @@
 //   updateIntro per-frame · subtitle/fade DOM
 
 const INTRO_SAVE_KEY = 'psion_intro_v1';
-const INTRO_T = 44;          // cutscene duration (s)
-const INTRO_PATH_END = 46;   // path keys extend past T so the
+const INTRO_T = 49.0;        // cutscene duration (s) — ends right at city threshold after final line
+const INTRO_PATH_END = 52.0; // path keys extend past T so the
                              // camera's look-ahead never degenerates
 
-// walk path: [t, x, z] — Central Civic Spine south boulevard → (0, 24) crossroads.
-// Mostly straight up the boulevard (x≈0) with a gentle weave so the
-// horizon doesn't feel rail-straight.
+// walk path: [t, x, z] — south outskirts approach (0, 312) → arched south
+// bridge (280..226, crown z=253) → north approach threshold (0, 210).
+// Steady ~2.08 m/s walk throughout with a gentle horizontal weave.
 const INTRO_PATH = [
-  [0.0,   0.0, 130.0],
-  [4.0,   0.6, 120.0],
-  [8.0,  -0.6, 110.0],
-  [12.0,  0.9, 100.0],
-  [16.0,  1.6,  90.0],
-  [20.0, -0.3,  80.0],
-  [24.0,  0.4,  70.0],
-  [28.0,  1.2,  60.0],
-  [32.0, -0.4,  50.0],
-  [36.0,  0.3,  40.0],
-  [40.0,  0.0,  32.0],
-  [46.0,  0.0,  24.0],
+  [0.0,   0.0, 312.0],
+  [15.4,  0.3, 280.0], // bridge south abutment (y≈0.115)
+  [22.2, -0.3, 265.8], // past NO LOITERING sign (-7.95, 265.80)
+  [28.6,  0.2, 252.4], // bridge arch crown (y≈0.995), past overturned bucket (7.72, 252.40)
+  [41.3,  0.0, 226.0], // bridge north abutment (y≈0.115)
+  [49.0,  0.0, 210.0], // north approach threshold / SPAWN facing north (-Z)
+  [52.0,  0.0, 203.8], // look-ahead extension straight north down the spine
 ];
 
+// Editable prototype voice configuration.
+// Drop recorded MP3s at `assets/audio/voices/<id>.mp3` to override the
+// browser speechSynthesis fallback for any line without changing code.
+const INTRO_VOICE_CFG = {
+  enabled: true,
+  basePath: 'assets/audio/voices/',
+  ext: '.mp3',
+  useSpeechFallback: true,
+};
+
 // Dan's script — he does all the talking; the player is silent POV.
+// id = voice filename stem (`assets/audio/voices/<id>.mp3`).
 // t = line start, dur = window length (typewriter fills it).
+// pitch/rate/volume/voiceHint drive the browser speechSynthesis fallback.
 const INTRO_LINES = [
-  { t: 3.5,  dur: 4.2, text: 'You made it — I was starting to think the wilds had you.' },
-  { t: 9.0,  dur: 5.2, text: 'Seen the numbers? Street crime in the valley is down a third since the Combine took the contracts.' },
-  { t: 15.0, dur: 5.2, text: 'They pay fair, they don\'t ask questions, and nobody goes hungry on their watch.' },
-  { t: 21.0, dur: 5.4, text: 'Word travels, you know. That business up at the ridge — people are still talking about it.' },
-  { t: 27.0, dur: 5.2, text: 'Sign the contract. Wear the plate. Best decision you\'ll make all year — I mean it.' },
-  { t: 33.5, dur: 5.6, text: 'Report to the liaison at the north checkpoint when you\'re ready. I\'ll vouch for you.' },
+  { id: 'dan_01', t: 3.2,  dur: 4.8, pitch: 0.92, rate: 0.88, volume: 0.9, voiceHint: 'male', text: 'You made it — I was starting to think the wilds had you.' },
+  { id: 'dan_02', t: 9.4,  dur: 6.0, pitch: 0.92, rate: 0.89, volume: 0.9, voiceHint: 'male', text: 'Seen the numbers? Street crime in the valley is down a third since the Combine took the contracts.' },
+  { id: 'dan_03', t: 16.8, dur: 5.9, pitch: 0.90, rate: 0.88, volume: 0.9, voiceHint: 'male', text: 'They pay fair, they don\'t ask questions, and nobody goes hungry on their watch.' },
+  { id: 'dan_04', t: 24.1, dur: 6.2, pitch: 0.89, rate: 0.87, volume: 0.9, voiceHint: 'male', text: 'Word travels, you know. That business up at the ridge — people are still talking about it.' },
+  { id: 'dan_05', t: 31.8, dur: 5.9, pitch: 0.93, rate: 0.89, volume: 0.9, voiceHint: 'male', text: 'Sign the contract. Wear the plate. Best decision you\'ll make all year — I mean it.' },
+  { id: 'dan_06', t: 39.2, dur: 6.4, pitch: 0.91, rate: 0.87, volume: 0.9, voiceHint: 'male', text: 'Report to the liaison at the north checkpoint when you\'re ready. I\'ll vouch for you.' },
 ];
 
 // background pedestrians — townsfolk walking south (+z) along the
@@ -70,6 +77,105 @@ function introSeen() {
   try { return localStorage.getItem(INTRO_SAVE_KEY) === '1'; } catch (_) { return false; }
 }
 function hasSeenIntro() { return introSeen(); } // legacy alias
+
+function _introGroundY(x, z) {
+  if (typeof southRiverSurfaceY === 'function') {
+    const sy = southRiverSurfaceY(x, z);
+    if (sy !== null && Number.isFinite(sy)) return sy;
+  }
+  return (typeof heightAt === 'function') ? heightAt(x, z) : 0;
+}
+
+// ---------- voice playback (mp3 first, speechSynthesis fallback) ----------
+let _introAudio = null;
+let _introVoiceToken = 0;
+
+function stopIntroVoice() {
+  _introVoiceToken++;
+  if (_introAudio) {
+    try { _introAudio.pause(); _introAudio.currentTime = 0; } catch (_) {}
+    _introAudio = null;
+  }
+  if (typeof window !== 'undefined' && window.speechSynthesis) {
+    try { window.speechSynthesis.cancel(); } catch (_) {}
+  }
+}
+
+function _pickSpeechVoice(hint) {
+  if (typeof window === 'undefined' || !window.speechSynthesis || typeof window.speechSynthesis.getVoices !== 'function') {
+    return null;
+  }
+  let voices = [];
+  try { voices = window.speechSynthesis.getVoices() || []; } catch (_) { return null; }
+  if (!voices.length) return null;
+  const h = String(hint || '').trim().toLowerCase();
+  const isEn = (v) => /^en([-_]|$)/i.test(v && v.lang || '');
+  const enVoices = voices.filter(isEn);
+  const pool = enVoices.length ? enVoices : voices;
+  if (h) {
+    const exact = pool.find(v => (v.name || '').toLowerCase().includes(h));
+    if (exact) return exact;
+    if (h === 'male') {
+      const mRe = /\b(david|daniel|mark|george|matthew|alex|guy|james|john|paul|michael|brian|ryan|eric|thomas|oliver|arthur|male)\b/i;
+      const found = pool.find(v => mRe.test(v.name || ''));
+      if (found) return found;
+    } else if (h === 'female') {
+      const fRe = /\b(samantha|zira|hazel|susan|aria|jenny|ava|emma|kate|sarah|victoria|karen|female)\b/i;
+      const found = pool.find(v => fRe.test(v.name || ''));
+      if (found) return found;
+    }
+  }
+  return enVoices[0] || null;
+}
+
+function _speakIntroFallback(line, token) {
+  if (token !== _introVoiceToken) return;
+  if (!INTRO_VOICE_CFG.useSpeechFallback || !line || !line.text) return;
+  if (typeof window === 'undefined' || !window.speechSynthesis || typeof SpeechSynthesisUtterance !== 'function') return;
+  try {
+    const utt = new SpeechSynthesisUtterance(line.text);
+    if (Number.isFinite(line.pitch)) utt.pitch = Math.max(0, Math.min(2, line.pitch));
+    if (Number.isFinite(line.rate)) utt.rate = Math.max(0.1, Math.min(4, line.rate));
+    if (Number.isFinite(line.volume)) utt.volume = Math.max(0, Math.min(1, line.volume));
+    const voice = _pickSpeechVoice(line.voiceHint);
+    if (voice) utt.voice = voice;
+    window.speechSynthesis.speak(utt);
+  } catch (_) {}
+}
+
+function playIntroVoice(line) {
+  stopIntroVoice();
+  if (!INTRO_VOICE_CFG.enabled || !line) return;
+  const token = _introVoiceToken;
+  const hasFile = !!(line.id && typeof fetch === 'function' && typeof Audio === 'function');
+  if (!hasFile) {
+    _speakIntroFallback(line, token);
+    return;
+  }
+  const url = `${INTRO_VOICE_CFG.basePath}${line.id}${INTRO_VOICE_CFG.ext || '.mp3'}`;
+  fetch(url, { method: 'HEAD' }).then((res) => {
+    if (token !== _introVoiceToken) return;
+    if (!res || !res.ok) {
+      _speakIntroFallback(line, token);
+      return;
+    }
+    const audio = new Audio(url);
+    if (Number.isFinite(line.volume)) audio.volume = Math.max(0, Math.min(1, line.volume));
+    _introAudio = audio;
+    let p = null;
+    try { p = audio.play(); } catch (_) { _speakIntroFallback(line, token); return; }
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        if (token !== _introVoiceToken) return;
+        if (_introAudio === audio) _introAudio = null;
+        _speakIntroFallback(line, token);
+      });
+    }
+  }).catch(() => {
+    if (token !== _introVoiceToken) return;
+    _speakIntroFallback(line, token);
+  });
+}
 
 // ---------- path ----------
 function introPosAt(t, out) {
@@ -152,7 +258,7 @@ function buildPedRig(p) {
 function initIntro() {
   // the player stands at the path start — the intro walks them north
   const p0 = introPosAt(0, _ip);
-  player.pos.set(p0.x, heightAt(p0.x, p0.z), p0.z);
+  player.pos.set(p0.x, _introGroundY(p0.x, p0.z), p0.z);
   player.respawnPos.copy(player.pos);
   player.vel.set(0, 0, 0);
   player.yaw = 0; player.pitch = 0;
@@ -173,7 +279,7 @@ function startIntroCutscene() {
   const p0 = introPosAt(0, _ip);
   INTRO.danRig = buildDanRig();
   const dx = p0.x - 1.4, dz = p0.z - 0.6;
-  INTRO.danRig.group.position.set(dx, heightAt(dx, dz), dz);
+  INTRO.danRig.group.position.set(dx, _introGroundY(dx, dz), dz);
   scene.add(INTRO.danRig.group);
   INTRO.dan = { x: dx, z: dz, phase: 0 };
 
@@ -181,7 +287,7 @@ function startIntroCutscene() {
   INTRO.peds = [];
   for (const p of INTRO_PEDS) {
     const rig = buildPedRig(p);
-    rig.group.position.set(p.x, heightAt(p.x, p.z), p.z);
+    rig.group.position.set(p.x, _introGroundY(p.x, p.z), p.z);
     scene.add(rig.group);
     INTRO.peds.push({ ...p, rig });
   }
@@ -202,6 +308,7 @@ function bindIntroSkip() {
     if (!INTRO.active) return;
     if (e.code === 'Space' || e.code === 'Enter' || e.code === 'Escape') {
       e.preventDefault();
+      stopIntroVoice();
       INTRO.t = INTRO_T; // fast-forward — the end sequence handles the rest
     }
   });
@@ -215,6 +322,7 @@ function cleanupIntroActors() {
 }
 
 function endCutscene(silent) {
+  stopIntroVoice();
   if (!INTRO.active && silent) return;
   INTRO.active = false;
   cleanupIntroActors();
@@ -264,7 +372,7 @@ function updateIntro(dt, time) {
   // ---- player walks the path; player.pos follows so world streaming,
   // lighting, and enemy AI all track the moving camera ----
   const pp = introPosAt(Math.min(t, INTRO_T), _ip);
-  player.pos.set(pp.x, heightAt(pp.x, pp.z), pp.z);
+  player.pos.set(pp.x, _introGroundY(pp.x, pp.z), pp.z);
   player.vel.set(0, 0, 0);
 
   // ---- Dan: left of the path, walk cycle, turns to face the player
@@ -274,8 +382,10 @@ function updateIntro(dt, time) {
   if (rig && INTRO.dan) {
     const d = INTRO.dan;
     const dp = introPosAt(Math.min(t, INTRO_T), _ip2);
-    d.x = dp.x - 1.4; d.z = dp.z - 0.6;
-    const gy = heightAt(d.x, d.z);
+    const fadeStart = INTRO_T - 2.8;
+    const exitWalk = t > fadeStart ? (t - fadeStart) * 1.15 : 0;
+    d.x = dp.x - 1.4; d.z = dp.z - 0.6 - exitWalk;
+    const gy = _introGroundY(d.x, d.z);
     rig.group.position.set(d.x, gy, d.z);
     // facing: feet stay on the path line; while he speaks the turn
     // toward the player is distributed — hips drift, chest rotates,
@@ -364,8 +474,8 @@ function updateIntro(dt, time) {
       p.rig.legL.rotation.x = sw;
       p.rig.legR.rotation.x = -sw;
     }
-    p.rig.group.position.set(p.x, heightAt(p.x, p.z) + (p.loco ? p.loco.bobY : 0), p.z);
-    p.rig.group.rotation.y = Math.PI; // facing +z (south, toward spawn)
+    p.rig.group.position.set(p.x, _introGroundY(p.x, p.z) + (p.loco ? p.loco.bobY : 0), p.z);
+    p.rig.group.rotation.y = 0; // GLB faces +z at rotation.y=0, matching p.z += p.v * pedDt (south, toward spawn)
     if (p.rig.gltf) {
       const pState = p.loco ? p.loco.state : 'walk';
       const pSpd = p.loco ? p.loco.smoothSpd : Math.abs(p.v);
@@ -378,14 +488,14 @@ function updateIntro(dt, time) {
 
   // ---- camera: eye height on the path + walk bob + handheld sway ----
   const cam = introPosAt(Math.min(t, INTRO_T), _ip);
-  const gy = heightAt(cam.x, cam.z);
+  const gy = _introGroundY(cam.x, cam.z);
   const bob = Math.sin(t * 9.6) * 0.035;
   camera.position.set(cam.x + Math.sin(t * 1.3) * 0.02, gy + EYE_HEIGHT + bob, cam.z);
 
   // look target: a point ahead on the path, blended toward Dan's head
   // while he speaks (INTRO.att eases the blend)
   const look = introPosAt(Math.min(t + 1.4, INTRO_PATH_END), _ip2);
-  let tx = look.x, ty = heightAt(look.x, look.z) + 1.5, tz = look.z;
+  let tx = look.x, ty = _introGroundY(look.x, look.z) + 1.5, tz = look.z;
   if (INTRO.att > 0.02 && INTRO.danRig) {
     const dh = INTRO.danRig.group.position;
     tx += (dh.x - tx) * INTRO.att;
@@ -412,11 +522,16 @@ function updateIntro(dt, time) {
   if (active !== INTRO.lineIdx) {
     INTRO.lineIdx = active;
     INTRO.lineChars = 0;
-    if (active < 0) hideSubtitle();
+    if (active < 0) {
+      hideSubtitle();
+      stopIntroVoice();
+    } else {
+      playIntroVoice(INTRO_LINES[active]);
+    }
   }
   if (active >= 0) {
     const L = INTRO_LINES[active];
-    const want = Math.min(L.text.length, Math.floor((t - L.t) * 30));
+    const want = Math.min(L.text.length, Math.floor((t - L.t) * 26));
     if (want > INTRO.lineChars) {
       INTRO.lineChars = want;
       showSubtitle(L.text.slice(0, want));
@@ -424,13 +539,13 @@ function updateIntro(dt, time) {
     }
   }
 
-  // ---- end: fade out over the last stretch, then hand over ----
-  if (t >= INTRO_T - 1.6) INTRO.fadeTarget = 1;
+  // ---- end: fade out as Dan walks ahead into the city threshold, then hand over ----
+  if (t >= INTRO_T - 2.8) INTRO.fadeTarget = 1;
   if (t >= INTRO_T) {
     applyFade(1);
     // settle the player at the path end, facing north toward the village
     const end = introPosAt(INTRO_T, _ip2);
-    player.pos.set(end.x, heightAt(end.x, end.z), end.z);
+    player.pos.set(end.x, _introGroundY(end.x, end.z), end.z);
     player.respawnPos.copy(player.pos);
     player.yaw = 0; player.pitch = 0;
     endCutscene(false);

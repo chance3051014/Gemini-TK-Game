@@ -127,6 +127,13 @@ function _surfaceHeightField(kind, S) {
   return hBuf;
 }
 
+function _mpPipeMaxAniso() {
+  if (typeof renderer !== 'undefined' && renderer && renderer.capabilities && renderer.capabilities.getMaxAnisotropy) {
+    return Math.min(4, renderer.capabilities.getMaxAnisotropy() || 4);
+  }
+  return 4;
+}
+
 // Generates a seamless subtle Sobel tangent-space normal map from surfaceTexture(kind)
 // so every world prop and terrain surface gets clean micro-relief without noisy artifacts.
 function surfaceNormalTexture(kind) {
@@ -134,7 +141,7 @@ function surfaceNormalTexture(kind) {
   if (_surfNormCache[k]) return _surfNormCache[k];
   if (typeof document === 'undefined') return null;
 
-  const S = 256;
+  const S = 512;
   const hBuf = _surfaceHeightField(k, S);
 
   // Subtle per-surface relief strength (enhances geometric depth cleanly)
@@ -179,7 +186,7 @@ function surfaceNormalTexture(kind) {
 
   const tex = new THREE.CanvasTexture(cv);
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 4;
+  tex.anisotropy = _mpPipeMaxAniso();
   tex.needsUpdate = true;
   _surfNormCache[k] = tex;
   return tex;
@@ -193,7 +200,7 @@ function surfaceAOTexture(kind) {
   if (_surfAOCache[k]) return _surfAOCache[k];
   if (typeof document === 'undefined') return null;
 
-  const S = 256;
+  const S = 512;
   const hBuf = _surfaceHeightField(k, S);
   const gain = {
     rock: 2.35, stone: 2.05, concrete: 1.85, brick: 2.20,
@@ -229,7 +236,7 @@ function surfaceAOTexture(kind) {
 
   const tex = new THREE.CanvasTexture(cv);
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 4;
+  tex.anisotropy = _mpPipeMaxAniso();
   tex.needsUpdate = true;
   _surfAOCache[k] = tex;
   return tex;

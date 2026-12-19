@@ -1676,6 +1676,8 @@ function initSettlement() {
     buildDowntown();    // persistent — road paint, curbside cars, storefronts, trees, clutter
     buildAlleys();      // persistent — fire escapes, rear alleys, block green
     mergeSettlementStatics();
+  } else {
+    buildCitySidewalkStrollers();
   }
   document.addEventListener('keydown', (e) => {
     if (e.code !== 'KeyE' || e.repeat) return;
@@ -3323,6 +3325,42 @@ function buildDowntown() {
 // ambient sidewalk stroller — ping-pongs a path segment, faces travel
 // direction, gentle walk bob. Pure scenery; not in npcs[] so no E-prompt.
 const strollers = [];
+let _cityStrollersBuilt = false;
+function buildCitySidewalkStrollers() {
+  if (_cityStrollersBuilt || strollers.length > 0) return;
+  _cityStrollersBuilt = true;
+  const routes = [
+    // Central Civic Spine (x=0, raised sidewalks at x = ±8.9)
+    { path: [[-8.9,  80], [-8.9,  16]], t0: 0.25, speed: 1.05, shirt: 0x5a6e8a, pants: 0x2e3440, hair: 0x1c1712 },
+    { path: [[ 8.9,  16], [ 8.9,  80]], t0: 0.55, speed: 0.95, shirt: 0x7a5a4a, pants: 0x3a3630, hair: 0x4a3826 },
+    { path: [[ 8.9, 102], [ 8.9, 166]], t0: 0.35, speed: 1.00, shirt: 0x4e6656, pants: 0x2c3038, hair: 0x2e2018 },
+    { path: [[-8.9, -16], [-8.9, -80]], t0: 0.40, speed: 1.10, shirt: 0x6b5a3e, pants: 0x33302a, hair: 0x3a2c1c },
+    { path: [[ 8.9, -80], [ 8.9, -16]], t0: 0.70, speed: 0.92, shirt: 0x5a4a6a, pants: 0x2e3038, hair: 0x1a140f },
+    // Grand Crosstown Ave (z=0, raised sidewalks at z = ±8.9)
+    { path: [[-80, -8.9], [-16, -8.9]], t0: 0.20, speed: 1.02, shirt: 0x3e5a6b, pants: 0x2e3440, hair: 0x2e2018 },
+    { path: [[-16,  8.9], [-80,  8.9]], t0: 0.60, speed: 0.96, shirt: 0x6b3e46, pants: 0x30343c, hair: 0x4a3826 },
+    { path: [[ 16, -8.9], [ 80, -8.9]], t0: 0.30, speed: 1.08, shirt: 0x5a6b3e, pants: 0x2c3038, hair: 0x1c1712 },
+    { path: [[ 16,  8.9], [ 80,  8.9]], t0: 0.50, speed: 0.94, shirt: 0x6e5a3a, pants: 0x33302a, hair: 0x3a2c1c },
+    // ±90 Collector Avenues (raised sidewalks at ±83.75 and ±96.25)
+    { path: [[-83.75,  16], [-83.75,  76]], t0: 0.45, speed: 0.98, shirt: 0x586274, pants: 0x2e3038, hair: 0x2e2018 },
+    { path: [[ 96.25,  16], [ 96.25,  76]], t0: 0.65, speed: 1.04, shirt: 0x765848, pants: 0x34322e, hair: 0x4a3826 },
+    { path: [[-76, -83.75], [-16, -83.75]], t0: 0.35, speed: 0.96, shirt: 0x4a5e4e, pants: 0x2c3038, hair: 0x1a140f },
+    { path: [[ 76,  96.25], [ 16,  96.25]], t0: 0.55, speed: 1.00, shirt: 0x62505e, pants: 0x30343c, hair: 0x3a2c1c },
+  ];
+  for (let i = 0; i < routes.length; i++) {
+    const r = routes[i];
+    const p0 = r.path[0], p1 = r.path[1];
+    const sx = p0[0] + (p1[0] - p0[0]) * r.t0;
+    const sz = p0[1] + (p1[1] - p0[1]) * r.t0;
+    const ry = Math.atan2(p1[0] - p0[0], p1[1] - p0[1]);
+    strollers.push(buildStroller({
+      x: sx, z: sz, ry, t0: r.t0, path: r.path,
+      gltf: 'casual_man', gltfH: 1.78,
+      gltfTint: (typeof charCivTint === 'function') ? charCivTint(i * 11.3 + sx * 0.7 + sz * 0.3) : undefined,
+      shirt: r.shirt, pants: r.pants, hair: r.hair, speed: r.speed,
+    }));
+  }
+}
 function buildStroller(spot) {
   const h = buildHumanoid(spot);
   const ph = Math.random() * Math.PI * 2;
@@ -3332,11 +3370,16 @@ function buildStroller(spot) {
       ? locoCreateState(h.group.position.x, h.group.position.z, ph) : null;
     return { ...h, stand: true, phase: ph, loco };
   }
-  const sx = spot.path && spot.path[0] ? spot.path[0][0] : h.group.position.x;
-  const sz = spot.path && spot.path[0] ? spot.path[0][1] : h.group.position.z;
+  const t0 = (typeof spot.t0 === 'number') ? spot.t0 : 0;
+  const p0 = spot.path && spot.path[0];
+  const p1 = spot.path && spot.path[1];
+  const sx = (p0 && p1) ? (p0[0] + (p1[0] - p0[0]) * t0) : (p0 ? p0[0] : h.group.position.x);
+  const sz = (p0 && p1) ? (p0[1] + (p1[1] - p0[1]) * t0) : (p0 ? p0[1] : h.group.position.z);
+  h.group.position.set(sx, heightAt(sx, sz) + sidewalkLiftAt(sx, sz), sz);
+  if (p0 && p1) h.group.rotation.y = Math.atan2(p1[0] - p0[0], p1[1] - p0[1]);
   const loco = (typeof locoCreateState === 'function') ? locoCreateState(sx, sz, ph) : null;
   return {
-    ...h, path: spot.path, seg: 0, t: 0, dir: 1, speed: spot.speed || 1,
+    ...h, path: spot.path, seg: 0, t: t0, dir: 1, speed: spot.speed || 1,
     phase: ph, loco,
   };
 }
@@ -3428,7 +3471,11 @@ function updateStrollers(dt) {
 
 // ---------- per-frame ----------
 function updateSettlement(dt, time) {
-  if (typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE) return;
+  if (typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE) {
+    if (!_cityStrollersBuilt) buildCitySidewalkStrollers();
+    updateStrollers(dt);
+    return;
+  }
   if (typeof vehiclesUpdate === 'function') vehiclesUpdate(dt);
   updateLamps(dt, time);
   updateStrollers(dt);

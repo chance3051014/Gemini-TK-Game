@@ -120,6 +120,10 @@ function applyDynamicBodyDefaults(b) {
 
 // Ground surface height including planar roads, raised sidewalks, civic plazas & parcel pads.
 function surfaceHeightAt(x, z) {
+  if (typeof southRiverSurfaceY === 'function') {
+    const sy = southRiverSurfaceY(x, z);
+    if (sy !== null) return sy;
+  }
   if (typeof WORLD_MASTER_PLAN !== 'undefined' && WORLD_MASTER_PLAN &&
       typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER && MASTER_PLANNER.executed) {
     return MASTER_PLANNER.surfaceAt(x, z).y;
@@ -1457,7 +1461,8 @@ function buildFarShell() {
   for (let i = 0; i < pos.count; i++) {
     const wx = pos.getX(i), wz = pos.getZ(i);
     const h = heightAt(wx, wz);
-    pos.setY(i, h - 0.4); // sit just under detailed chunks
+    const basinDrop = (wz > 214 && h < -0.15) ? 2.0 : 0;
+    pos.setY(i, h - 0.4 - basinDrop); // sit cleanly under detailed chunks & carved river/lake
     heights[i] = h;
   }
   g.computeVertexNormals();
@@ -1514,6 +1519,25 @@ function terrainColor(x, z, h, slopeOverride, asLinear = true) {
     r = lerp(nr, ur, urbanMix);
     g = lerp(ng, ug, urbanMix);
     b = lerp(nb, ub, urbanMix);
+    // Natural sloped earthen/rocky banks and submerged silt bed for south river & lake
+    if (z > 214 && h < -0.04) {
+      const wY = (typeof SOUTH_RIVER_CFG !== 'undefined') ? SOUTH_RIVER_CFG.waterY : -1.70;
+      const bankT = ss(-0.04, -0.95, h);
+      const wetT = ss(wY + 0.55, wY - 0.25, h);
+      const bedT = ss(wY - 0.30, wY - 2.0, h);
+      const earthR = 0.34 * toneVar, earthG = 0.31 * toneVar, earthB = 0.23 * toneVar;
+      const wetR = 0.26 * toneVar, wetG = 0.24 * toneVar, wetB = 0.19 * toneVar;
+      const siltR = 0.14 * toneVar, siltG = 0.16 * toneVar, siltB = 0.14 * toneVar;
+      r = lerp(r, earthR, bankT * 0.85);
+      g = lerp(g, earthG, bankT * 0.85);
+      b = lerp(b, earthB, bankT * 0.85);
+      r = lerp(r, wetR, wetT * 0.88);
+      g = lerp(g, wetG, wetT * 0.88);
+      b = lerp(b, wetB, wetT * 0.88);
+      r = lerp(r, siltR, bedT * 0.90);
+      g = lerp(g, siltG, bedT * 0.90);
+      b = lerp(b, siltB, bedT * 0.90);
+    }
   } else if (typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE) {
     // Clean, unencumbered neutral matte ground surface with subtle tonal variation
     const v = 0.96 + 0.08 * moist + 0.04 * (hash2i(Math.floor(x / 16), Math.floor(z / 16)) - 0.5);
@@ -1544,30 +1568,62 @@ function terrainColor(x, z, h, slopeOverride, asLinear = true) {
   }
   return { r, g, b };
 }
+function _worldMaxAniso() {
+  if (typeof renderer !== 'undefined' && renderer && renderer.capabilities && renderer.capabilities.getMaxAnisotropy) {
+    return Math.min(4, renderer.capabilities.getMaxAnisotropy() || 4);
+  }
+  return 4;
+}
+
 let terrainDetailTex = null;
 function terrainDetailTexture() {
   if (terrainDetailTex) return terrainDetailTex;
-  const S = 256;
+  const S = 512;
   const cv = document.createElement('canvas');
   cv.width = cv.height = S;
   const ctx = cv.getContext('2d');
   const img = ctx.createImageData(S, S);
-  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-    const u = x / S, v = y / S;
-    const n = fbm(u * 9 + 31, v * 9 - 17, 4);
-    const fine = hash2i(x * 3 + 11, y * 5 + 7);
-    let val = 0.88 + 0.16 * n + 0.05 * (fine - 0.5);
-    val = Math.max(0.72, Math.min(1.08, val));
-    const q = Math.round(val * 255);
-    const i = (y * S + x) * 4;
-    img.data[i] = img.data[i + 1] = img.data[i + 2] = q;
-    img.data[i + 3] = 255;
+  const d = img.data;
+  // Evaluate smooth 4-octave fbm on a 128x128 grid and bilinearly upsample to 512x512,
+  // then layer crisp full-res 512px mineral/soil/grass micro-grit (fast + sharper close-ups).
+  const G = 128;
+  const coarse = new Float32Array(G * G);
+  for (let gy = 0; gy < G; gy++) {
+    const v = gy / G;
+    for (let gx = 0; gx < G; gx++) {
+      coarse[gy * G + gx] = fbm((gx / G) * 9 + 31, v * 9 - 17, 4);
+    }
+  }
+  for (let y = 0; y < S; y++) {
+    const fy = (y / S) * G;
+    const gy0 = Math.floor(fy) & (G - 1);
+    const gy1 = (gy0 + 1) & (G - 1);
+    const ty = fy - Math.floor(fy);
+    const row0 = gy0 * G, row1 = gy1 * G;
+    const outRow = y * S;
+    for (let x = 0; x < S; x++) {
+      const fx = (x / S) * G;
+      const gx0 = Math.floor(fx) & (G - 1);
+      const gx1 = (gx0 + 1) & (G - 1);
+      const tx = fx - Math.floor(fx);
+      const a = coarse[row0 + gx0] * (1 - tx) + coarse[row0 + gx1] * tx;
+      const b = coarse[row1 + gx0] * (1 - tx) + coarse[row1 + gx1] * tx;
+      const n = a * (1 - ty) + b * ty;
+      const fine = hash2i(x * 3 + 11, y * 5 + 7);
+      const pebble = hash2i((x >> 1) * 17 + 5, (y >> 1) * 19 + 13);
+      let val = 0.87 + 0.17 * n + 0.055 * (fine - 0.5) + 0.045 * (pebble - 0.5);
+      val = Math.max(0.70, Math.min(1.09, val));
+      const q = Math.round(val * 255);
+      const i = (outRow + x) * 4;
+      d[i] = d[i + 1] = d[i + 2] = q;
+      d[i + 3] = 255;
+    }
   }
   ctx.putImageData(img, 0, 0);
   terrainDetailTex = new THREE.CanvasTexture(cv);
   terrainDetailTex.wrapS = terrainDetailTex.wrapT = THREE.RepeatWrapping;
   terrainDetailTex.repeat.set(64, 64);
-  terrainDetailTex.anisotropy = 4;
+  terrainDetailTex.anisotropy = _worldMaxAniso();
   terrainDetailTex.needsUpdate = true;
   return terrainDetailTex;
 }
@@ -1616,40 +1672,68 @@ function farShellMat() {
   });
 }
 
-// ---------- procedural surface textures (canvas noise, no assets) ----------
+// ---------- procedural surface textures (512px canvas noise, no assets) ----------
 const _surfTexCache = {};
 function surfaceTexture(kind) {
   if (_surfTexCache[kind]) return _surfTexCache[kind];
-  const S = 256;
+  const S = 512;
   const cv = document.createElement('canvas');
   cv.width = cv.height = S;
   const ctx = cv.getContext('2d');
   const img = ctx.createImageData(S, S);
+  const d = img.data;
   // per-surface noise character: frequency, contrast, directional stretch
   const P = {
-    stone: { f: 5, amp: 0.15, su: 1,   sv: 1   },
-    rock:  { f: 4, amp: 0.24, su: 1,   sv: 1   },
+    stone: { f: 5, amp: 0.16, su: 1,   sv: 1   },
+    rock:  { f: 4, amp: 0.25, su: 1,   sv: 1   },
     rust:  { f: 4, amp: 0.30, su: 3.5, sv: 0.45 }, // horizontal streaks
-    metal: { f: 8, amp: 0.10, su: 5,   sv: 0.8 },
-    wood:  { f: 3, amp: 0.26, su: 0.5, sv: 4   }, // vertical grain
-    dirt:  { f: 6, amp: 0.20, su: 1,   sv: 1   },
+    metal: { f: 8, amp: 0.11, su: 5,   sv: 0.8 },
+    wood:  { f: 3, amp: 0.27, su: 0.5, sv: 4   }, // vertical grain
+    dirt:  { f: 6, amp: 0.21, su: 1,   sv: 1   },
   }[kind] || { f: 5, amp: 0.16, su: 1, sv: 1 };
   const seedU = kind.length * 7.3, seedV = kind.length * 3.1;
-  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-    const u = x / S, v = y / S;
-    const n = fbm(u * P.f * P.su + seedU, v * P.f * P.sv - seedV, 4);
-    const fine = hash2i(x * 7 + 3, y * 13 + 5);
-    let val = 1 + (n - 0.5) * 2 * P.amp + (fine - 0.5) * 0.05;
-    val = Math.max(0.55, Math.min(1.15, val));
-    const q = Math.round(val * 255);
-    const i = (y * S + x) * 4;
-    img.data[i] = img.data[i + 1] = img.data[i + 2] = q;
-    img.data[i + 3] = 255;
+  // Coarse 128x128 fbm grid upsampled bilinearly + crisp 512px directional micro-detail
+  const G = 128;
+  const coarse = new Float32Array(G * G);
+  for (let gy = 0; gy < G; gy++) {
+    const v = gy / G;
+    for (let gx = 0; gx < G; gx++) {
+      coarse[gy * G + gx] = fbm((gx / G) * P.f * P.su + seedU, v * P.f * P.sv - seedV, 4);
+    }
+  }
+  const isWood = kind === 'wood';
+  const isMetal = kind === 'metal' || kind === 'rust';
+  for (let y = 0; y < S; y++) {
+    const fy = (y / S) * G;
+    const gy0 = Math.floor(fy) & (G - 1);
+    const gy1 = (gy0 + 1) & (G - 1);
+    const ty = fy - Math.floor(fy);
+    const row0 = gy0 * G, row1 = gy1 * G;
+    const outRow = y * S;
+    for (let x = 0; x < S; x++) {
+      const fx = (x / S) * G;
+      const gx0 = Math.floor(fx) & (G - 1);
+      const gx1 = (gx0 + 1) & (G - 1);
+      const tx = fx - Math.floor(fx);
+      const a = coarse[row0 + gx0] * (1 - tx) + coarse[row0 + gx1] * tx;
+      const b = coarse[row1 + gx0] * (1 - tx) + coarse[row1 + gx1] * tx;
+      const n = a * (1 - ty) + b * ty;
+      const fine = hash2i(x * 7 + 3, y * 13 + 5);
+      const grain = isWood ? hash2i(x * 11 + 1, (y >> 3) * 3 + 7)
+        : isMetal ? hash2i((x >> 3) * 5 + 3, y * 9 + 1)
+        : hash2i((x >> 1) * 13 + 7, (y >> 1) * 17 + 11);
+      let val = 1 + (n - 0.5) * 2 * P.amp + (fine - 0.5) * 0.065 + (grain - 0.5) * 0.055;
+      val = Math.max(0.52, Math.min(1.16, val));
+      const q = Math.round(val * 255);
+      const i = (outRow + x) * 4;
+      d[i] = d[i + 1] = d[i + 2] = q;
+      d[i + 3] = 255;
+    }
   }
   ctx.putImageData(img, 0, 0);
   const tex = new THREE.CanvasTexture(cv);
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 4;
+  tex.anisotropy = _worldMaxAniso();
   tex.needsUpdate = true;
   _surfTexCache[kind] = tex;
   return tex;
@@ -1738,7 +1822,7 @@ function phTexture(id, kind) {
   });
   if (!tex.image) tex.image = phPlaceholder(); // never null while the JPG streams in
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 4;
+  tex.anisotropy = _worldMaxAniso();
   if (kind === 'diff') tex.colorSpace = THREE.SRGBColorSpace;
   _phTexCache[key] = tex;
   return tex;
@@ -1954,7 +2038,9 @@ function deformFarShell(x, z, r) {
   for (let i = 0; i < pos.count; i++) {
     const dx = pos.getX(i) - x, dz = pos.getZ(i) - z;
     if (dx * dx + dz * dz > r2) continue;
-    pos.setY(i, heightAt(pos.getX(i), pos.getZ(i)) - 0.4);
+    const wx = pos.getX(i), wz = pos.getZ(i);
+    const h = heightAt(wx, wz);
+    pos.setY(i, h - 0.4 - ((wz > 214 && h < -0.15) ? 2.0 : 0));
     dirty = true;
   }
   if (!dirty) return;
@@ -2364,25 +2450,41 @@ const MINIMAP_RES = 512; // ~6.25 m/px — hi-res enough for a local radar crop
 const MINIMAP_VIEW = 400; // world metres across the radar circle
 minimapBase.width = minimapBase.height = MINIMAP_RES;
 let minimapCtx = null;
-function initMinimap() {
+let _minimapTerrainImg = null;
+function initMinimap(forceTerrain) {
   const ctx = minimapBase.getContext('2d');
-  const img = ctx.createImageData(MINIMAP_RES, MINIMAP_RES);
-  for (let py = 0; py < MINIMAP_RES; py++) {
-    for (let px = 0; px < MINIMAP_RES; px++) {
-      const wx = (px / (MINIMAP_RES - 1) - 0.5) * WORLD_SIZE;
-      const wz = (py / (MINIMAP_RES - 1) - 0.5) * WORLD_SIZE;
-      const h = heightAt(wx, wz);
-      let r, g, b;
-      if (h < WATER_Y) { r = 30; g = 70; b = 110; }
-      else {
-        const c = terrainColor(wx, wz, h, undefined, false);
-        r = c.r * 255; g = c.g * 255; b = c.b * 255;
+  if (!_minimapTerrainImg || forceTerrain) {
+    const img = ctx.createImageData(MINIMAP_RES, MINIMAP_RES);
+    const d = img.data;
+    const srWaterY = (typeof SOUTH_RIVER_CFG !== 'undefined') ? SOUTH_RIVER_CFG.waterY : WATER_Y;
+    // Sample terrain on a 2x2 pixel stride (256x256 = 65k evals vs 262k) and fill 2x2 blocks,
+    // caching the base terrain buffer so repeat initMinimap calls (e.g. buildMasterPlanCity)
+    // only repaint crisp 512px roads/buildings instead of stalling startup.
+    for (let py = 0; py < MINIMAP_RES; py += 2) {
+      const wz = ((py + 0.5) / (MINIMAP_RES - 1) - 0.5) * WORLD_SIZE;
+      const inSouth = wz > 214;
+      for (let px = 0; px < MINIMAP_RES; px += 2) {
+        const wx = ((px + 0.5) / (MINIMAP_RES - 1) - 0.5) * WORLD_SIZE;
+        const h = heightAt(wx, wz);
+        let r, g, b;
+        if (h < WATER_Y || (inSouth && h < srWaterY)) { r = 34; g = 78; b = 108; }
+        else {
+          const c = terrainColor(wx, wz, h, undefined, false);
+          r = (c.r * 255) | 0; g = (c.g * 255) | 0; b = (c.b * 255) | 0;
+        }
+        const i00 = (py * MINIMAP_RES + px) * 4;
+        const i10 = i00 + 4;
+        const i01 = i00 + MINIMAP_RES * 4;
+        const i11 = i01 + 4;
+        d[i00] = d[i10] = d[i01] = d[i11] = r;
+        d[i00 + 1] = d[i10 + 1] = d[i01 + 1] = d[i11 + 1] = g;
+        d[i00 + 2] = d[i10 + 2] = d[i01 + 2] = d[i11 + 2] = b;
+        d[i00 + 3] = d[i10 + 3] = d[i01 + 3] = d[i11 + 3] = 255;
       }
-      const i = (py * MINIMAP_RES + px) * 4;
-      img.data[i] = r; img.data[i + 1] = g; img.data[i + 2] = b; img.data[i + 3] = 255;
     }
+    _minimapTerrainImg = img;
   }
-  ctx.putImageData(img, 0, 0);
+  ctx.putImageData(_minimapTerrainImg, 0, 0);
   // roads — dark asphalt strips so the street grid reads on the radar.
   // Authored network only (SETTLEMENT.paths); generated curb spurs are
   // sub-pixel at this zoom anyway.

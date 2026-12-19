@@ -559,9 +559,11 @@ function updateTarget() {
         selBox.position.copy(rn.position);
         selBox.quaternion.copy(rn.quaternion);
       }
-    } else if ((tk.target.kind === 'struct_comp' || tk.target.kind === 'struct_rebar' || tk.target.kind === 'struct_debris') && tk.target.rec) {
+    } else if ((tk.target.kind === 'struct_comp' || tk.target.kind === 'struct_rebar' || tk.target.kind === 'struct_debris' ||
+                ((tk.target.kind === 'building' || tk.target.kind === 'nature') && !b)) && tk.target.rec && tk.target.rec.pos) {
       selBox.position.copy(tk.target.rec.pos);
-      selBox.quaternion.copy(tk.target.rec.quat);
+      if (tk.target.rec.quat) selBox.quaternion.copy(tk.target.rec.quat);
+      else selBox.quaternion.set(0, 0, 0, 1);
     } else if (tk.target.kind === 'voronoi_wall' || !b) {
       selBox.position.copy(tk.target.point);
       if (tk.target.normal) {
@@ -947,7 +949,7 @@ function seizeTarget(t, forceHeavyRoot) {
     };
   }
   // grabbing a pinned object releases the pin first — it comes to your hand
-  const pi = tk.holds.findIndex(h => h.body === t.body || h.rec === t.rec);
+  const pi = tk.holds.findIndex(h => (t.body && h.body === t.body) || h.rec === t.rec);
   if (pi >= 0) { const ph = tk.holds[pi]; tk.holds.splice(pi, 1); unpinHold(ph); }
   // breakable site dressing (windows) shatters instead of being seized
   if (t.kind === 'site') {
@@ -1064,6 +1066,12 @@ function seizeTarget(t, forceHeavyRoot) {
     const dyn = typeof activateMicroProp === 'function' ? activateMicroProp(t.rec) : null;
     if (!dyn) { tk.lastUseT = nowSec(); return; }
     t.kind = 'microdyn'; t.rec = dyn; t.body = dyn.body; t.drone = null;
+  }
+  if (t.kind === 'building' && !t.body && typeof ensureBuildingBlockBody === 'function') {
+    t.body = ensureBuildingBlockBody(t.rec);
+  } else if (t.kind === 'nature' && !t.body && typeof ensureNatureBody === 'function') {
+    ensureNatureBody(t.rec);
+    t.body = t.rec.body;
   }
   tk.held = { kind: t.kind, rec: t.rec, drone: t.drone, body: t.body, mass };
   tk.tetherSrc = null; // a successful seize cancels any armed tether
@@ -1414,9 +1422,10 @@ function tetherSrcValid(c) {
   if (!r || r.dead === true) return false;
   if (c.kind === 'struct_comp') return r.state !== 'broken' && !!(c.body ? c.body.position : r.pos);
   if (c.kind === 'struct_rebar') return !r.dead && !!(c.body ? c.body.position : r.pos);
+  if (c.kind === 'building') return r.state !== 'dead' && !!(c.body ? c.body.position : r.pos);
+  if (c.kind === 'nature') return !r.dead && !!(c.body ? c.body.position : r.pos);
   if (!c.body || !c.body.position) return false;
   if (c.kind === 'microprop' && r.activated) return false;
-  if (c.kind === 'building' && r.state === 'dead') return false;
   return true;
 }
 
@@ -2303,7 +2312,7 @@ function tryToggleHold() {
   if (tk.held) { pinHeldObject(); return; }
   const t = tk.target;
   if (!t) { audioDenied(); return; }
-  const i = tk.holds.findIndex(h => h.body === t.body || h.rec === t.rec);
+  const i = tk.holds.findIndex(h => (t.body && h.body === t.body) || h.rec === t.rec);
   if (i >= 0) {
     const h = tk.holds[i];
     tk.holds.splice(i, 1);
@@ -2317,7 +2326,8 @@ function tryToggleHold() {
     const cost = TK.holdDrainBase + h.mass * TK.holdDrainMass;
     uiToast('PINNED', h.kind + ' — ' + cost.toFixed(1) + ' tk/s');
     audioGrab();
-    fxGrabBurst(t.body.position);
+    const fp = (h.body && h.body.position) || (t.body && t.body.position) || (t.rec && t.rec.pos);
+    if (fp) fxGrabBurst(fp);
   } else audioDenied();
 }
 
