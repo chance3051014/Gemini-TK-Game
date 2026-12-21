@@ -31,12 +31,38 @@ function makePool(additive, size, opacity) {
 }
 let poolAdd, poolSoft;
 const _fxCol = new THREE.Color();
+const _soundRings = [];
+const MAX_SOUND_RINGS = 6;
+let _soundRingGeo = null;
+
+function _initSoundRings() {
+  if (_soundRings.length || typeof scene === 'undefined' || !scene) return;
+  _soundRingGeo = new THREE.RingGeometry(0.84, 1.0, 28);
+  _soundRingGeo.rotateX(-Math.PI / 2);
+  for (let i = 0; i < MAX_SOUND_RINGS; i++) {
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0xffc45c,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+    });
+    const mesh = new THREE.Mesh(_soundRingGeo, mat);
+    mesh.visible = false;
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+    _soundRings.push({ mesh, mat, t: 0, dur: 0.65, maxR: 6 });
+  }
+}
+
 function initFX() {
   poolAdd = makePool(true, 0.32, 0.95);
   poolSoft = makePool(false, 0.55, 0.55);
   for (let i = 0; i < PMAX; i++) { poolAdd.pos[i * 3 + 1] = -9999; poolSoft.pos[i * 3 + 1] = -9999; }
   poolAdd.pts.geometry.attributes.position.needsUpdate = true;
   poolSoft.pts.geometry.attributes.position.needsUpdate = true;
+  _initSoundRings();
 }
 
 function resetFX() {
@@ -46,6 +72,10 @@ function resetFX() {
     for (let i = 0; i < PMAX; i++) pool.pos[i * 3 + 1] = -9999;
     pool.pts.geometry.attributes.position.needsUpdate = true;
     pool.dirty = false;
+  }
+  for (let i = 0; i < _soundRings.length; i++) {
+    _soundRings[i].t = 0;
+    _soundRings[i].mesh.visible = false;
   }
 }
 
@@ -133,6 +163,22 @@ function fxDashTrail(x, y, z, dx, dz) {
   }
 }
 
+// Subtle expanding ground ring cue for prop-impact sound distractions
+let _soundRingHead = 0;
+function fxSoundRing(x, y, z, radius) {
+  if (!_soundRings.length) _initSoundRings();
+  if (!_soundRings.length) return;
+  const r = _soundRings[_soundRingHead % _soundRings.length];
+  _soundRingHead++;
+  r.mesh.position.set(x, y + 0.12, z);
+  r.mesh.scale.set(0.35, 1, 0.35);
+  r.mesh.visible = true;
+  r.mat.opacity = 0.42;
+  r.dur = 0.62;
+  r.t = r.dur;
+  r.maxR = Math.max(2.6, Math.min(11.0, (radius || 14) * 0.42));
+}
+
 function updateFX(dt) {
   const fadeExp = Math.max(0.01, dt * 60);
   for (const pool of [poolAdd, poolSoft]) {
@@ -159,5 +205,18 @@ function updateFX(dt) {
     attr.needsUpdate = true;
     colAttr.needsUpdate = true;
     pool.dirty = alive > 0;
+  }
+  for (let i = 0; i < _soundRings.length; i++) {
+    const r = _soundRings[i];
+    if (r.t <= 0) continue;
+    r.t -= dt;
+    if (r.t <= 0) {
+      r.mesh.visible = false;
+      continue;
+    }
+    const u = 1 - r.t / r.dur;
+    const sc = 0.35 + (r.maxR - 0.35) * (1 - (1 - u) * (1 - u));
+    r.mesh.scale.set(sc, 1, sc);
+    r.mat.opacity = 0.42 * (1 - u) * (1 - u);
   }
 }

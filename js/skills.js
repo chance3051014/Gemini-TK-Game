@@ -1,402 +1,489 @@
 // ============================================================
-// skills.js — TK skill tree + character menu (TAB).
-// The player wakes with only TK GRAB; every other power is a node
-// in the tree, bought with skill points (+1 per TK level, +1 per
-// boss kill — see progression.js). TAB opens a pause menu styled
-// like the ESC overlay with SKILLS / INVENTORY views; it does NOT
-// behave like ESC — it owns its own overlay and toggles closed.
-// While open, uiModalOpen suppresses the pause overlay and the
-// missing pointer lock pauses the sim like any menu.
-// ============================================================
+// skills.js — Natural TK Level Unlocks + Compact TAB Upgrade &
+// Specialization Menu (Core Stat Upgrades + Freely Swappable
+// A/B Mods for Slot [1] Gravel Pouch and Slot [2] Debris Shield).
 //
-// FILE MAP:
-//   tree data (nodes/edges/reqs) · unlock state helpers ·
-//   menu plumbing (tabs, open/close) · skill tree render ·
-//   pan/zoom nav · inventory + stats panel
+// Core verbs unlock automatically by TK mastery level (zero
+// prereq chains or point-gating on core verbs). Level-up and
+// boss points upgrade Max HP, TK Energy Max, and TK Energy Regen.
+// ============================================================
 
-// ---------- tree data ----------
-// x/y are pixel positions in a 1600×1000 world — bigger than the
-// viewport on purpose: the player drags to pan and scrolls to zoom.
-// Nodes render as blank state-colored squares; hover shows a popup.
-// minLevel gates a node behind TK mastery even when its parent is
-// unlocked and points are banked.
-const SKILL_NODES = [
-  { id: 'grab',  name: 'Grab',    cost: 0, x: 800, y: 560, req: null,
-    keys: 'LMB',  desc: 'Seize matter — carry it at arm\'s length, release to throw. The root of everything.' },
-  { id: 'shove', name: 'Shove',   cost: 1, x: 800, y: 340, req: 'grab',
-    keys: 'RMB',  desc: 'Tap: a radial shockwave shoves everything near your aim — 10 damage to enemies caught in it.' },
-  { id: 'hurl',  name: 'Hurl',    cost: 2, x: 800, y: 120, req: 'shove',
-    keys: 'RMB',  desc: 'While holding: an aimed hurl launches the object down your sight line. The arc preview shows the landing.' },
-  { id: 'guided', name: 'Guided Hurl', cost: 3, x: 800, y: 40, req: 'hurl',
-    keys: 'RMB hold', desc: 'Hold RMB while holding: the hurl steers toward your live aim point until you release or it lands. Tap RMB for a normal hurl.' },
-  { id: 'guided2', name: 'Guided Hurl II', cost: 5, x: 1140, y: 40, req: 'guided',
-    keys: 'RMB hold', desc: 'Deeper attunement — homing correction is ~60% stronger and guidance lasts ~5s instead of 3.2s.' },
-  { id: 'guided3', name: 'Guided Hurl III', cost: 8, x: 1340, y: 160, req: 'guided2',
-    keys: 'RMB hold', desc: 'Sharper still — correction more than doubles and guidance stretches to ~7s.' },
-  { id: 'eternalPull', name: 'Undying Pull', cost: 10, x: 1340, y: 320, req: 'guided3',
-    keys: 'RMB hold', desc: 'The pull never lets go — unlimited guidance time at the strongest correction the tree offers.' },
-  { id: 'seismic', name: 'Seismic Grip', cost: 12, x: 1500, y: 320, req: 'eternalPull', minLevel: 40,
-    keys: 'LMB hold', desc: 'Hold LMB on a building block — every few seconds your grip spreads to attached blocks, tearing a chunk of the structure free. Bigger tears need higher mastery.' },
-  { id: 'pull',  name: 'Pull',    cost: 2, x: 540, y: 340, req: 'shove', minLevel: 5,
-    keys: 'Ctrl+RMB', desc: 'Tractor pull — a gravity well drags objects toward your aim, and reels held objects back to you. Strengthens at level 5.' },
-  { id: 'pin',   name: 'Pin',     cost: 2, x: 1140, y: 560, req: 'grab', minLevel: 4,
-    keys: 'MMB',  desc: 'Freeze objects, enemies and doors in place. Each pin drains TK every second; empty focus releases all. Strengthens at level 4.' },
-  { id: 'hover', name: 'Hover',   cost: 3, x: 800, y: 800, req: 'grab', minLevel: 8,
-    keys: 'Space', desc: 'Powered flight — gravity lets go. W/S follow your gaze: look up to climb, down to dive. Drains TK. Unlocks at level 8.' },
+const NATURAL_UNLOCKS = [
+  { id: 'grab',       level: 1,    name: 'GRAB & THROW',   keys: 'LMB / RMB',  desc: 'Seize props and enemies, launch aimed throws with soft in-flight homing.' },
+  { id: 'gravel',     level: 1,    name: 'GRAVEL POUCH',   keys: 'Slot [1]',   desc: 'Always-available 4-shot pebble burst with ground-swirl palm reload.' },
+  { id: 'hover',      level: 1,    name: 'TK HOVER',       keys: 'Space ×2',   desc: 'Telekinetic glide & lift (accessible for testing; efficiency scales with level).' },
+  { id: 'shove',      level: 2,    name: 'SHOVE',          keys: 'RMB',        desc: 'Kinetic shockwave pulse — knocks enemies back and clears loose clutter.' },
+  { id: 'pin',        level: 4,    name: 'PIN',            keys: 'MMB',        desc: 'Freeze props or enemies mid-air, draining TK per second.' },
+  { id: 'pull',       level: 5,    name: 'PULL',           keys: 'Ctrl + RMB', desc: 'Toggle tractor pull to yank distant props, cover, and targets toward you.' },
+  { id: 'shield',     level: 7,    name: 'DEBRIS SHIELD',  keys: 'Slot [2]',   desc: 'Snap an orbiting curved cluster of concrete shards to intercept gunfire.' },
+  { id: 'gravel6',    level: 12,   name: 'GRAVEL +2 PIPS', keys: 'Slot [1]',   desc: 'Expands Gravel Pouch to 6/6 charges with faster reload and tighter orbit.' },
+  { id: 'structural', level: 21,   name: 'STRUCTURAL TEAR',keys: 'LMB / R',    desc: 'Rip attached concrete walls, columns, and slabs directly off buildings.' },
+  { id: 'massPin',    level: null, name: 'MASS PIN ULT',   keys: 'Slot [4]',   desc: 'Reserved for future multi-target Mass Pin Ultimate.' },
 ];
-// edges: [parentId, childId] — drawn as curved lines on the tree
-const SKILL_EDGES = [
-  ['grab', 'shove'], ['shove', 'pull'], ['shove', 'hurl'], ['hurl', 'guided'],
-  ['guided', 'guided2'], ['guided2', 'guided3'], ['guided3', 'eternalPull'],
-  ['eternalPull', 'seismic'],
-  ['grab', 'pin'], ['grab', 'hover'],
-];
-const SKILL_BY_ID = {};
-for (const n of SKILL_NODES) SKILL_BY_ID[n.id] = n;
-const SKILL_TREE_W = 1600, SKILL_TREE_H = 1000, SKILL_CX = 800, SKILL_CY = 500;
 
-// ---------- state helpers ----------
+const ABILITY_MODS = [
+  {
+    slotKey: 'gravel',
+    slotLabel: 'SLOT [1]',
+    title: 'GRAVEL POUCH',
+    unlockId: 'gravel',
+    unlockLevel: 1,
+    options: [
+      {
+        id: 'scatter',
+        tag: 'MOD A',
+        code: 'SCAT',
+        name: 'Scattershot',
+        summary: '5-chip tight fan · wider stagger · easy glass/lamp breaks · louder distraction',
+      },
+      {
+        id: 'slug',
+        tag: 'MOD B',
+        code: 'SLUG',
+        name: 'Condensed Slug',
+        summary: 'Compressed single slug · +38% speed · +55% damage · flatter arc & tighter homing',
+      },
+    ],
+  },
+  {
+    slotKey: 'shield',
+    slotLabel: 'SLOT [2]',
+    title: 'DEBRIS SHIELD',
+    unlockId: 'shield',
+    unlockLevel: 7,
+    options: [
+      {
+        id: 'wide',
+        tag: 'MOD A',
+        code: 'WIDE',
+        name: 'Wide Guard',
+        summary: 'Broad curved shard wall (±78° arc) · forgiving coverage against crossfire',
+      },
+      {
+        id: 'deflect',
+        tag: 'MOD B',
+        code: 'DFLT',
+        name: 'Deflect',
+        summary: 'Dense high-RPM ring (±48° arc) · reflects incoming bullets back at shooters',
+      },
+    ],
+  },
+];
+
+// Retired legacy guided chain — soft in-flight homing is always handled natively by tk.js
+const _RETIRED_SKILLS = { guided: 1, guided2: 1, guided3: 1, eternalPull: 1 };
+
+function _unlockLevelFor(id) {
+  if (_RETIRED_SKILLS[id]) return Infinity;
+  const u = (typeof TK_UPGRADES !== 'undefined' && TK_UPGRADES.unlocks) ? TK_UPGRADES.unlocks : null;
+  if (u && Object.prototype.hasOwnProperty.call(u, id)) {
+    return u[id] === null ? Infinity : u[id];
+  }
+  const rec = NATURAL_UNLOCKS.find(n => n.id === id);
+  if (rec) return rec.level === null ? Infinity : rec.level;
+  return 1;
+}
+
 function skillUnlocked(id) {
-  const n = SKILL_BY_ID[id];
-  if (!n) return false;
-  if (!n.cost) return true; // root is always known
-  return !!(prog.skills && prog.skills[id]);
+  if (_RETIRED_SKILLS[id]) return false;
+  if (id === 'grab' || id === 'gravel' || id === 'hurl' || id === 'hover') return true;
+  if (id === 'seismic' || id === 'structural') return (prog.level || 1) >= _unlockLevelFor('structural');
+  const req = _unlockLevelFor(id);
+  if (!Number.isFinite(req)) return false;
+  return (prog.level || 1) >= req;
 }
-function skillReqMet(n) { return !n.req || skillUnlocked(n.req); }
-function skillLevelMet(n) { return !n.minLevel || prog.level >= n.minLevel; }
-function skillPoints() { return prog.points || 0; }
 
-// powers call this when the player tries a locked ability — throttled toast
-let _denyT = 0;
+function skillPoints() {
+  return prog.points || 0;
+}
+
 function denySkill(id) {
-  const now = performance.now() / 1000;
-  if (now - _denyT < 1.6) return;
-  _denyT = now;
-  const n = SKILL_BY_ID[id];
-  uiToast('LOCKED', (n ? n.name : id) + ' — press TAB to spend points');
+  const rec = NATURAL_UNLOCKS.find(n => n.id === id);
+  const label = rec ? rec.name : String(id || 'ABILITY').toUpperCase();
+  const req = _unlockLevelFor(id);
   if (typeof audioDenied === 'function') audioDenied();
+  if (typeof uiToast === 'function') {
+    if (!Number.isFinite(req)) {
+      uiToast(label + ' — RESERVED', 'slot [4] reserved for future Mass Pin Ultimate');
+    } else {
+      uiToast(label + ' LOCKED', 'unlocks naturally at TK level ' + req);
+    }
+  }
 }
 
-function unlockSkill(id) {
-  const n = SKILL_BY_ID[id];
-  if (!n || skillUnlocked(id)) return;
-  if (!skillReqMet(n)) { uiToast('SEALED', 'requires ' + SKILL_BY_ID[n.req].name); audioDenied(); return; }
-  if (!skillLevelMet(n)) { uiToast('SEALED', 'requires TK level ' + n.minLevel); audioDenied(); return; }
-  if (skillPoints() < n.cost) { uiToast('NO POINTS', 'need ' + n.cost + ' — earn them by leveling'); audioDenied(); return; }
-  prog.points -= n.cost;
-  prog.skills[id] = true;
+// ---------- Core Stat Upgrades (spend upgrade points) ----------
+function statUpgradeSpec(statId) {
+  return (typeof TK_UPGRADES !== 'undefined' && TK_UPGRADES.stats) ? TK_UPGRADES.stats[statId] : null;
+}
+
+function statUpgradeCost(statId) {
+  const spec = statUpgradeSpec(statId);
+  if (!spec) return Infinity;
+  const rank = typeof tkStatRank === 'function' ? tkStatRank(statId) : ((prog.stats && prog.stats[statId]) || 0);
+  if (rank >= spec.maxRank) return null;
+  return spec.costs[rank] !== undefined ? spec.costs[rank] : spec.costs[spec.costs.length - 1];
+}
+
+function upgradeStat(statId) {
+  const spec = statUpgradeSpec(statId);
+  if (!spec) return false;
+  if (!prog.stats) prog.stats = { maxHp: 0, tkMax: 0, tkRegen: 0 };
+  const rank = prog.stats[statId] || 0;
+  if (rank >= spec.maxRank) {
+    if (typeof audioDenied === 'function') audioDenied();
+    return false;
+  }
+  const cost = statUpgradeCost(statId);
+  if (skillPoints() < cost) {
+    if (typeof audioDenied === 'function') audioDenied();
+    if (typeof uiToast === 'function') uiToast('NEED ' + cost + ' PT' + (cost > 1 ? 'S' : ''), 'level up TK mastery to earn upgrade points');
+    return false;
+  }
+  prog.points -= cost;
+  prog.stats[statId] = rank + 1;
+
+  if (statId === 'maxHp' && typeof player !== 'undefined' && player && !player.dead) {
+    const cap = typeof playerMaxHp === 'function' ? playerMaxHp() : (100 + prog.stats.maxHp * 20);
+    player.hp = Math.min(cap, player.hp + (spec.perRank || 20));
+  } else if (statId === 'tkMax' && typeof tk !== 'undefined' && tk && typeof tkEnergyMax === 'function') {
+    tk.energy = Math.min(tkEnergyMax(), tk.energy + tkEnergyMax() * 0.15);
+  }
+
   saveProgress(true);
-  uiToast('UNLOCKED', n.name + ' — ' + n.keys);
-  if (typeof audioLevelUp === 'function') audioLevelUp(); else if (typeof audioUi === 'function') audioUi();
+  if (typeof audioLevelUp === 'function') audioLevelUp();
+  if (typeof uiToast === 'function') uiToast(spec.name + ' TIER ' + prog.stats[statId], 'upgrade applied');
   refreshSkillMenu();
+  return true;
 }
 
-// ---------- menu plumbing ----------
-let tabMenuOpen = false;
-let tabRefs = null;
-
-function tabRefsInit() {
-  if (tabRefs) return tabRefs;
-  tabRefs = {
-    menu: document.getElementById('tabMenu'),
-    invTab: document.getElementById('tabInvTab'),
-    skillsTab: document.getElementById('tabSkillsTab'),
-    ptsBadge: document.getElementById('tabPtsBadge'),
-    closeBtn: document.getElementById('tabCloseBtn'),
-    invPanel: document.getElementById('tabInvPanel'),
-    skillsPanel: document.getElementById('tabSkillsPanel'),
-    pts: document.getElementById('skillPoints'),
-    treeWrap: document.getElementById('skillTreeWrap'),
-    world: document.getElementById('skillWorld'),
-    edges: document.getElementById('skillEdges'),
-    nodes: document.getElementById('skillNodes'),
-    tip: document.getElementById('skillTip'),
-    invBody: document.getElementById('invPanelBody'),
-  };
-  return tabRefs;
+// ---------- Freely Swappable A/B Specializations (0 respec cost) ----------
+function setAbilityMod(slotKey, modId) {
+  const group = ABILITY_MODS.find(g => g.slotKey === slotKey);
+  if (!group) return false;
+  const opt = group.options.find(o => o.id === modId);
+  if (!opt) return false;
+  if (!prog.mods) prog.mods = { gravel: 'scatter', shield: 'wide' };
+  if (prog.mods[slotKey] === modId) return true;
+  prog.mods[slotKey] = modId;
+  saveProgress(true);
+  if (typeof audioUi === 'function') audioUi();
+  if (typeof uiRefreshHotbar === 'function') uiRefreshHotbar();
+  if (typeof uiToast === 'function') uiToast(group.title + ' — ' + opt.name.toUpperCase(), 'mod active (free swap anytime)');
+  refreshSkillMenu();
+  return true;
 }
 
-// folder-tab views: 'inv' is the default TAB landing; 'skills' only
-// renders when its tab is clicked — the two views take each other's
-// place inside the same panel
-function showTabView(view) {
-  const r = tabRefsInit();
-  const v = view === 'skills' ? 'skills' : 'inv';
-  r.invTab.classList.toggle('active', v === 'inv');
-  r.skillsTab.classList.toggle('active', v === 'skills');
-  r.invPanel.classList.toggle('hidden', v !== 'inv');
-  r.skillsPanel.classList.toggle('hidden', v !== 'skills');
-  if (v === 'skills') renderSkillTree();
-  if (v === 'inv') renderInvPanel();
+// ---------- TAB menu (folder tabs: INVENTORY | UPGRADES) ----------
+let tabOpen = false;
+let activeTab = 'inv';
+const tabDom = {};
+
+function updatePtsBadge() {
+  if (!tabDom.ptsBadge) return;
+  const pts = skillPoints();
+  tabDom.ptsBadge.textContent = pts > 0 ? String(pts) : '';
+  tabDom.ptsBadge.classList.toggle('hidden', pts <= 0);
+}
+
+function setTabView(name) {
+  activeTab = name;
+  if (tabDom.invTab)    tabDom.invTab.classList.toggle('active', name === 'inv');
+  if (tabDom.skillsTab) tabDom.skillsTab.classList.toggle('active', name === 'skills');
+  if (tabDom.invPanel)    tabDom.invPanel.classList.toggle('hidden', name !== 'inv');
+  if (tabDom.skillsPanel) tabDom.skillsPanel.classList.toggle('hidden', name !== 'skills');
+  if (name === 'inv') renderInvPanel();
+  else renderUpgradeMenu();
 }
 
 function openTabMenu() {
-  if (!uiStarted || player.dead || tabMenuOpen) return;
-  if (typeof playerControlActive === 'function' && !playerControlActive()) return;
-  tabMenuOpen = true;
-  uiModalOpen = true; // suppresses PAUSED overlay on pointerlockchange
-  tabRefsInit().menu.style.display = 'flex';
-  showTabView('inv'); // TAB lands on INVENTORY — the folder tabs switch views
-  refreshSkillMenu(); // fresh point count on the SKILLS tab badge
-  document.exitPointerLock(); // frees the cursor; sim pauses on lost lock
+  if (!tabDom.menu) return;
+  tabOpen = true;
+  uiModalOpen = true;
+  if (document.pointerLockElement && document.exitPointerLock) document.exitPointerLock();
+  if (typeof refs !== 'undefined' && refs && refs.pauseOverlay) refs.pauseOverlay.style.display = 'none';
+  tabDom.menu.style.display = 'flex';
+  updatePtsBadge();
+  setTabView('inv');
+  if (typeof audioUi === 'function') audioUi();
 }
 
 function closeTabMenu() {
-  if (!tabMenuOpen) return;
-  tabMenuOpen = false;
+  if (!tabOpen) return;
+  tabOpen = false;
   uiModalOpen = false;
-  tabRefsInit().menu.style.display = 'none';
-  if (typeof renderer !== 'undefined' && renderer.domElement)
+  if (tabDom.menu) tabDom.menu.style.display = 'none';
+  if (typeof renderer !== 'undefined' && renderer && renderer.domElement && renderer.domElement.requestPointerLock) {
     renderer.domElement.requestPointerLock();
+  }
+  if (typeof audioUi === 'function') audioUi();
 }
 
 function refreshSkillMenu() {
-  if (!tabMenuOpen) return;
-  const r = tabRefsInit();
-  // unspent-point badge rides on the SKILLS folder tab
+  updatePtsBadge();
+  if (!tabOpen) return;
+  if (activeTab === 'skills') renderUpgradeMenu();
+  else renderInvPanel();
+}
+
+// ---------- Render Compact TAB Upgrades & Specializations ----------
+function _formatStatValue(statId, rank) {
+  const spec = statUpgradeSpec(statId);
+  if (!spec) return '';
+  if (statId === 'maxHp') {
+    const base = (typeof PLAYER !== 'undefined' && PLAYER && PLAYER.hpMax) ? PLAYER.hpMax : 100;
+    return (base + rank * (spec.perRank || 20)) + ' HP';
+  }
+  if (statId === 'tkMax') {
+    const pct = rank * (spec.perRankPct || 15);
+    return '+' + pct + '% (' + Math.round(tkEnergyMax()) + ')';
+  }
+  if (statId === 'tkRegen') {
+    const pct = rank * (spec.perRankPct || 16);
+    return '+' + pct + '% (' + tkRegen().toFixed(1) + '/s)';
+  }
+  return 'Tier ' + rank;
+}
+
+function _formatStatNext(statId, rank) {
+  const spec = statUpgradeSpec(statId);
+  if (!spec || rank >= spec.maxRank) return 'MAX';
+  if (statId === 'maxHp') return '+' + (spec.perRank || 20) + ' HP';
+  if (statId === 'tkMax') return '+' + (spec.perRankPct || 15) + '% MAX';
+  if (statId === 'tkRegen') return '+' + (spec.perRankPct || 16) + '%/s';
+  return '+1 TIER';
+}
+
+function renderUpgradeMenu() {
+  if (!tabDom.root) return;
   const pts = skillPoints();
-  r.ptsBadge.textContent = pts ? String(pts) : '';
-  r.ptsBadge.classList.toggle('hidden', !pts);
-  if (!r.skillsPanel.classList.contains('hidden')) renderSkillTree();
-  if (!r.invPanel.classList.contains('hidden')) renderInvPanel();
-}
-
-function initSkillMenu() {
-  const r = tabRefsInit();
-  if (!r.menu) return;
-
-  // TAB toggles this menu — it is NOT the ESC/pause path. Only reachable
-  // while pointer-locked (i.e. actually playing); closes on second press.
-  document.addEventListener('keydown', (e) => {
-    if (e.code !== 'Tab') {
-      if (e.code === 'Escape' && tabMenuOpen) closeTabMenu();
-      return;
-    }
-    e.preventDefault();
-    if (e.repeat) return;
-    if (tabMenuOpen) { closeTabMenu(); return; }
-    if (document.pointerLockElement === renderer.domElement) openTabMenu();
-  });
-
-  r.invTab.addEventListener('click', () => { if (typeof audioUi === 'function') audioUi(); showTabView('inv'); });
-  r.skillsTab.addEventListener('click', () => { if (typeof audioUi === 'function') audioUi(); showTabView('skills'); });
-  r.closeBtn.addEventListener('click', () => { if (typeof audioUi === 'function') audioUi(); closeTabMenu(); });
-  r.menu.addEventListener('click', (e) => { if (e.target === r.menu) closeTabMenu(); });
-  initTreeNav();
-}
-initSkillMenu();
-
-// ---------- skill tree render ----------
-function nodeState(n) {
-  if (skillUnlocked(n.id)) return 'unlocked';
-  if (skillReqMet(n) && skillLevelMet(n) && skillPoints() >= n.cost) return 'avail';
-  return 'locked';
-}
-
-// status line shown in the hover popup — why it is / isn't clickable
-function nodeStatusText(n, st) {
-  if (st === 'unlocked') return 'UNLOCKED';
-  if (st === 'avail') return `CLICK TO UNLOCK — ${n.cost} PT${n.cost > 1 ? 'S' : ''}`;
-  if (!skillReqMet(n)) return 'REQUIRES ' + SKILL_BY_ID[n.req].name;
-  if (!skillLevelMet(n)) return `REQUIRES TK LEVEL ${n.minLevel}`;
-  return `NEED ${n.cost} POINT${n.cost > 1 ? 'S' : ''} — HAVE ${skillPoints()}`;
-}
-
-function showNodeTip(n, st) {
-  const r = tabRefsInit();
-  const costTxt = n.cost ? `${n.cost} skill point${n.cost > 1 ? 's' : ''}` : 'core — always known';
-  // flip below the node when it's near the top of the world
-  const below = n.y < 150;
-  r.tip.innerHTML =
-    `<div class="tip-name">${n.name} <span class="tip-keys">${n.keys}</span></div>` +
-    `<div class="tip-cost">${costTxt}</div>` +
-    `<div class="tip-status ${st}">${nodeStatusText(n, st)}</div>` +
-    `<div class="tip-desc">${n.desc}</div>`;
-  r.tip.className = 'skill-tip ' + st + (below ? ' below' : '');
-  r.tip.style.left = n.x + 'px';
-  r.tip.style.top = (below ? n.y + 34 : n.y - 34) + 'px';
-}
-function hideNodeTip() { tabRefsInit().tip.className = 'skill-tip hidden'; }
-
-function renderSkillTree() {
-  const r = tabRefsInit();
-  r.pts.textContent = `${skillPoints()} skill point${skillPoints() === 1 ? '' : 's'} available — click a glowing node to unlock`;
-
-  // edges — quadratic curves bowed away from the tree center
-  let svg = '';
-  const pos = {};
-  for (const n of SKILL_NODES) pos[n.id] = n;
-  for (const [pid, cid] of SKILL_EDGES) {
-    const a = pos[pid], b = pos[cid];
-    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-    let dx = mx - SKILL_CX, dy = my - SKILL_CY;
-    const dl = Math.hypot(dx, dy) || 1;
-    const cx = mx + (dx / dl) * 34, cy = my + (dy / dl) * 34;
-    const lit = skillUnlocked(pid) && skillReqMet(SKILL_BY_ID[cid]);
-    svg += `<path class="sk-edge${lit ? ' lit' : ''}" d="M ${a.x} ${a.y} Q ${cx} ${cy} ${b.x} ${b.y}"/>`;
+  if (tabDom.pts) {
+    tabDom.pts.innerHTML =
+      '<span>TK LEVEL <b>' + prog.level + '</b></span>' +
+      '<span class="upg-sep">·</span>' +
+      '<span>UPGRADE POINTS <b class="' + (pts > 0 ? 'upg-pts-hot' : '') + '">' + pts + '</b></span>' +
+      '<span class="upg-sep">·</span>' +
+      '<span class="upg-hint">A/B mods swap freely at any time</span>';
   }
-  r.edges.setAttribute('viewBox', `0 0 ${SKILL_TREE_W} ${SKILL_TREE_H}`);
-  r.edges.innerHTML = svg;
 
-  // nodes — blank squares; all info lives in the hover popup
-  r.nodes.innerHTML = '';
-  for (const n of SKILL_NODES) {
-    const st = nodeState(n);
-    const el = document.createElement('div');
-    el.className = 'skill-node ' + st + (n.cost ? '' : ' root');
-    el.style.left = n.x + 'px';
-    el.style.top = n.y + 'px';
-    el.addEventListener('mouseenter', () => showNodeTip(n, st));
-    el.addEventListener('mouseleave', hideNodeTip);
-    el.addEventListener('click', () => {
-      if (typeof audioUi === 'function') audioUi();
-      if (st === 'unlocked') { showNodeTip(n, st); return; }
-      unlockSkill(n.id); // handles req/points feedback + refresh
-    });
-    r.nodes.appendChild(el);
+  tabDom.root.innerHTML = '';
+
+  // 1) Core Stat Upgrades (spend points)
+  const statSec = document.createElement('div');
+  statSec.className = 'upg-section';
+  const statHdr = document.createElement('div');
+  statHdr.className = 'upg-sec-hdr';
+  statHdr.innerHTML = '<span>CORE STATS</span><span class="upg-sec-sub">SPEND LEVEL-UP POINTS</span>';
+  statSec.appendChild(statHdr);
+
+  const statGrid = document.createElement('div');
+  statGrid.className = 'upg-stat-grid';
+  for (const statId of ['maxHp', 'tkMax', 'tkRegen']) {
+    const spec = statUpgradeSpec(statId);
+    if (!spec) continue;
+    const rank = typeof tkStatRank === 'function' ? tkStatRank(statId) : 0;
+    const cost = statUpgradeCost(statId);
+    const maxed = cost === null;
+    const afford = !maxed && pts >= cost;
+
+    const card = document.createElement('div');
+    card.className = 'upg-stat-card' + (maxed ? ' maxed' : afford ? ' avail' : '');
+    let pipsHtml = '';
+    for (let p = 0; p < spec.maxRank; p++) {
+      pipsHtml += '<i class="upg-pip' + (p < rank ? ' on' : '') + '"></i>';
+    }
+    card.innerHTML =
+      '<div class="upg-stat-top">' +
+        '<span class="upg-stat-name">' + spec.name + '</span>' +
+        '<span class="upg-stat-val">' + _formatStatValue(statId, rank) + '</span>' +
+      '</div>' +
+      '<div class="upg-pips">' + pipsHtml + '<span class="upg-tier-lbl">' + rank + '/' + spec.maxRank + '</span></div>' +
+      '<div class="upg-stat-desc">' + spec.desc + '</div>';
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'upg-buy-btn' + (maxed ? ' is-max' : '');
+    btn.disabled = maxed || !afford;
+    btn.textContent = maxed
+      ? 'MAXED'
+      : ('UPGRADE ' + _formatStatNext(statId, rank) + ' · ' + cost + ' PT' + (cost > 1 ? 'S' : ''));
+    btn.addEventListener('click', () => upgradeStat(statId));
+    card.appendChild(btn);
+    statGrid.appendChild(card);
   }
-  hideNodeTip();
-  centerTreeOnce();
-}
+  statSec.appendChild(statGrid);
+  tabDom.root.appendChild(statSec);
 
-// ---------- pan / zoom ----------
-// view = screen transform of the world: screen = world*scale + offset
-const treeView = { x: 0, y: 0, z: 1 };
-let treeCentered = false, treeDrag = null, treeJustDragged = false;
+  // 2) Freely Swappable A/B Specializations
+  const modSec = document.createElement('div');
+  modSec.className = 'upg-section';
+  const modHdr = document.createElement('div');
+  modHdr.className = 'upg-sec-hdr';
+  modHdr.innerHTML = '<span>ABILITY MODS</span><span class="upg-sec-sub">FREE A/B SWAP · ZERO RESPEC COST</span>';
+  modSec.appendChild(modHdr);
 
-function applyTreeView() {
-  const r = tabRefsInit();
-  if (r.world) r.world.style.transform =
-    `translate(${treeView.x}px, ${treeView.y}px) scale(${treeView.z})`;
-}
+  const modGrid = document.createElement('div');
+  modGrid.className = 'upg-mod-grid';
+  for (const group of ABILITY_MODS) {
+    const unlocked = skillUnlocked(group.unlockId);
+    const activeId = typeof tkActiveMod === 'function' ? tkActiveMod(group.slotKey) : group.options[0].id;
+    const box = document.createElement('div');
+    box.className = 'upg-mod-box' + (unlocked ? '' : ' mod-locked');
 
-// keep the world covering the viewport (with margin); center when zoomed out
-function clampTreeView() {
-  const r = tabRefsInit();
-  const rect = r.treeWrap.getBoundingClientRect();
-  const vw = rect.width, vh = rect.height;
-  if (!vw || !vh) { applyTreeView(); return; } // headless/stub — skip clamp
-  const M = 90, W = SKILL_TREE_W * treeView.z, H = SKILL_TREE_H * treeView.z;
-  if (W <= vw - M * 2) treeView.x = (vw - W) / 2;
-  else treeView.x = Math.min(M, Math.max(vw - M - W, treeView.x));
-  if (H <= vh - M * 2) treeView.y = (vh - H) / 2;
-  else treeView.y = Math.min(M, Math.max(vh - M - H, treeView.y));
-  applyTreeView();
-}
+    const titleRow = document.createElement('div');
+    titleRow.className = 'upg-mod-head';
+    titleRow.innerHTML =
+      '<span><b>' + group.slotLabel + '</b> ' + group.title + '</span>' +
+      '<span class="upg-mod-state ' + (unlocked ? 'ready' : 'locked') + '">' +
+        (unlocked ? 'ACTIVE' : ('UNLOCKS LV ' + group.unlockLevel)) +
+      '</span>';
+    box.appendChild(titleRow);
 
-// first open frames the GRAB core dead-center
-function centerTreeOnce() {
-  if (treeCentered) return;
-  treeCentered = true;
-  const r = tabRefsInit();
-  const rect = r.treeWrap.getBoundingClientRect();
-  const grab = SKILL_BY_ID.grab;
-  treeView.x = (rect.width || SKILL_TREE_W) / 2 - grab.x * treeView.z;
-  treeView.y = (rect.height || SKILL_TREE_H) / 2 - grab.y * treeView.z;
-  clampTreeView();
-}
-
-function initTreeNav() {
-  const r = tabRefsInit();
-  if (!r.treeWrap || r.treeWrap._treeNav) return;
-  r.treeWrap._treeNav = true;
-
-  r.treeWrap.addEventListener('pointerdown', (e) => {
-    treeJustDragged = false;
-    treeDrag = { sx: e.clientX, sy: e.clientY, x: treeView.x, y: treeView.y, moved: false };
-    r.treeWrap.classList.add('dragging');
-    // NOTE: no setPointerCapture here — capturing on pointerdown retargets
-    // the click to the wrap and node unlock handlers never fire. Capture
-    // engages lazily once the drag threshold is crossed (below).
-  });
-  r.treeWrap.addEventListener('pointermove', (e) => {
-    if (!treeDrag) return;
-    const dx = e.clientX - treeDrag.sx, dy = e.clientY - treeDrag.sy;
-    if (!treeDrag.moved && Math.hypot(dx, dy) < 6) return; // click, not drag
-    if (!treeDrag.moved) {
-      treeDrag.moved = true;
-      if (r.treeWrap.setPointerCapture) {
-        try { r.treeWrap.setPointerCapture(e.pointerId); } catch (_) {}
-      }
+    const seg = document.createElement('div');
+    seg.className = 'upg-mod-seg';
+    for (const opt of group.options) {
+      const isOn = activeId === opt.id;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'upg-mod-opt' + (isOn ? ' selected' : '');
+      b.innerHTML =
+        '<div class="upg-mod-opt-top"><span class="upg-mod-tag">' + opt.tag + '</span><b>' + opt.name + '</b></div>' +
+        '<div class="upg-mod-opt-desc">' + opt.summary + '</div>';
+      b.addEventListener('click', () => setAbilityMod(group.slotKey, opt.id));
+      seg.appendChild(b);
     }
-    treeView.x = treeDrag.x + dx;
-    treeView.y = treeDrag.y + dy;
-    clampTreeView();
-  });
-  const endDrag = (e) => {
-    if (treeDrag && treeDrag.moved) treeJustDragged = true;
-    // release before the click event dispatches so it targets the node
-    if (e && e.pointerId !== undefined && r.treeWrap.releasePointerCapture) {
-      try { r.treeWrap.releasePointerCapture(e.pointerId); } catch (_) {}
-    }
-    treeDrag = null;
-    r.treeWrap.classList.remove('dragging');
-  };
-  r.treeWrap.addEventListener('pointerup', endDrag);
-  r.treeWrap.addEventListener('pointercancel', endDrag);
+    box.appendChild(seg);
+    modGrid.appendChild(box);
+  }
+  modSec.appendChild(modGrid);
+  tabDom.root.appendChild(modSec);
 
-  // a click that ends a drag must not also trigger a node unlock
-  r.treeWrap.addEventListener('click', (e) => {
-    if (!treeJustDragged) return;
-    treeJustDragged = false;
-    e.stopPropagation();
-    e.preventDefault();
-  }, true);
+  // 3) Natural Level Unlock Schedule (compact overview)
+  const unlSec = document.createElement('div');
+  unlSec.className = 'upg-section';
+  const unlHdr = document.createElement('div');
+  unlHdr.className = 'upg-sec-hdr';
+  unlHdr.innerHTML = '<span>NATURAL LEVEL UNLOCKS</span><span class="upg-sec-sub">AUTO-UNLOCKED BY TK LEVEL</span>';
+  unlSec.appendChild(unlHdr);
 
-  // scroll zooms toward the cursor
-  r.treeWrap.addEventListener('wheel', (e) => {
-    e.preventDefault();
-    const rect = r.treeWrap.getBoundingClientRect();
-    const cx = e.clientX - rect.left, cy = e.clientY - rect.top;
-    const z2 = Math.min(2.4, Math.max(0.45, treeView.z * Math.exp(-e.deltaY * 0.0013)));
-    const k = z2 / treeView.z;
-    treeView.x = cx - (cx - treeView.x) * k;
-    treeView.y = cy - (cy - treeView.y) * k;
-    treeView.z = z2;
-    clampTreeView();
-  }, { passive: false });
+  const unlGrid = document.createElement('div');
+  unlGrid.className = 'upg-unlock-grid';
+  for (const item of NATURAL_UNLOCKS) {
+    const isReserved = item.level === null;
+    const isUnlocked = !isReserved && skillUnlocked(item.id);
+    const row = document.createElement('div');
+    row.className = 'upg-unlock-row' + (isUnlocked ? ' unlocked' : isReserved ? ' reserved' : ' locked');
+    row.innerHTML =
+      '<span class="upg-lv">' + (isReserved ? 'SOON' : ('LV ' + item.level)) + '</span>' +
+      '<span class="upg-un-name">' + item.name + '</span>' +
+      '<span class="upg-un-key">' + item.keys + '</span>';
+    unlGrid.appendChild(row);
+  }
+  unlSec.appendChild(unlGrid);
+  tabDom.root.appendChild(unlSec);
 }
 
-// ---------- inventory + stats panel ----------
+// Keep legacy symbol name so callers or tests invoking renderSkillTree() work seamlessly
+const renderSkillTree = renderUpgradeMenu;
+
+// ---------- inventory view inside the TAB menu ----------
 function renderInvPanel() {
-  const r = tabRefsInit();
-  let html = '<div id="invPanelBody"><div id="invSlotsCol">';
+  if (!tabDom.invBody) return;
+  const gs = typeof getGravelPouchState === 'function'
+    ? getGravelPouchState()
+    : { charges: 4, maxCharges: 4, reloading: false };
+  const gravelMod = typeof tkActiveMod === 'function' ? tkActiveMod('gravel') : 'scatter';
+  const shieldMod = typeof tkActiveMod === 'function' ? tkActiveMod('shield') : 'wide';
+  const shieldUnlocked = skillUnlocked('shield');
+  const maxHp = typeof playerMaxHp === 'function' ? playerMaxHp() : PLAYER.hpMax;
+
+  let slotsHtml = '';
   for (let i = 0; i < INV_SIZE; i++) {
-    const s = inv.slots[i];
-    html += `<div class="invp-slot${i === inv.active && s ? ' active' : ''}${!s ? ' empty' : ''}">` +
-      `<span class="inv-key">${i + 1}</span>` +
-      `<span class="invp-name">${s ? PROP_TYPES[s.type].name : '— empty —'}</span>` +
-      `<span class="inv-count">${s && s.count > 1 ? '×' + s.count : ''}</span></div>`;
+    if (i === 0) {
+      const act = inv.gravelEquipped ? ' active' : '';
+      slotsHtml += `<div class="invp-slot${act}"><span class="inv-key">1</span>` +
+        `<span class="invp-name">GRAVEL · ${gravelMod === 'slug' ? 'SLUG' : 'SCAT'}</span>` +
+        `<span class="inv-count">${gs.charges}/${gs.maxCharges}</span></div>`;
+    } else if (i === 1) {
+      const act = (typeof invIsShieldEquipped === 'function' && invIsShieldEquipped()) ? ' active' : '';
+      const cls = shieldUnlocked ? act : ' empty';
+      slotsHtml += `<div class="invp-slot${cls}"><span class="inv-key">2</span>` +
+        `<span class="invp-name">${shieldUnlocked ? ('SHIELD · ' + (shieldMod === 'deflect' ? 'DFLT' : 'WIDE')) : 'DEBRIS SHIELD'}</span>` +
+        `<span class="inv-count">${shieldUnlocked ? 'READY' : 'LV 7'}</span></div>`;
+    } else if (i === 3) {
+      slotsHtml += `<div class="invp-slot empty"><span class="inv-key">4</span>` +
+        `<span class="invp-name">MASS PIN</span>` +
+        `<span class="inv-count">SOON</span></div>`;
+    } else {
+      const s = inv.slots[i];
+      const act = (!inv.gravelEquipped && !(typeof invIsShieldEquipped === 'function' && invIsShieldEquipped()) && i === inv.active && s) ? ' active' : '';
+      const emp = s ? '' : ' empty';
+      slotsHtml += `<div class="invp-slot${act}${emp}"><span class="inv-key">${i + 1}</span>` +
+        `<span class="invp-name">${s ? PROP_TYPES[s.type].name : '— empty —'}</span>` +
+        `<span class="inv-count">${s && s.count > 1 ? '×' + s.count : ''}</span></div>`;
+    }
   }
-  html += '</div><div id="invStatsCol">';
-  const stat = (k, v) => `<div class="invp-stat"><span>${k}</span><b>${v}</b></div>`;
-  html += stat('TK MASTERY', `LV ${prog.level}${prog.level >= LEVEL_CAP ? ' · MAX' : ''} · ${Math.round(xpFrac() * 100)}%`);
-  html += stat('SKILL POINTS', String(skillPoints()));
-  html += stat('GOLD', String(gold()));
-  html += stat('LIFT CAPACITY', liftCap() + ' kg');
-  html += stat('TK ENERGY', Math.round(tkEnergyMax()));
-  html += stat('HOVER SPEED', hoverSpeedMax().toFixed(0) + ' m/s');
-  html += stat('PUSH / PULL RANGE', tkForceRange() + ' m');
-  html += stat('ASCENSIONS', String(prog.ascensions || 0));
-  html += stat('XP BONUS', '×' + xpMult());
-  html += stat('HEALTH', Math.ceil(player.hp) + ' / ' + PLAYER.hpMax);
-  // dev level grant — always on for playtesting; capped at LEVEL_CAP
-  html += `<div id="devRow"><button id="devLevelBtn" class="dev-btn">+10 LEVEL</button>` +
-    `<div class="ascend-hint">dev — grant 10 mastery levels</div></div>`;
-  // Ascend — only at the cap; two-step confirm because it wipes the cycle
-  if (canAscend()) {
-    html += `<div id="ascendRow"><button id="ascendBtn" class="ascend-btn">ASCEND</button>` +
-      `<div class="ascend-hint">resets level · skills · XP — permanent ×4 XP</div></div>`;
-  }
-  html += '</div></div>';
-  r.invBody.innerHTML = html;
-  const db = r.invBody.querySelector('#devLevelBtn');
-  if (db) db.addEventListener('click', () => { devLevelUp(10); renderInvPanel(); });
-  const ab = r.invBody.querySelector('#ascendBtn');
-  if (ab) ab.addEventListener('click', () => {
-    if (ab.dataset.armed) { delete ab.dataset.armed; ascend(); return; }
-    ab.dataset.armed = '1';
-    ab.textContent = 'SURE?';
-    setTimeout(() => { if (ab.isConnected && ab.dataset.armed) { delete ab.dataset.armed; ab.textContent = 'ASCEND'; } }, 4000);
+  const hp = typeof player !== 'undefined' ? Math.round(player.hp) : maxHp;
+  const ascRow = typeof canAscend === 'function' && canAscend()
+    ? `<div id="ascendRow"><button id="ascendBtn" type="button" class="ascend-btn">ASCEND</button>` +
+      `<div class="ascend-hint">resets level &amp; stats · permanent ×${xpMult() * 4} XP</div></div>` : '';
+  const devRow = prog.level < LEVEL_CAP
+    ? `<div id="devRow"><button id="devLvlBtn" type="button" class="dev-btn">+10 LEVEL</button></div>` : '';
+  const multStr = typeof xpMult === 'function' && xpMult() > 1 ? ` (×${xpMult()} XP)` : '';
+  tabDom.invBody.innerHTML =
+    `<div id="invSlotsCol">${slotsHtml}</div>` +
+    `<div id="invStatsCol">` +
+      `<div class="invp-stat"><span>TK MASTERY</span><b>LV ${prog.level}${multStr}</b></div>` +
+      `<div class="invp-stat"><span>LIFT CAPACITY</span><b>${liftCap()} kg</b></div>` +
+      `<div class="invp-stat"><span>REACH</span><b>${Math.round(tkRangeMax())} m</b></div>` +
+      `<div class="invp-stat"><span>TK ENERGY</span><b>${Math.round(tkEnergyMax())} · ${tkRegen().toFixed(1)}/s</b></div>` +
+      `<div class="invp-stat"><span>HEALTH</span><b>${hp} / ${maxHp}</b></div>` +
+      `<div class="invp-stat"><span>GOLD</span><b>${gold()} g</b></div>` +
+      `<div class="invp-stat"><span>UPGRADE POINTS</span><b>${skillPoints()}</b></div>` +
+      ascRow + devRow +
+    `</div>`;
+  const ab = document.getElementById('ascendBtn');
+  if (ab) ab.addEventListener('click', () => ascend());
+  const db = document.getElementById('devLvlBtn');
+  if (db) db.addEventListener('click', () => devLevelUp(10));
+}
+
+// ---------- init ----------
+function initSkills() {
+  tabDom.menu        = document.getElementById('tabMenu');
+  tabDom.invTab      = document.getElementById('tabInvTab');
+  tabDom.skillsTab   = document.getElementById('tabSkillsTab');
+  tabDom.ptsBadge    = document.getElementById('tabPtsBadge');
+  tabDom.closeBtn    = document.getElementById('tabCloseBtn');
+  tabDom.invPanel    = document.getElementById('tabInvPanel');
+  tabDom.skillsPanel = document.getElementById('tabSkillsPanel');
+  tabDom.invBody     = document.getElementById('invPanelBody');
+  tabDom.pts         = document.getElementById('skillPoints');
+  tabDom.root        = document.getElementById('upgradeMenuRoot');
+  if (!tabDom.menu) return;
+
+  if (tabDom.invTab)    tabDom.invTab.addEventListener('click',    () => setTabView('inv'));
+  if (tabDom.skillsTab) tabDom.skillsTab.addEventListener('click', () => setTabView('skills'));
+  if (tabDom.closeBtn)  tabDom.closeBtn.addEventListener('click',  () => closeTabMenu());
+
+  document.addEventListener('keydown', (e) => {
+    if (e.code === 'Tab' && !e.repeat) {
+      e.preventDefault();
+      if (tabOpen) { closeTabMenu(); return; }
+      if (!uiStarted || (typeof player !== 'undefined' && player.dead)) return;
+      if (typeof playerControlActive === 'function' && !playerControlActive()) return;
+      if (uiModalOpen) return;
+      openTabMenu();
+    } else if (e.code === 'Escape' && tabOpen) {
+      closeTabMenu();
+    }
   });
 }
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initSkills);
+else initSkills();
+
+window.skillUnlocked = skillUnlocked;
+window.upgradeStat = upgradeStat;
+window.setAbilityMod = setAbilityMod;
+window.NATURAL_UNLOCKS = NATURAL_UNLOCKS;
+window.ABILITY_MODS = ABILITY_MODS;

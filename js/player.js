@@ -19,12 +19,15 @@ const player = {
   hp: PLAYER.hpMax,
   trac: new THREE.Vector3(), // external accel (TK tractor pull), fed by environment.js
   lastDamageT: -99,
+  sinceDamageT: PLAYER.hpRegenDelay,
   bobT: 0,
   dead: false,
   god: false,      // debug/HUD toggle [U / ~] — blocks HP loss while preserving physics & AI
   hover: false,     // TK hover active — powered flight-lite, drains energy
   hoverFov: 0,      // smoothed FOV widen while hovering (speed-scaled)
   fovKick: 0,       // temporary FOV widen for speed feel
+  crouched: false,  // stealth crouch toggle [C]
+  crouchFrac: 0,    // smoothed 0..1 crouch blend for camera height
   respawnPos: new THREE.Vector3(SPAWN.x, 0, SPAWN.z),
 };
 const keys = {};
@@ -66,6 +69,7 @@ function initPlayer() {
       else if (e.code === 'Digit7') fpEquipWeapon(fpWeapon && fpWeapon.desired === 'club' ? 'none' : 'club');
       else if (e.code === 'KeyX') fpCycleWeapon();
       else if (e.code === 'KeyV') fpTriggerWeaponAttack();
+      else if (e.code === 'KeyC' && !player.hover) player.crouched = !player.crouched;
     }
   });
   window.addEventListener('keyup', (e) => { keys[e.code] = false; });
@@ -142,8 +146,13 @@ function updatePlayer(dt, time) {
   if (keys['KeyS'] || keys['ArrowDown']) iz += 1;
   if (keys['KeyA'] || keys['ArrowLeft']) ix -= 1;
   if (keys['KeyD'] || keys['ArrowRight']) ix += 1;
-  const sprint = keys['ShiftLeft'] || keys['ShiftRight'];
-  const speed = WALK_SPEED * (sprint ? SPRINT_MULT : 1);
+  const sprint = (keys['ShiftLeft'] || keys['ShiftRight']) && (ix !== 0 || iz !== 0);
+  if (sprint || player.hover) player.crouched = false;
+  const crouchRate = (typeof STEALTH !== 'undefined') ? STEALTH.crouchLerpRate : 11.0;
+  const crouchTarget = (player.crouched && player.grounded && !player.hover) ? 1 : 0;
+  player.crouchFrac = (player.crouchFrac || 0) + (crouchTarget - (player.crouchFrac || 0)) * Math.min(1, crouchRate * dt);
+  const crouchMult = player.crouched ? ((typeof STEALTH !== 'undefined') ? STEALTH.crouchSpeedMult : 0.56) : 1;
+  const speed = WALK_SPEED * (sprint ? SPRINT_MULT : crouchMult);
 
   // camera-relative move dir (yaw only)
   // F = (-sin yaw, -cos yaw), R = (cos yaw, -sin yaw); V = F*(-iz) + R*ix
@@ -216,9 +225,11 @@ function updatePlayer(dt, time) {
   player.vel.y += player.trac.y * dt;
   player.vel.z += player.trac.z * dt;
   if (player.grounded && keys['Space']) {
+    player.crouched = false;
     player.vel.y = JUMP_VEL;
     player.grounded = false;
-    audioStep(_playerSurface(false));
+    const _rfJ = (typeof weather !== 'undefined' && weather) ? (weather.rainF || 0) : 0;
+    audioStep(_playerSurface(false), { speed: 6.5, crouch: false, sprint: false, rainF: _rfJ });
   }
 
   const wasGrounded = player.grounded;
@@ -242,6 +253,7 @@ function updatePlayer(dt, time) {
     else if (tryMove(player.pos.x, nz)) { nx = player.pos.x; }
     else { nx = player.pos.x; nz = player.pos.z; }
   }
+  const prevY = player.pos.y;
   player.pos.x = nx; player.pos.z = nz;
   player.pos.y += player.vel.y * dt;
 
@@ -250,11 +262,48 @@ function updatePlayer(dt, time) {
   player.pos.x = Math.max(-lim, Math.min(lim, player.pos.x));
   player.pos.z = Math.max(-lim, Math.min(lim, player.pos.z));
 
-  // ---------- ground: continuous terrain + planar roads/sidewalks/plazas + props ----------
+  // ---------- ground: continuous terrain + planar roads/sidewalks/plazas + roofs + props ----------
   const terrainY = (typeof surfaceHeightAt === 'function')
     ? surfaceHeightAt(player.pos.x, player.pos.z)
     : heightAt(player.pos.x, player.pos.z);
   let ground = terrainY;
+  const supportCapY = Math.max(player.pos.y, prevY) + STEP_UP;
+  const mpActive = typeof WORLD_MASTER_PLAN !== 'undefined' && WORLD_MASTER_PLAN &&
+    typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER && MASTER_PLANNER.executed;
+  const roofMargin = PLAYER_RADIUS * 0.65;
+  // static building / structure roofs (AABB colliders — rotated MP buildings handled via OBB below)
+  if (typeof forEachCollisionBox === 'function') {
+    forEachCollisionBox(
+      player.pos.x - roofMargin, player.pos.x + roofMargin,
+      player.pos.z - roofMargin, player.pos.z + roofMargin,
+      (b) => {
+        if (!isFinite(b.minX + b.maxX + b.minZ + b.maxZ + b.y0 + b.y1)) return true;
+        if (mpActive && b.mpId) return true;
+        if ((b.maxX - b.minX) < 0.35 || (b.maxZ - b.minZ) < 0.35) return true;
+        if (player.pos.x > b.minX - roofMargin && player.pos.x < b.maxX + roofMargin &&
+            player.pos.z > b.minZ - roofMargin && player.pos.z < b.maxZ + roofMargin &&
+            b.y1 <= supportCapY && b.y1 > ground) {
+          ground = b.y1;
+        }
+        return true;
+      }
+    );
+  }
+  // Master Planner rotated-OBB building roofs
+  if (mpActive && MASTER_PLANNER.spatial && typeof MASTER_PLANNER.spatial.queryPoint === 'function') {
+    const mpRoofs = MASTER_PLANNER.spatial.queryPoint(player.pos.x, player.pos.z, ['building'], roofMargin);
+    for (let i = 0; i < mpRoofs.length; i++) {
+      const o = mpRoofs[i].obb;
+      if (!o || !isFinite(o.y0 + o.y1)) continue;
+      const dx = player.pos.x - o.x, dz = player.pos.z - o.z;
+      const lx = dx * o.cos - dz * o.sin;
+      const lz = dx * o.sin + dz * o.cos;
+      if (Math.abs(lx) <= o.hx + roofMargin && Math.abs(lz) <= o.hz + roofMargin &&
+          o.y1 <= supportCapY && o.y1 > ground) {
+        ground = o.y1;
+      }
+    }
+  }
   // props as platforms (approx top = center + support-ish)
   for (const rec of propBodies) {
     if (rec.dead) continue;
@@ -263,14 +312,14 @@ function updatePlayer(dt, time) {
     const rr = rec.radius + PLAYER_RADIUS * 0.6;
     if (dx * dx + dz * dz > rr * rr) continue;
     const top = p.y + Math.max(rec.support, rec.radius * 0.7);
-    if (top <= player.pos.y + STEP_UP && top > ground) ground = top;
+    if (top <= supportCapY && top > ground) ground = top;
   }
   // dynamic/held building blocks as platforms (rubble you can stand on)
   if (typeof buildingBlockColliders === 'function') {
     for (const b of buildingBlockColliders(player.pos.x, player.pos.z)) {
       if (player.pos.x > b.minX - PLAYER_RADIUS && player.pos.x < b.maxX + PLAYER_RADIUS &&
           player.pos.z > b.minZ - PLAYER_RADIUS && player.pos.z < b.maxZ + PLAYER_RADIUS &&
-          b.y1 <= player.pos.y + STEP_UP && b.y1 > ground) {
+          b.y1 <= supportCapY && b.y1 > ground) {
         ground = b.y1;
       }
     }
@@ -278,7 +327,7 @@ function updatePlayer(dt, time) {
   // camp hut floor — a raised platform you can stand on
   if (typeof hutFloorAt === 'function') {
     const ft = hutFloorAt(player.pos.x, player.pos.z, player.pos.y);
-    if (ft > ground && ft <= player.pos.y + STEP_UP) ground = ft;
+    if (ft > ground && ft <= supportCapY) ground = ft;
   }
   const onSupport = ground > terrainY + 0.08;
   if (player.pos.y <= ground) {
@@ -303,17 +352,26 @@ function updatePlayer(dt, time) {
     player.grounded = false;
   }
 
-  // rhythmic walking / sprinting footsteps (surface-aware)
+  // rhythmic walking / sprinting / crouching footsteps (surface & rain-aware)
   const moveSpd = Math.hypot(player.vel.x, player.vel.z);
-  if (player.grounded && moveSpd > 1.2) {
+  const minStepSpd = player.crouched ? 0.65 : 1.15;
+  const timePaused = typeof window !== 'undefined' && !!window.TIME_PAUSE;
+  if (!timePaused && player.grounded && moveSpd > minStepSpd) {
     player._stepAccum = (player._stepAccum || 0) + moveSpd * dt;
-    const stride = moveSpd > 9 ? 2.85 : 2.25;
+    const isSprinting = !player.crouched && (moveSpd > 9 || !!keys['ShiftLeft'] || !!keys['ShiftRight']);
+    const stride = player.crouched ? 1.65 : (isSprinting ? 2.78 : 2.20);
     if (player._stepAccum >= stride) {
       player._stepAccum = 0;
-      audioStep(_playerSurface(onSupport));
+      const rainF = (typeof weather !== 'undefined' && weather) ? (weather.rainF || 0) : 0;
+      audioStep(_playerSurface(onSupport), {
+        speed: moveSpd,
+        sprint: isSprinting,
+        crouch: !!player.crouched,
+        rainF,
+      });
     }
   } else {
-    player._stepAccum = 1.4; // crisp first step soon after moving again
+    player._stepAccum = player.crouched ? 1.05 : 1.4; // crisp first step soon after moving again
   }
 
   // slope slide — too steep, start sliding downhill
@@ -332,33 +390,59 @@ function updatePlayer(dt, time) {
 }
 
 function _playerSurface(onSupport) {
-  if (player.pos.y < WATER_Y + 0.3) return 'water';
-  if (onSupport) return 'stone';
-  if (typeof SETTLEMENT !== 'undefined' && SETTLEMENT) {
-    const dx = player.pos.x - SETTLEMENT.x, dz = player.pos.z - SETTLEMENT.z;
-    if (dx * dx + dz * dz < 145 * 145) return 'stone';
+  const px = player.pos.x, py = player.pos.y, pz = player.pos.z;
+  // 1) Arched south river bridge deck (z = 346..400, |x| <= 8.6)
+  if (pz >= 345.5 && pz <= 400.5 && Math.abs(px) <= 8.8 && py >= -0.25) {
+    return 'bridge';
   }
-  if (typeof SPAWN !== 'undefined' && SPAWN) {
-    const dx = player.pos.x - SPAWN.x, dz = player.pos.z - SPAWN.z;
-    if (dx * dx + dz * dz < 110 * 110) return 'stone';
+  // 2) Shallow water / river shoreline
+  if (py < WATER_Y + 0.3 || (pz >= 334 && py < -1.42)) return 'water';
+  if (onSupport) return 'sidewalk';
+  // 3) Paved roads & sidewalks (city streets, river-town Main St, connector, bridge approaches)
+  if (typeof isRoad === 'function' && isRoad(px, pz)) return 'asphalt';
+  if (pz >= 210 && pz <= 458) {
+    // River-town Main Street + sidewalks
+    if (typeof townMainStreetZ === 'function' && Math.abs(px) <= 148) {
+      const dMain = Math.abs(pz - townMainStreetZ(px));
+      if (dMain <= 5.4) return 'asphalt';
+      if (dMain <= 8.2) return 'sidewalk';
+    }
+    // North connector from city spine (z=210) to Main Street (z=314) & bridge north/south approaches
+    if (typeof townConnectorX === 'function' && pz <= 346) {
+      const dxConn = Math.abs(px - townConnectorX(pz));
+      if (dxConn <= 6.2) return 'asphalt';
+      if (dxConn <= 9.2) return 'sidewalk';
+    }
+    if (pz >= 330 && pz <= 458 && Math.abs(px) <= 6.2) return 'asphalt';
+    if (pz >= 330 && pz <= 458 && Math.abs(px) <= 8.8) return 'sidewalk';
+    return 'grass';
+  }
+  // 4) Brutalist city paved urban lots/plazas (z < 210)
+  if (pz <= 210 && pz >= -195 && Math.abs(px) <= 190) return 'sidewalk';
+  if (typeof SETTLEMENT !== 'undefined' && SETTLEMENT) {
+    const dx = px - SETTLEMENT.x, dz = pz - SETTLEMENT.z;
+    if (dx * dx + dz * dz < 145 * 145) return 'sidewalk';
   }
   return 'grass';
 }
 
 // ---------- collisions vs buildings & trees ----------
 function resolveStatics() {
-  const px = player.pos.x, pz = player.pos.z;
-  const py0 = player.pos.y + 0.25, py1 = player.pos.y + 1.75;
+  const feetY = player.pos.y;
+  const py0 = feetY + 0.25, py1 = feetY + 1.75;
+  const mpActive = typeof WORLD_MASTER_PLAN !== 'undefined' && WORLD_MASTER_PLAN &&
+    typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER && MASTER_PLANNER.executed;
 
   const pushOut = (b) => {
+    const cpx = player.pos.x, cpz = player.pos.z;
     // closest point on rect to player center
-    const cx = Math.max(b.minX, Math.min(px, b.maxX));
-    const cz = Math.max(b.minZ, Math.min(pz, b.maxZ));
-    const dx = px - cx, dz = pz - cz;
+    const cx = Math.max(b.minX, Math.min(cpx, b.maxX));
+    const cz = Math.max(b.minZ, Math.min(cpz, b.maxZ));
+    const dx = cpx - cx, dz = cpz - cz;
     const d = Math.sqrt(dx * dx + dz * dz);
     if (d >= PLAYER_RADIUS) return;
     if (d < 0.0001) { // center inside rect — push along smallest penetration
-      const pl = px - b.minX, pr = b.maxX - px, pt = pz - b.minZ, pb = b.maxZ - pz;
+      const pl = cpx - b.minX, pr = b.maxX - cpx, pt = cpz - b.minZ, pb = b.maxZ - cpz;
       const m = Math.min(pl, pr, pt, pb);
       if (m === pl) player.pos.x = b.minX - PLAYER_RADIUS;
       else if (m === pr) player.pos.x = b.maxX + PLAYER_RADIUS;
@@ -370,22 +454,29 @@ function resolveStatics() {
     }
   };
 
-  forEachCollisionBox(px - PLAYER_RADIUS, px + PLAYER_RADIUS, pz - PLAYER_RADIUS, pz + PLAYER_RADIUS, (b) => {
-    if (!isFinite(b.minX + b.maxX + b.minZ + b.maxZ + b.y0 + b.y1)) return true;
-    if (py1 < b.y0 || py0 > b.y1) return true;
-    if (px < b.minX - PLAYER_RADIUS || px > b.maxX + PLAYER_RADIUS) return true;
-    if (pz < b.minZ - PLAYER_RADIUS || pz > b.maxZ + PLAYER_RADIUS) return true;
-    pushOut(b);
-    return true;
-  });
+  forEachCollisionBox(
+    player.pos.x - PLAYER_RADIUS, player.pos.x + PLAYER_RADIUS,
+    player.pos.z - PLAYER_RADIUS, player.pos.z + PLAYER_RADIUS,
+    (b) => {
+      if (!isFinite(b.minX + b.maxX + b.minZ + b.maxZ + b.y0 + b.y1)) return true;
+      if (mpActive && b.mpId) return true; // exact rotated OBB resolved below
+      // Only push horizontally when vertically overlapping side walls (feet below roof top)
+      if (py1 < b.y0 || feetY >= b.y1 - STEP_UP) return true;
+      const cpx = player.pos.x, cpz = player.pos.z;
+      if (cpx < b.minX - PLAYER_RADIUS || cpx > b.maxX + PLAYER_RADIUS) return true;
+      if (cpz < b.minZ - PLAYER_RADIUS || cpz > b.maxZ + PLAYER_RADIUS) return true;
+      pushOut(b);
+      return true;
+    }
+  );
 
   // Master Planner rotated-OBB building collisions (handles orthogonal & 30-deg diagonal facades)
-  if (typeof WORLD_MASTER_PLAN !== 'undefined' && WORLD_MASTER_PLAN &&
-      typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER && MASTER_PLANNER.executed) {
+  if (mpActive) {
     const hits = MASTER_PLANNER.spatial.queryPoint(player.pos.x, player.pos.z, ['building'], PLAYER_RADIUS + 0.05);
     for (let i = 0; i < hits.length; i++) {
       const o = hits[i].obb;
-      if (py1 < o.y0 || py0 > o.y1) continue;
+      // Allow standing & walking cleanly on roofs when feet are at/above roof surface
+      if (py1 < o.y0 || feetY >= o.y1 - STEP_UP) continue;
       const dx = player.pos.x - o.x, dz = player.pos.z - o.z;
       const lx = dx * o.cos - dz * o.sin;
       const lz = dx * o.sin + dz * o.cos;
@@ -409,6 +500,8 @@ function resolveStatics() {
       player.pos.z = o.z - nlx * o.sin + nlz * o.cos;
     }
   }
+
+  const px = player.pos.x, pz = player.pos.z;
 
   // dynamic rubble + TK-held blocks (no static AABB — conservative world box)
   if (typeof buildingBlockColliders === 'function') {
@@ -447,9 +540,12 @@ function updateCamera(dt, time) {
   // head bob
   const hSpeed = Math.sqrt(player.vel.x * player.vel.x + player.vel.z * player.vel.z);
   if (player.grounded && hSpeed > 0.5) player.bobT += dt * hSpeed * 0.55;
-  const bob = Math.sin(player.bobT * 1.5) * 0.042 * Math.min(1, hSpeed / WALK_SPEED);
+  const cf = player.crouchFrac || 0;
+  const crouchEye = (typeof STEALTH !== 'undefined') ? STEALTH.crouchEyeHeight : 1.05;
+  const eyeH = EYE_HEIGHT + (crouchEye - EYE_HEIGHT) * cf;
+  const bob = Math.sin(player.bobT * 1.5) * 0.042 * (1 - 0.45 * cf) * Math.min(1, hSpeed / WALK_SPEED);
 
-  camera.position.set(player.pos.x, player.pos.y + EYE_HEIGHT + bob, player.pos.z);
+  camera.position.set(player.pos.x, player.pos.y + eyeH + bob, player.pos.z);
   camera.rotation.set(player.pitch, player.yaw, 0);
 
   // hover FX — energy shimmer underfoot + speed motes streaming behind
@@ -2227,6 +2323,8 @@ const _FP_ACTION_DUR = {
   throw: 0.33,
   heavy_grab: 0.42,
   heavy_throw: 0.50,
+  gravel_flick: 0.22,
+  gravel_reload: 1.10,
 };
 
 // Trigger a responsive first-person rebel hand animation or physical impulse.
@@ -2276,6 +2374,12 @@ function fpTriggerImpulse(kind, strength) {
     _fpSpr.kickV += 12.0 * s;
     _fpSpr.dipV -= 2.4 * s;
     _fpSpr.pitchV += 6.0 * s;
+  } else if (actName === 'gravel_flick') {
+    _fpSpr.kickV += 5.4 * s;
+    _fpSpr.pitchV -= 3.2 * s;
+  } else if (actName === 'gravel_reload') {
+    _fpSpr.dipV += 2.2 * s;
+    _fpSpr.pitchV -= 1.8 * s;
   }
 }
 
@@ -2287,6 +2391,8 @@ const _wpHitPt = new THREE.Vector3();
 function fpEquipWeapon(kind) {
   if (!fpWeapon) return false;
   const k = (kind === 'gun' || kind === 'club') ? kind : 'none';
+  if (k !== 'none' && typeof invUnequipGravel === 'function') invUnequipGravel();
+  if (k !== 'none' && typeof invUnequipShield === 'function') invUnequipShield();
   if (fpWeapon.desired === k && fpWeapon.active === k && fpWeapon.transition === 'idle') return false;
   fpWeapon.desired = k;
   if (k !== 'none') fpWeapon.lastEquipped = k;
@@ -2747,6 +2853,48 @@ function _fpEvalActionDelta(act, side) {
     d.splay = (-0.18 * coil + 0.98 * heave) * s;
     d.thumbCurl = (0.50 * coil - 0.36 * heave) * s;
     d.thumbSpread = 0.56 * heave * s;
+  } else if (act.name === 'gravel_flick') {
+    // Crisp, agile pebble-snap flick on the right hand
+    const snap = _fpBell(u, 0.30);
+    if (isR) {
+      d.px = -0.026 * snap * s;
+      d.py =  0.030 * snap * s;
+      d.pz = -0.095 * snap * s;
+      d.rx =  0.22 * snap * s;
+      d.ry =  0.14 * snap * s;
+      d.rz = -0.26 * snap * s;
+      d.forearmRoll = -0.18 * snap * s;
+      d.wristX = -0.44 * snap * s;
+      d.curl = -0.34 * snap * s;
+      d.splay = 0.56 * snap * s;
+      d.thumbCurl = -0.20 * snap * s;
+      d.thumbSpread = 0.28 * snap * s;
+    } else {
+      d.pz = 0.014 * snap * s;
+    }
+  } else if (act.name === 'gravel_reload') {
+    // Lower TK hand palm-down to gather rising gravel chips, cup palm as chips swirl in, then lift ready
+    const lower = u < 0.68 ? _fpBell(u / 0.68, 0.45) : 0;
+    const gather = _fpBell(u, 0.54);
+    const lift = u > 0.58 ? _fpBell((u - 0.58) / 0.42, 0.42) : 0;
+    if (isR) {
+      d.px = (-0.018 * gather - 0.028 * lift) * s;
+      d.py = (-0.115 * lower + 0.056 * lift) * s;
+      d.pz = (-0.068 * lower + 0.022 * lift) * s;
+      d.rx = (-0.42 * lower + 0.28 * lift) * s;
+      d.ry = (0.12 * gather) * s;
+      d.rz = (0.34 * lower - 0.16 * lift) * s;
+      d.forearmRoll = (0.38 * lower - 0.24 * lift) * s;
+      d.wristX = (0.48 * lower - 0.18 * lift) * s;
+      d.curl = (-0.28 * lower + 0.62 * lift) * s;
+      d.splay = (0.64 * lower - 0.20 * lift) * s;
+      d.thumbCurl = (-0.16 * lower + 0.44 * lift) * s;
+      d.thumbSpread = 0.34 * lower * s;
+    } else {
+      // Subtle grounding dip on left hand while gathering
+      d.py = -0.024 * gather * s;
+      d.rx = -0.08 * gather * s;
+    }
   }
   return d;
 }
@@ -3382,6 +3530,7 @@ function damagePlayer(dmg, src, fx, fz) {
   if (player.god) return;
   player.hp -= dmg;
   player.lastDamageT = performance.now() / 1000;
+  player.sinceDamageT = 0;
   uiDamageFlash();
   if (player.hp <= 0) {
     player.hp = 0;
@@ -3392,9 +3541,15 @@ function damagePlayer(dmg, src, fx, fz) {
 }
 function updateVitals(dt, time) {
   if (player.dead) return;
-  const now = performance.now() / 1000;
-  if (now - player.lastDamageT > PLAYER.hpRegenDelay && player.hp < PLAYER.hpMax) {
-    player.hp = Math.min(PLAYER.hpMax, player.hp + PLAYER.hpRegen * dt);
+  const delay = (typeof PLAYER !== 'undefined' && PLAYER.hpRegenDelay != null) ? PLAYER.hpRegenDelay : 3.0;
+  if (!Number.isFinite(player.sinceDamageT)) player.sinceDamageT = delay;
+  if (Number.isFinite(dt) && dt > 0) player.sinceDamageT += dt;
+  const maxHp = typeof playerMaxHp === 'function' ? playerMaxHp() : PLAYER.hpMax;
+  if (player.sinceDamageT >= delay && player.hp < maxHp) {
+    const regenRate = (typeof PLAYER !== 'undefined' && PLAYER.hpRegenPct)
+      ? (maxHp * PLAYER.hpRegenPct)
+      : (PLAYER.hpRegen || 15);
+    player.hp = Math.min(maxHp, player.hp + regenRate * dt);
   }
   // fast debris can bonk you — but a prop you just threw gets a short
   // grace window so it can't clip your own capsule and bounce backwards
@@ -3447,7 +3602,7 @@ function updateVitals(dt, time) {
 
 function respawnPlayer() {
   player.dead = false;
-  player.hp = PLAYER.hpMax;
+  player.hp = typeof playerMaxHp === 'function' ? playerMaxHp() : PLAYER.hpMax;
   player.pos.copy(player.respawnPos);
   // respawnPos.y can sit deliberately above terrain (spawn pad) —
   // never respawn *under* it
@@ -3457,6 +3612,7 @@ function respawnPlayer() {
   player.hoverFov = 0;
   player.fovKick = 0;
   player.lastDamageT = -99;
+  player.sinceDamageT = (typeof PLAYER !== 'undefined' && PLAYER.hpRegenDelay != null) ? PLAYER.hpRegenDelay : 3.0;
   // drop anything we were holding so it doesn't stay kinematic forever
   const heldEnemy = tk.held && tk.held.kind === 'enemy' ? tk.held.rec : null;
   if (tk.held) releaseHeld(0.2);

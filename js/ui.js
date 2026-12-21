@@ -30,6 +30,10 @@ function initUI() {
     hpFill: document.getElementById('hpFill'),
     hpWrap: document.getElementById('hpWrap'),
     hpGodBadge: document.getElementById('hpGodBadge'),
+    stealthHud: document.getElementById('stealthHud'),
+    stealthLabel: document.getElementById('stealthLabel'),
+    stealthCrouch: document.getElementById('stealthCrouch'),
+    stealthFill: document.getElementById('stealthFill'),
     godToggleBtn: document.getElementById('godToggleBtn'),
     godPauseBtn: document.getElementById('godPauseBtn'),
     coords: document.getElementById('coords'),
@@ -39,6 +43,7 @@ function initUI() {
     hitchTag: document.getElementById('hitchTag'),
     interactPrompt: document.getElementById('interactPrompt'),
     toast: document.getElementById('toast'),
+    xpPop: document.getElementById('xpPop'),
     alertTag: document.getElementById('alertTag'),
     minimap: document.getElementById('minimap'),
     vignette: document.getElementById('vignette'),
@@ -262,6 +267,24 @@ function uiToast(title, sub) {
   toastTimer = setTimeout(() => t.classList.remove('show'), 3400);
 }
 
+function uiXpPop(tag, amount, detail) {
+  const wrap = refs.xpPop;
+  if (!wrap || typeof wrap.appendChild !== 'function' || typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+  const el = document.createElement('div');
+  el.className = 'xp-pop-item';
+  const lbl = tag ? (' · ' + String(tag).toUpperCase()) : '';
+  const det = detail ? (' (' + detail + ')') : '';
+  el.textContent = `+${Math.round(amount || 0)} XP${lbl}${det}`;
+  wrap.appendChild(el);
+  // Keep stack compact (max 4 visible at once)
+  while (wrap.children && wrap.children.length > 4 && typeof wrap.removeChild === 'function' && wrap.firstChild) {
+    wrap.removeChild(wrap.firstChild);
+  }
+  setTimeout(() => {
+    if (el.parentNode && typeof el.parentNode.removeChild === 'function') el.parentNode.removeChild(el);
+  }, 1900);
+}
+
 // ---------- per-frame ----------
 let uiSlowT = 0.1, uiHitchT = 0;
 // Legacy verbose 1s ?prof stream (only when ?prof is explicitly in the URL;
@@ -326,7 +349,8 @@ function uiUpdate(dt) {
   if (isGod !== _lastGodUi) uiSyncGodMode();
   const isTimePaused = typeof window !== 'undefined' && !!window.TIME_PAUSE;
   if (isTimePaused !== _lastTimePauseUi) uiSyncTimePause();
-  const hpFrac = Math.max(0, player.hp / PLAYER.hpMax);
+  const maxHp = typeof playerMaxHp === 'function' ? playerMaxHp() : PLAYER.hpMax;
+  const hpFrac = Math.max(0, Math.min(1, player.hp / Math.max(1, maxHp)));
   refs.hpFill.style.width = (hpFrac * 100).toFixed(1) + '%';
   refs.hpFill.style.background = isGod
     ? 'linear-gradient(90deg, #e0a82e, #ffe066)'
@@ -366,14 +390,23 @@ function uiUpdate(dt) {
       (prog.points ? ` · PTS ${prog.points}` : '') +
       (typeof natureConceal === 'function' && natureConceal(player.pos.x, player.pos.z) > 0.4 ? ' · HIDING' : '');
     const pull = typeof tk !== 'undefined' && tk.pullMode;
-    const heavy = typeof tk !== 'undefined' && (tk.heavyGrab || (tk.held && (tk.held.kind === 'struct_root' || tk.held.kind === 'heavy_group' || tk.held.heavyPull)));
+    const smallMulti = typeof tk !== 'undefined' && tk.held && tk.held.isSmallMulti && tk.held.members;
+    const heavy = typeof tk !== 'undefined' && (tk.heavyGrab || (tk.held && !tk.held.isSmallMulti && (tk.held.kind === 'struct_root' || tk.held.kind === 'heavy_group' || tk.held.heavyPull)));
     const tether = typeof tk !== 'undefined' && (tk.tetherSrc || (tk.held && tk.held.tether));
     const seismic = typeof tk !== 'undefined' && tk.held && tk.held.cluster && tk.held.cluster.blocks.length > 1;
     const wpActive = (typeof fpWeapon !== 'undefined' && fpWeapon && fpWeapon.active !== 'none' && fpWeapon.equipW > 0.45 && fpWeapon.tkTuck < 0.45)
       ? fpWeapon.active : null;
-    if (seismic || heavy || tether || (typeof tk !== 'undefined' && tk.held)) {
-      refs.modeTag.textContent = seismic ? 'TK SEISMIC' : heavy ? 'TK HEAVY' : tether ? 'TK TETHER' : pull ? 'TK PULL' : 'TK HOLD';
+    if (seismic || heavy || smallMulti || tether || (typeof tk !== 'undefined' && tk.held)) {
+      refs.modeTag.textContent = seismic ? 'TK SEISMIC' : smallMulti ? ('TK MULTI ×' + tk.held.members.length) : heavy ? 'TK HEAVY' : tether ? 'TK TETHER' : pull ? 'TK PULL' : 'TK HOLD';
       refs.modeTag.className = 'pull';
+    } else if (typeof invIsShieldEquipped === 'function' && invIsShieldEquipped()) {
+      const sm = typeof tkActiveMod === 'function' ? tkActiveMod('shield') : 'wide';
+      refs.modeTag.textContent = sm === 'deflect' ? 'SHIELD · DEFLECT [2]' : 'SHIELD · WIDE [2]';
+      refs.modeTag.className = 'pull';
+    } else if (typeof invIsGravelEquipped === 'function' && invIsGravelEquipped()) {
+      const gm = typeof tkActiveMod === 'function' ? tkActiveMod('gravel') : 'scatter';
+      refs.modeTag.textContent = gm === 'slug' ? 'GRAVEL · SLUG [1]' : 'GRAVEL · SCAT [1]';
+      refs.modeTag.className = 'push';
     } else if (wpActive === 'gun') {
       refs.modeTag.textContent = 'SIDEARM [6/X]';
       refs.modeTag.className = 'push';
@@ -381,8 +414,33 @@ function uiUpdate(dt) {
       refs.modeTag.textContent = 'WAR CLUB [7/X]';
       refs.modeTag.className = 'push';
     } else {
-      refs.modeTag.textContent = pull ? 'TK PULL' : 'TK PUSH · [6]GUN [7]CLUB';
+      refs.modeTag.textContent = pull ? 'TK PULL' : 'TK PUSH · [1]GRVL [2]SHLD';
       refs.modeTag.className = pull ? 'pull' : 'push';
+    }
+    // Compact stealth visibility HUD (HIDDEN / DIM / LIT / SUSPICIOUS / SPOTTED)
+    if (refs.stealthHud && typeof stealthGetState === 'function') {
+      const st = stealthGetState();
+      const lbl = st.label || 'LIT';
+      const cls = 'state-' + lbl.toLowerCase();
+      const pct = Math.round(Math.max(0, Math.min(1, st.visibility)) * 100);
+      const crouchOn = !!st.crouched;
+      if (refs._lastStealthCls !== cls) {
+        refs._lastStealthCls = cls;
+        refs.stealthHud.className = cls;
+      }
+      if (refs._lastStealthLbl !== lbl && refs.stealthLabel) {
+        refs._lastStealthLbl = lbl;
+        refs.stealthLabel.textContent = lbl;
+      }
+      if (refs._lastStealthCrouch !== crouchOn && refs.stealthCrouch) {
+        refs._lastStealthCrouch = crouchOn;
+        refs.stealthCrouch.classList.toggle('hidden', !crouchOn);
+      }
+      const wPct = (lbl === 'SPOTTED' ? 100 : pct) + '%';
+      if (refs._lastStealthW !== wPct && refs.stealthFill) {
+        refs._lastStealthW = wPct;
+        refs.stealthFill.style.width = wPct;
+      }
     }
     drawMinimap(player.pos, player.yaw);
   }

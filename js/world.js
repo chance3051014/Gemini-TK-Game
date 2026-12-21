@@ -1286,9 +1286,10 @@ function initWorld() {
     for (let i = 0; i < awakeDyn.length; i++) {
       const bi = awakeDyn[i];
       const lo = bi.aabb.lowerBound, hi = bi.aabb.upperBound;
-      if (!isFinite(lo.x + lo.z + hi.x + hi.z)) continue;
+      if (!isFinite(lo.x + lo.y + lo.z + hi.x + hi.y + hi.z)) continue;
       const x0 = Math.floor(lo.x / cs), x1 = Math.floor(hi.x / cs);
       const z0 = Math.floor(lo.z / cs), z1 = Math.floor(hi.z / cs);
+      if (x1 - x0 > 64 || z1 - z0 > 64) continue;
       this._stamp++;
       if (this._stamp > 1e9) this._stamp = 1;
       const st = this._stamp;
@@ -1340,6 +1341,7 @@ function initWorld() {
   const _deferredRemoveBodies = new Set();
   const _deferredAddBodies = new Set();
   let _inPhysStep = false;
+  PHYS_WORLD._inStep = false;
 
   const _syncRemoveFromBroadphase = (b) => {
     if (b && PHYS_WORLD.broadphase && typeof PHYS_WORLD.broadphase._removeStatic === 'function' && b.__sbpKeys) {
@@ -1380,10 +1382,12 @@ function initWorld() {
   PHYS_WORLD.step = function (dt, timeSinceLastCalled, maxSubSteps) {
     _gvFrameStamp++;
     _inPhysStep = true;
+    PHYS_WORLD._inStep = true;
     try {
       return _worldStep(dt, timeSinceLastCalled, maxSubSteps);
     } finally {
       _inPhysStep = false;
+      PHYS_WORLD._inStep = false;
       if (_deferredRemoveBodies.size) {
         _deferredRemoveBodies.forEach((b) => {
           _syncRemoveFromBroadphase(b);
@@ -1398,6 +1402,9 @@ function initWorld() {
           }
         });
         _deferredAddBodies.clear();
+      }
+      if (typeof flushPendingGravelImpulses === 'function') {
+        flushPendingGravelImpulses();
       }
     }
   };
@@ -1461,7 +1468,8 @@ function buildFarShell() {
   for (let i = 0; i < pos.count; i++) {
     const wx = pos.getX(i), wz = pos.getZ(i);
     const h = heightAt(wx, wz);
-    const basinDrop = (wz > 214 && h < -0.15) ? 2.0 : 0;
+    const srMinZ = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG.carveMinZ) ? SOUTH_RIVER_CFG.carveMinZ : 334;
+    const basinDrop = (wz > srMinZ && h < -0.15) ? 2.0 : 0;
     pos.setY(i, h - 0.4 - basinDrop); // sit cleanly under detailed chunks & carved river/lake
     heights[i] = h;
   }
@@ -1519,8 +1527,20 @@ function terrainColor(x, z, h, slopeOverride, asLinear = true) {
     r = lerp(nr, ur, urbanMix);
     g = lerp(ng, ug, urbanMix);
     b = lerp(nb, ub, urbanMix);
+    // Natural muted olive/moss river-town ground south of the brutalist city (z <= 210 untouched)
+    if (z > 210.0) {
+      const tz = ss(210.0, 232.0, z);
+      const tr = lerp(0.24, 0.30, moist) * toneVar;
+      const tg = lerp(0.30, 0.36, moist) * toneVar;
+      const tb = lerp(0.19, 0.23, moist) * toneVar;
+      const grassW = tz * (0.72 + 0.28 * ss(232.0, 290.0, z));
+      r = lerp(r, tr, grassW);
+      g = lerp(g, tg, grassW);
+      b = lerp(b, tb, grassW);
+    }
     // Natural sloped earthen/rocky banks and submerged silt bed for south river & lake
-    if (z > 214 && h < -0.04) {
+    const srMinZ = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG.carveMinZ) ? SOUTH_RIVER_CFG.carveMinZ : 334;
+    if (z > srMinZ && h < -0.04) {
       const wY = (typeof SOUTH_RIVER_CFG !== 'undefined') ? SOUTH_RIVER_CFG.waterY : -1.70;
       const bankT = ss(-0.04, -0.95, h);
       const wetT = ss(wY + 0.55, wY - 0.25, h);
@@ -2040,7 +2060,8 @@ function deformFarShell(x, z, r) {
     if (dx * dx + dz * dz > r2) continue;
     const wx = pos.getX(i), wz = pos.getZ(i);
     const h = heightAt(wx, wz);
-    pos.setY(i, h - 0.4 - ((wz > 214 && h < -0.15) ? 2.0 : 0));
+    const srMinZ = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG.carveMinZ) ? SOUTH_RIVER_CFG.carveMinZ : 334;
+    pos.setY(i, h - 0.4 - ((wz > srMinZ && h < -0.15) ? 2.0 : 0));
     dirty = true;
   }
   if (!dirty) return;
@@ -2457,12 +2478,13 @@ function initMinimap(forceTerrain) {
     const img = ctx.createImageData(MINIMAP_RES, MINIMAP_RES);
     const d = img.data;
     const srWaterY = (typeof SOUTH_RIVER_CFG !== 'undefined') ? SOUTH_RIVER_CFG.waterY : WATER_Y;
+    const srMinZ = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG.carveMinZ) ? SOUTH_RIVER_CFG.carveMinZ : 334;
     // Sample terrain on a 2x2 pixel stride (256x256 = 65k evals vs 262k) and fill 2x2 blocks,
     // caching the base terrain buffer so repeat initMinimap calls (e.g. buildMasterPlanCity)
     // only repaint crisp 512px roads/buildings instead of stalling startup.
     for (let py = 0; py < MINIMAP_RES; py += 2) {
       const wz = ((py + 0.5) / (MINIMAP_RES - 1) - 0.5) * WORLD_SIZE;
-      const inSouth = wz > 214;
+      const inSouth = wz > srMinZ;
       for (let px = 0; px < MINIMAP_RES; px += 2) {
         const wx = ((px + 0.5) / (MINIMAP_RES - 1) - 0.5) * WORLD_SIZE;
         const h = heightAt(wx, wz);
@@ -2496,6 +2518,19 @@ function initMinimap(forceTerrain) {
     if (p.x !== undefined) { ctx.moveTo(w2m(p.x), w2m(p.z0)); ctx.lineTo(w2m(p.x), w2m(p.z1)); }
     else { ctx.moveTo(w2m(p.x0), w2m(p.z0)); ctx.lineTo(w2m(p.x1), w2m(p.z1)); }
     ctx.stroke();
+  }
+  if (typeof SOUTH_RIVER_TOWN_ROADS !== 'undefined' && Array.isArray(SOUTH_RIVER_TOWN_ROADS)) {
+    ctx.lineJoin = 'round';
+    for (const r of SOUTH_RIVER_TOWN_ROADS) {
+      if (!r.pts || r.pts.length < 2) continue;
+      ctx.lineWidth = Math.max(1.4, (r.w / WORLD_SIZE) * MINIMAP_RES);
+      ctx.beginPath();
+      for (let i = 0; i < r.pts.length; i++) {
+        const mx = w2m(r.pts[i][0]), mz = w2m(r.pts[i][1]);
+        if (i === 0) ctx.moveTo(mx, mz); else ctx.lineTo(mx, mz);
+      }
+      ctx.stroke();
+    }
   }
   // building footprints — dark blocks; ry-aware corners matching the
   // world transform in env_buildings (wx = x + lx·cos + lz·sin)

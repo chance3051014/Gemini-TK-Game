@@ -1418,6 +1418,15 @@ function spawnEnemy(x, z, kind, g, variant) {
     hx: x, hz: z, phase: Math.random() * Math.PI * 2,
     patrolPts, patrolIdx: patrolPts.length > 1 ? 1 : 0, patrolPause: 0,
     aiState: 'patrol',
+    investigatePos: null,
+    investigateT: 0,
+    investigateScanT: 0,
+    investigateScanning: false,
+    investigateReason: '',
+    investigateBlockedT: 0,
+    _investigateBaseYaw: 0,
+    _alertSprite: null,
+    _alertMode: '',
     facingYaw: Math.random() * Math.PI * 2,
     searchAng: Math.random() * Math.PI * 2,
     // Telekinesis reaction & 3D physics tumble state
@@ -1598,6 +1607,10 @@ function respawnEnemy(e) {
   e._deadLimbV = null;
   resetEnemyTumble(e);
   e.aiState = 'patrol';
+  e.investigatePos = null; e.investigateT = 0; e.investigateScanT = 0;
+  e.investigateScanning = false; e.investigateBlockedT = 0; e.investigateReason = '';
+  if (e._alertSprite) e._alertSprite.visible = false;
+  e._alertMode = '';
   e.patrolPause = 0;
   e.legL.rotation.set(0, 0, 0); e.legR.rotation.set(0, 0, 0);
   e.armL.rotation.set(0, 0, 0); e.armR.rotation.set(0.1, 0, 0);
@@ -1634,6 +1647,7 @@ function damageEnemy(e, dmg, point) {
   e.fear = Math.min(4, (e.fear || 0) + (dmg * (1 - (e.stats.armor || 0))) / Math.max(1, e.maxHp) * 2.2);
   // Damaging any living unit escalates the wanted system and provokes nearby troops
   const q = point || e.body.position;
+  if (typeof tkEncounterNoteCombat === 'function') tkEncounterNoteCombat(1);
   if (!e.provoked) provokeCombine(e);
   else if (typeof wantedReportCrime === 'function') {
     wantedReportCrime(Math.min(18, Math.max(8, dmg * 0.45)), 'unit_damaged', q);
@@ -1817,9 +1831,15 @@ function onEnemyCollide(e, ev) {
   else if (other && (other.__buildingBlock || other.__compoundRec)) base = 14;
   else if (other && other.__drone) base = 5;
   else base = 3 + Math.min(15, mass * 0.12); // untagged debris — mass-lite fallback
-  const pwr = (other && other.__tkThrowT && (performance.now() / 1000 - other.__tkThrowT) < 2.5)
-    ? tkPowerMult() : 1;
-  damageEnemy(e, base * (impact / 20) * pwr, e.body.position);
+  const isRecentTkThrow = !!(other && other.__tkThrowT && (performance.now() / 1000 - other.__tkThrowT) < 3.5);
+  const pwr = isRecentTkThrow ? tkPowerMult() : 1;
+  const lightMax = (typeof TK_FEEL !== 'undefined' && TK_FEEL && TK_FEEL.smallProp) ? TK_FEEL.smallProp.lightMassMax : 12;
+  const minSmallBase = (typeof TK_FEEL !== 'undefined' && TK_FEEL && TK_FEEL.smallProp) ? TK_FEEL.smallProp.minBaseDmg : 6;
+  if (isRecentTkThrow && mass <= lightMax && base < minSmallBase) base = minSmallBase;
+  // Kinetic velocity scaling: light/slow throws stay non-lethal interruptions,
+  // while high-mastery 35-55 m/s launches hit with genuine lethal force
+  const kinBonus = isRecentTkThrow ? (1 + Math.max(0, (impact - 20) / 30) * 0.65) : 1;
+  damageEnemy(e, base * (impact / 20) * kinBonus * pwr, e.body.position);
   // momentum-scaled knockback: pebbles bounce off harmlessly, but a fast
   // boulder transfers real momentum — the warlord only stirs for those
   const ov = other && other.velocity;
@@ -1841,6 +1861,9 @@ function onEnemyCollide(e, ev) {
 function killEnemy(e) {
   if (e.dead) return;
   e.dead = true;
+  e.investigatePos = null; e.investigateT = 0; e.investigateScanT = 0; e.investigateScanning = false;
+  if (e._alertSprite) e._alertSprite.visible = false;
+  e._alertMode = '';
   if (e.held) { e.held = false; e.pinned = false; }
   if (e.ridingHut) { // bail out of the rider manifest — the hut gets lighter
     const i = e.ridingHut.riders.indexOf(e);
@@ -1896,10 +1919,19 @@ function killEnemy(e) {
   }
   fxDebris(p.x, p.y, p.z, 0xff4455);
   audioBreak();
+  // Stealth takedown bonus BEFORE wanted heat updates — neutralizing an
+  // unalerted threat while unspotted/hidden pays a clean STEALTH bonus
+  const _wasUnseen = (typeof wantedLevel !== 'function' || wantedLevel() === 0) &&
+    (e.aiState === 'patrol' || e.aiState === 'investigate' ||
+      (typeof stealthVisibility === 'function' && stealthVisibility() < 0.45));
+  if (_wasUnseen && !e.boss && typeof awardTkBonusXp === 'function') {
+    awardTkBonusXp('STEALTH', undefined, 'unseen takedown');
+  }
   // killing a unit escalates wanted heat
   if (typeof wantedReportCrime === 'function') wantedReportCrime(WANTED.killHeat, 'unit_killed', p);
   else if (e.faction === 'combine' && typeof sentryCrime === 'function') sentryCrime(WANTED.killHeat);
   awardTkXp(14);
+  if (typeof tkEncounterNoteEnemyDown === 'function') tkEncounterNoteEnemyDown();
   if (e.boss && typeof addSkillPoint === 'function') addSkillPoint('boss down'); // GORM / JOTUN pay in points
   if (typeof triggerHitStop === 'function') triggerHitStop(e.boss ? 0.065 : 0.036);
   if (typeof uiHitMarker === 'function') uiHitMarker(true);
@@ -2137,6 +2169,10 @@ function enemySendHome(e) {
   e.slamReady = true; e.ridingHut = null;
   resetEnemyTumble(e);
   e.aiState = 'patrol';
+  e.investigatePos = null; e.investigateT = 0; e.investigateScanT = 0;
+  e.investigateScanning = false; e.investigateBlockedT = 0; e.investigateReason = '';
+  if (e._alertSprite) e._alertSprite.visible = false;
+  e._alertMode = '';
   const b = e.body;
   b.type = CANNON.Body.KINEMATIC;
   b.velocity.set(0, 0, 0); b.angularVelocity.set(0, 0, 0);
@@ -2204,6 +2240,10 @@ function updateSpits(dt, playerPos) {
     s.x += s.vx * dt; s.y += s.vy * dt; s.z += s.vz * dt;
     s.mesh.position.set(s.x, s.y, s.z);
     let dead = s.t > SPIDER_SPIT.life || s.y < heightAt(s.x, s.z) + 0.05;
+    if (!dead && typeof debrisShieldInterceptProjectile === 'function' &&
+        debrisShieldInterceptProjectile(s.x, s.y, s.z, s.vx, s.vy, s.vz, playerPos)) {
+      dead = true;
+    }
     if (!dead) {
       const dx = s.x - playerPos.x, dy = s.y - (playerPos.y + 0.9), dz = s.z - playerPos.z;
       if (dx * dx + dy * dy + dz * dz < SPIDER_SPIT.hitR * SPIDER_SPIT.hitR) {
@@ -2243,6 +2283,11 @@ function updateEnemyProjectiles(dt, playerPos) {
     if (!rec.enemyProj || rec.dead) continue;
     if (rec.body.type === CANNON.Body.DYNAMIC) rec.body.velocity.y += GRAVITY * 0.55 * dt; // lobbed rocks hang ~2.5x longer
     const p = rec.body.position;
+    if (typeof debrisShieldInterceptProjectile === 'function' &&
+        debrisShieldInterceptProjectile(p.x, p.y, p.z, rec.body.velocity.x, rec.body.velocity.y, rec.body.velocity.z, playerPos)) {
+      removeProp(rec);
+      continue;
+    }
     const dx = p.x - playerPos.x, dy = p.y - (playerPos.y + 0.9), dz = p.z - playerPos.z;
     if (dx * dx + dy * dy + dz * dz < 0.85) {
       if (typeof player !== 'undefined' && player && player.vel) {
@@ -2267,6 +2312,7 @@ const shots = [];
 const _shotGeo = new THREE.BoxGeometry(0.05, 0.05, 0.9);
 const _shotMatCop = new THREE.MeshBasicMaterial({ color: 0x9fdcff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
 const _shotMatRif = new THREE.MeshBasicMaterial({ color: 0xffc477, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+const _shotMatDeflect = new THREE.MeshBasicMaterial({ color: 0xdffaff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
 const _gw = new THREE.Vector3(); // muzzle world position scratch
 
 function gunShot(e, playerPos) {
@@ -2289,7 +2335,11 @@ function gunShot(e, playerPos) {
   const mesh = new THREE.Mesh(_shotGeo, e.kind === 'rifleman' ? _shotMatRif : _shotMatCop);
   mesh.position.set(sx, sy, sz);
   scene.add(mesh);
-  shots.push({ mesh, x: sx, y: sy, z: sz, vx, vy, vz, dmg: g.dmg, life: g.range / g.speed + 0.25, ox: sx, oz: sz });
+  shots.push({
+    mesh, x: sx, y: sy, z: sz, vx, vy, vz,
+    dmg: g.dmg, life: g.range / g.speed + 0.25, ox: sx, oz: sz,
+    shooter: e, reflected: false,
+  });
   e._gunRecoil = 1.0;
   if (e.gltf && typeof charGLBTriggerOverlay === 'function') {
     const useMixFire = e.kind !== 'cop' && typeof charGLBHasMixamo === 'function' && charGLBHasMixamo(e.gltf, 'rifle_fire');
@@ -2325,7 +2375,32 @@ function updateShots(dt, playerPos) {
         });
         if (hitBox) dead = true;
       }
-      if (!dead) {
+      if (!dead && !s.reflected && typeof debrisShieldInterceptShot === 'function') {
+        const res = debrisShieldInterceptShot(s, playerPos);
+        if (res === 'absorbed') {
+          dead = true;
+        } else if (res === 'deflected') {
+          if (s.mesh) s.mesh.material = _shotMatDeflect;
+          break;
+        }
+      }
+      if (!dead && s.reflected) {
+        for (let ei = 0; ei < enemies.length; ei++) {
+          const e = enemies[ei];
+          if (!e || e.dead || !e.body || !e.body.position) continue;
+          const bp = e.body.position;
+          const rdx = s.x - bp.x, rdy = (s.y - bp.y) * 0.62, rdz = s.z - bp.z;
+          const hitR = (e.radius || 0.55) + 0.30;
+          if (rdx * rdx + rdy * rdy + rdz * rdz <= hitR * hitR) {
+            const vl = Math.hypot(s.vx, s.vy, s.vz) || 1;
+            damageEnemy(e, s.dmg, { x: s.x, y: s.y, z: s.z }, { x: s.vx / vl, y: s.vy / vl, z: s.vz / vl });
+            if (typeof fxSparks === 'function') fxSparks(s.x, s.y, s.z, 8);
+            if (typeof uiHitMarker === 'function') uiHitMarker();
+            dead = true;
+            break;
+          }
+        }
+      } else if (!dead) {
         const dx = s.x - playerPos.x, dy = s.y - (playerPos.y + 1.0), dz = s.z - playerPos.z;
         if (dx * dx + dy * dy + dz * dz < 0.55) {
           if (typeof player !== 'undefined' && player && player.vel) {
@@ -2909,6 +2984,54 @@ function updateEnemies(dt, time, playerPos) {
         if (homeDist <= 18) { mx = 0; mz = 0; }
         else face = Math.atan2(mx, mz);
       }
+    } else if (e.investigatePos && (e.investigateT > 0 || e.investigateScanning)) {
+      // Suspicious investigate state (amber): walk to disturbance/impact spot, scan briefly, then return to patrol
+      const cfg = (typeof STEALTH !== 'undefined' && STEALTH) ? STEALTH : null;
+      const arriveD = cfg ? cfg.investigateArriveDist : 2.4;
+      const scanDur = cfg ? cfg.investigateScanTime : 4.5;
+      const ip = e.investigatePos;
+      const idx = ip.x - p.x, idz = ip.z - p.z;
+      const idist = Math.hypot(idx, idz);
+      e.aiState = 'investigate';
+      if (!e.investigateScanning) {
+        e.investigateT -= dt;
+        if (idist <= arriveD || (e.investigateBlockedT || 0) >= 1.8) {
+          e.investigateScanning = true;
+          e.investigateScanT = scanDur;
+          e._investigateBaseYaw = idist > 0.2 ? Math.atan2(idx, idz) : e.facingYaw;
+        } else if (e.investigateT <= 0) {
+          e.investigatePos = null;
+          e.investigateScanning = false;
+          e.aiState = 'patrol';
+        } else {
+          mx = idx / (idist || 1);
+          mz = idz / (idist || 1);
+          if (wallHit && (mx * wallHit.nx + mz * wallHit.nz) < 0) {
+            e.investigateBlockedT = (e.investigateBlockedT || 0) + dt;
+            const dot = mx * wallHit.nx + mz * wallHit.nz;
+            mx -= wallHit.nx * dot;
+            mz -= wallHit.nz * dot;
+            const ml = Math.hypot(mx, mz);
+            if (ml > 0.05) { mx /= ml; mz /= ml; }
+          } else {
+            e.investigateBlockedT = Math.max(0, (e.investigateBlockedT || 0) - dt * 0.5);
+          }
+          face = Math.atan2(mx, mz);
+        }
+      } else {
+        // Scanning left/right briefly at the disturbance spot
+        e.investigateScanT -= dt;
+        if (e.investigateScanT <= 0) {
+          e.investigatePos = null;
+          e.investigateT = 0;
+          e.investigateScanning = false;
+          e.investigateReason = '';
+          e.aiState = 'patrol';
+        } else {
+          const u = 1 - (e.investigateScanT / Math.max(0.1, scanDur));
+          face = (e._investigateBaseYaw || 0) + Math.sin(u * Math.PI * 2.0) * 0.95;
+        }
+      }
     } else if (homeDist > 18) {
       // Return toward patrol post
       e.aiState = 'patrol';
@@ -2941,10 +3064,13 @@ function updateEnemies(dt, time, playerPos) {
     }
 
     // Patrol uses a relaxed walking pace (~1.56–2.18 m/s across all troop kinds),
-    // search uses a brisk tactical walk, and chase/attack sprints at full pursuit speed.
+    // investigate uses a cautious alert walk, search uses a brisk tactical walk,
+    // and chase/attack sprints at full pursuit speed.
     // Slow down backpedaling/strafing while aiming so troops never skate backwards at run speed.
+    const invMult = (typeof STEALTH !== 'undefined' && STEALTH) ? STEALTH.investigateSpeedMult : 0.68;
     const aiSpeedMult = (e.aiState === 'chase' || e.aiState === 'attack') ? 1.0
-      : e.aiState === 'search' ? 0.72 : 0.52;
+      : e.aiState === 'search' ? 0.72
+      : e.aiState === 'investigate' ? invMult : 0.52;
     const dirSlow = (e.loco && e.loco.fwdDot < -0.15) ? 0.58
       : (e.loco && e.loco.moveDir === 'strafe') ? 0.76 : 1.0;
     const sp = (airborne || e.tumbleActive) ? 0
@@ -3120,7 +3246,7 @@ function updateEnemies(dt, time, playerPos) {
             e.aiState === 'attack' || (e.aiState === 'chase' && dist < (e.stats.gun.range || 24) * 1.25));
           const aimTarget = (!hasWeapon || baseWant === 'hit' || baseWant === 'death') ? 0
             : aimEngaged ? 1
-            : (e.aiState === 'search' ? 0.65 : 0);
+            : (e.aiState === 'search' ? 0.65 : e.aiState === 'investigate' ? 0.42 : 0);
           let aimPitch = 0;
           if (aimEngaged) {
             const eyeY = p.y + 0.65;
@@ -3148,10 +3274,73 @@ function updateEnemies(dt, time, playerPos) {
       }
     }
     ragdollTick(e, animDt);
+    _updateEnemyAlertIcon(e, time);
     }
   }
   updateCorpses(dt);
   updateSpits(dt, playerPos);
   updateEnemyProjectiles(dt, playerPos);
   updateShots(dt, playerPos);
+}
+
+// Lightweight shared overhead alert badge for Combine guards:
+// amber '?' when suspicious/investigating or searching, red '!' during hostile pursuit.
+// Zero draw calls while patrolling (sprite stays hidden until alerted).
+let _alertMatAmber = null;
+let _alertMatRed = null;
+function _makeAlertSpriteMat(symbol, bgHex, fgHex) {
+  if (typeof document === 'undefined' || !document.createElement) return null;
+  const c = document.createElement('canvas');
+  c.width = 64; c.height = 64;
+  const g = c.getContext('2d');
+  g.clearRect(0, 0, 64, 64);
+  // Crisp diamond badge
+  g.beginPath();
+  g.moveTo(32, 6); g.lineTo(58, 32); g.lineTo(32, 58); g.lineTo(6, 32);
+  g.closePath();
+  g.fillStyle = bgHex;
+  g.fill();
+  g.lineWidth = 3.5;
+  g.strokeStyle = fgHex;
+  g.stroke();
+  g.fillStyle = fgHex;
+  g.font = '900 34px ui-monospace, Consolas, monospace';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText(symbol, 32, 34);
+  const tex = new THREE.CanvasTexture(c);
+  return new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: true, depthWrite: false });
+}
+
+function _updateEnemyAlertIcon(e, time) {
+  if (!e || e.faction !== 'combine' || e.boss || !e.mesh) return;
+  let want = '';
+  if (!e.dead && e.vis && !e.asleep) {
+    if (e.aiState === 'investigate' || e.aiState === 'search') want = 'amber';
+    else if (e.aiState === 'chase' || e.aiState === 'attack') want = 'red';
+  }
+  if (!want) {
+    if (e._alertSprite && e._alertSprite.visible) e._alertSprite.visible = false;
+    e._alertMode = '';
+    return;
+  }
+  if (!_alertMatAmber) {
+    _alertMatAmber = _makeAlertSpriteMat('?', 'rgba(26,18,6,0.86)', '#ffbe44');
+    _alertMatRed = _makeAlertSpriteMat('!', 'rgba(34,8,8,0.88)', '#ff5544');
+  }
+  if (!_alertMatAmber || !_alertMatRed) return;
+  if (!e._alertSprite) {
+    const sp = new THREE.Sprite(want === 'red' ? _alertMatRed : _alertMatAmber);
+    sp.scale.set(0.46, 0.46, 1);
+    sp.position.set(0, 2.38, 0);
+    sp.renderOrder = 8;
+    e.mesh.add(sp);
+    e._alertSprite = sp;
+    e._alertMode = want;
+  } else if (e._alertMode !== want) {
+    e._alertSprite.material = want === 'red' ? _alertMatRed : _alertMatAmber;
+    e._alertMode = want;
+  }
+  e._alertSprite.visible = true;
+  e._alertSprite.position.y = 2.36 + Math.sin((time || 0) * 5.2 + (e.phase || 0)) * 0.04;
 }

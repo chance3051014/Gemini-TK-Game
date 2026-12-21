@@ -882,6 +882,7 @@ function _createNatureBody(rec) {
     body.allowSleep = true;
     if (typeof applyDynamicBodyDefaults === 'function') applyDynamicBodyDefaults(body);
     body.quaternion.set(q.x, q.y, q.z, q.w);
+    if (typeof body.updateInertiaWorld === 'function') body.updateInertiaWorld(true);
   }
   body.addEventListener('collide', (e) => onNatureCollide(rec, e));
   rec._body = body;

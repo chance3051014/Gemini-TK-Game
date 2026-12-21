@@ -1052,13 +1052,15 @@ function initWorldDressing(opts) {
 // Fast spatial-grid raycast against unactivated instanced micro-props (<0.05 ms)
 function microPropRaycast(origin, dir, maxDist) {
   if (!microPropRecords.length) return null;
+  if (!origin || !dir || !Number.isFinite(origin.x + origin.y + origin.z + dir.x + dir.y + dir.z + maxDist) || maxDist <= 0) return null;
+  const clampedDist = Math.min(maxDist, 120);
   let best = null;
   const seen = new Set();
   const step = MICRO_PROP_CELL * 0.6;
-  const steps = Math.ceil(maxDist / step) + 1;
+  const steps = Math.min(128, Math.ceil(clampedDist / step) + 1);
 
   for (let s = 0; s <= steps; s++) {
-    const d = Math.min(maxDist, s * step);
+    const d = Math.min(clampedDist, s * step);
     const sx = origin.x + dir.x * d;
     const sz = origin.z + dir.z * d;
     const cx = Math.floor(sx / MICRO_PROP_CELL);
@@ -1218,8 +1220,10 @@ function activateMicroProp(rec) {
   const col = _mpBuildSingleCollider(rec);
   if (col.orient) body.addShape(col.shape, new CANNON.Vec3(0, 0, 0), col.orient);
   else body.addShape(col.shape);
-  body.updateMassProperties();
   body.quaternion.set(rec.qx, rec.qy, rec.qz, rec.qw);
+  if (typeof body.quaternion.normalize === 'function') body.quaternion.normalize();
+  body.updateMassProperties();
+  if (typeof body.updateInertiaWorld === 'function') body.updateInertiaWorld(true);
   body.allowSleep = true;
   if (typeof applyDynamicBodyDefaults === 'function') applyDynamicBodyDefaults(body);
   if (typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) PHYS_WORLD.addBody(body);
@@ -1252,9 +1256,18 @@ function activateMicroProp(rec) {
     if (dyn.dead) return;
     const contact = e.contact;
     if (!contact || !contact.getImpactVelocityAlongNormal) return;
-    const impact = Math.abs(contact.getImpactVelocityAlongNormal());
-    if (impact < 5) return;
+    const rawImpact = contact.getImpactVelocityAlongNormal();
+    if (typeof rawImpact !== 'number' || !Number.isFinite(rawImpact)) return;
+    const impact = Math.abs(rawImpact);
     const p = body.position;
+    if (!p || !Number.isFinite(p.x + p.y + p.z)) return;
+    const minNoiseSpd = (typeof STEALTH !== 'undefined' && STEALTH) ? STEALTH.noiseMinSpeed : 2.8;
+    if (impact >= minNoiseSpd && body.__tkThrowT &&
+        (performance.now() / 1000 - body.__tkThrowT) < 8.0 &&
+        typeof stealthEmitNoise === 'function') {
+      stealthEmitNoise(p.x, p.y, p.z, impact, dyn.mass, { body });
+    }
+    if (impact < 5) return;
     if (typeof fxImpact === 'function') fxImpact(p.x, p.y, p.z, Math.min(impact, 14));
     if (typeof audioImpact === 'function') audioImpact(Math.min(1, impact / 18), dyn.mass);
     const other = contact.bi === body ? contact.bj : contact.bi;
@@ -1278,6 +1291,18 @@ function updateWorldDressing(dt) {
     const b = dyn.body;
     if (b.type !== CANNON.Body.STATIC && b.sleepState !== CANNON.Body.SLEEPING) {
       const p = b.position;
+      if (!p || !Number.isFinite(p.x + p.y + p.z + b.velocity.x + b.velocity.y + b.velocity.z + b.angularVelocity.x + b.angularVelocity.y + b.angularVelocity.z)) {
+        b.velocity.set(0, 0, 0);
+        b.angularVelocity.set(0, 0, 0);
+        b.position.set(dyn.source.x, dyn.source.y + 0.05, dyn.source.z);
+        b.quaternion.set(dyn.source.qx, dyn.source.qy, dyn.source.qz, dyn.source.qw);
+        b.sleep();
+        continue;
+      }
+      if (b.type === CANNON.Body.DYNAMIC && p.y > 2.0 && typeof checkPropHitLampBulbs === 'function') {
+        const v2 = b.velocity.x * b.velocity.x + b.velocity.y * b.velocity.y + b.velocity.z * b.velocity.z;
+        if (v2 > 9) checkPropHitLampBulbs(p.x, p.y, p.z, dyn.radius || 0.25, Math.sqrt(v2));
+      }
       const groundH = typeof surfaceHeightAt === 'function' ? surfaceHeightAt(p.x, p.z) : _mpGroundY(p.x, p.z);
       if (b.type === CANNON.Body.DYNAMIC && typeof settleDynamicBodyOnGround === 'function') {
         let farSleep = false;
@@ -1285,7 +1310,13 @@ function updateWorldDressing(dt) {
           const dx = p.x - player.pos.x, dz = p.z - player.pos.z;
           farSleep = (dx * dx + dz * dz > 90 * 90);
         }
-        settleDynamicBodyOnGround(b, groundH, dt, { farSleep });
+        const gRes = settleDynamicBodyOnGround(b, groundH, dt, { farSleep });
+        const minNoiseSpd = (typeof STEALTH !== 'undefined' && STEALTH) ? STEALTH.noiseMinSpeed : 2.8;
+        if (gRes && gRes.impact >= minNoiseSpd && b.__tkThrowT &&
+            (performance.now() / 1000 - b.__tkThrowT) < 8.0 &&
+            typeof stealthEmitNoise === 'function') {
+          stealthEmitNoise(p.x, groundH + 0.08, p.z, gRes.impact, dyn.mass, { body: b });
+        }
       } else {
         const floor = groundH + dyn.support;
         if (p.y < floor + 0.01) p.y = floor;

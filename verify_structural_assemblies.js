@@ -233,6 +233,7 @@ check(
 camera.position.copy(camOrigin);
 camera.lookAt(targetWall.pos);
 camera.updateMatrixWorld(true);
+if (typeof prog !== 'undefined') prog.level = 21;
 tk.energy = tkEnergyMax();
 seizeTarget(hit1);
 

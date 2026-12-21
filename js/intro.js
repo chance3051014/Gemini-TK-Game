@@ -16,17 +16,17 @@ const INTRO_T = 49.0;        // cutscene duration (s) — ends right at city thr
 const INTRO_PATH_END = 52.0; // path keys extend past T so the
                              // camera's look-ahead never degenerates
 
-// walk path: [t, x, z] — south outskirts approach (0, 312) → arched south
-// bridge (280..226, crown z=253) → north approach threshold (0, 210).
+// walk path: [t, x, z] — south outskirts approach (0, 432) → arched south
+// bridge (400..346, crown z=373) → river-town gateway (0, 330).
 // Steady ~2.08 m/s walk throughout with a gentle horizontal weave.
 const INTRO_PATH = [
-  [0.0,   0.0, 312.0],
-  [15.4,  0.3, 280.0], // bridge south abutment (y≈0.115)
-  [22.2, -0.3, 265.8], // past NO LOITERING sign (-7.95, 265.80)
-  [28.6,  0.2, 252.4], // bridge arch crown (y≈0.995), past overturned bucket (7.72, 252.40)
-  [41.3,  0.0, 226.0], // bridge north abutment (y≈0.115)
-  [49.0,  0.0, 210.0], // north approach threshold / SPAWN facing north (-Z)
-  [52.0,  0.0, 203.8], // look-ahead extension straight north down the spine
+  [0.0,   0.0, 432.0],
+  [15.4,  0.3, 400.0], // bridge south abutment (y≈0.115)
+  [22.2, -0.3, 385.8], // past NO LOITERING sign (-7.95, 385.80)
+  [28.6,  0.2, 372.4], // bridge arch crown (y≈0.995), past overturned bucket (7.72, 372.40)
+  [41.3,  0.0, 346.0], // bridge north abutment (y≈0.115)
+  [49.0,  0.0, 330.0], // river-town gateway / SPAWN facing north (-Z)
+  [52.0,  0.0, 323.8], // look-ahead extension straight north toward Main Street
 ];
 
 // Editable prototype voice configuration.
@@ -64,7 +64,8 @@ const INTRO_PEDS = [
 const INTRO = {
   active: false, t: 0, fade: 1, fadeTarget: 0,
   dan: null, danRig: null, peds: [],
-  lineIdx: -1, lineChars: 0, att: 0, skipBound: false,
+  lineIdx: -1, lineChars: 0, lineStartT: 0, lineCursor: 0, lineDoneT: -99,
+  att: 0, skipBound: false, skipped: false,
 };
 const _ip = new THREE.Vector3();
 const _ip2 = new THREE.Vector3();
@@ -88,10 +89,51 @@ function _introGroundY(x, z) {
 
 // ---------- voice playback (mp3 first, speechSynthesis fallback) ----------
 let _introAudio = null;
+let _introActiveUtt = null;
 let _introVoiceToken = 0;
+let _introVoiceActive = false;
+let _introVoiceDone = true;
+let _introVoiceTimer = null;
+
+function isIntroSpeaking() {
+  return !!(INTRO.active && (_introVoiceActive || INTRO.lineIdx >= 0));
+}
+
+function _markIntroVoiceFinished(token) {
+  if (token !== _introVoiceToken) return;
+  if (_introVoiceTimer) {
+    clearTimeout(_introVoiceTimer);
+    _introVoiceTimer = null;
+  }
+  _introVoiceActive = false;
+  _introVoiceDone = true;
+  _introActiveUtt = null;
+  _introAudio = null;
+}
+
+function _armIntroVoiceFallback(line, token) {
+  if (_introVoiceTimer) {
+    clearTimeout(_introVoiceTimer);
+    _introVoiceTimer = null;
+  }
+  const words = String((line && line.text) || '').trim().split(/\s+/).filter(Boolean).length;
+  const rate = Math.max(0.5, (line && Number.isFinite(line.rate)) ? line.rate : 0.88);
+  const estSec = words > 0 ? (words / (2.0 * rate)) : ((line && line.dur) || 4.5);
+  const safeSec = Math.max(((line && line.dur) || 4.5) + 4.0, estSec + 4.5);
+  _introVoiceTimer = setTimeout(() => {
+    _markIntroVoiceFinished(token);
+  }, Math.round(safeSec * 1000));
+}
 
 function stopIntroVoice() {
   _introVoiceToken++;
+  if (_introVoiceTimer) {
+    clearTimeout(_introVoiceTimer);
+    _introVoiceTimer = null;
+  }
+  _introVoiceActive = false;
+  _introVoiceDone = true;
+  _introActiveUtt = null;
   if (_introAudio) {
     try { _introAudio.pause(); _introAudio.currentTime = 0; } catch (_) {}
     _introAudio = null;
@@ -130,8 +172,11 @@ function _pickSpeechVoice(hint) {
 
 function _speakIntroFallback(line, token) {
   if (token !== _introVoiceToken) return;
-  if (!INTRO_VOICE_CFG.useSpeechFallback || !line || !line.text) return;
-  if (typeof window === 'undefined' || !window.speechSynthesis || typeof SpeechSynthesisUtterance !== 'function') return;
+  if (!INTRO_VOICE_CFG.useSpeechFallback || !line || !line.text ||
+      typeof window === 'undefined' || !window.speechSynthesis || typeof SpeechSynthesisUtterance !== 'function') {
+    _markIntroVoiceFinished(token);
+    return;
+  }
   try {
     const utt = new SpeechSynthesisUtterance(line.text);
     if (Number.isFinite(line.pitch)) utt.pitch = Math.max(0, Math.min(2, line.pitch));
@@ -139,14 +184,25 @@ function _speakIntroFallback(line, token) {
     if (Number.isFinite(line.volume)) utt.volume = Math.max(0, Math.min(1, line.volume));
     const voice = _pickSpeechVoice(line.voiceHint);
     if (voice) utt.voice = voice;
+    _introActiveUtt = utt; // strong ref prevents Chrome/WebKit GC dropping onend
+    _introVoiceActive = true;
+    _introVoiceDone = false;
+    utt.onend = () => _markIntroVoiceFinished(token);
+    utt.onerror = () => _markIntroVoiceFinished(token);
+    _armIntroVoiceFallback(line, token);
     window.speechSynthesis.speak(utt);
-  } catch (_) {}
+  } catch (_) {
+    _markIntroVoiceFinished(token);
+  }
 }
 
 function playIntroVoice(line) {
   stopIntroVoice();
   if (!INTRO_VOICE_CFG.enabled || !line) return;
   const token = _introVoiceToken;
+  _introVoiceActive = true;
+  _introVoiceDone = false;
+  _armIntroVoiceFallback(line, token);
   const hasFile = !!(line.id && typeof fetch === 'function' && typeof Audio === 'function');
   if (!hasFile) {
     _speakIntroFallback(line, token);
@@ -161,6 +217,12 @@ function playIntroVoice(line) {
     }
     const audio = new Audio(url);
     if (Number.isFinite(line.volume)) audio.volume = Math.max(0, Math.min(1, line.volume));
+    audio.onended = () => _markIntroVoiceFinished(token);
+    audio.onerror = () => {
+      if (token !== _introVoiceToken) return;
+      if (_introAudio === audio) _introAudio = null;
+      _speakIntroFallback(line, token);
+    };
     _introAudio = audio;
     let p = null;
     try { p = audio.play(); } catch (_) { _speakIntroFallback(line, token); return; }
@@ -273,7 +335,8 @@ function startIntroCutscene() {
   INTRO.t = 0;
   INTRO.fade = 1;
   INTRO.fadeTarget = 0;
-  INTRO.lineIdx = -1; INTRO.lineChars = 0; INTRO.att = 0;
+  INTRO.lineIdx = -1; INTRO.lineChars = 0; INTRO.lineStartT = 0;
+  INTRO.lineCursor = 0; INTRO.lineDoneT = -99; INTRO.skipped = false; INTRO.att = 0;
 
   // Dan falls in on the player's left, a half-step ahead
   const p0 = introPosAt(0, _ip);
@@ -308,6 +371,7 @@ function bindIntroSkip() {
     if (!INTRO.active) return;
     if (e.code === 'Space' || e.code === 'Enter' || e.code === 'Escape') {
       e.preventDefault();
+      INTRO.skipped = true;
       stopIntroVoice();
       INTRO.t = INTRO_T; // fast-forward — the end sequence handles the rest
     }
@@ -513,35 +577,42 @@ function updateIntro(dt, time) {
     camera.updateProjectionMatrix();
   }
 
-  // ---- dialogue: typewriter inside each line's window ----
-  let active = -1;
-  for (let i = 0; i < INTRO_LINES.length; i++) {
-    const L = INTRO_LINES[i];
-    if (t >= L.t && t < L.t + L.dur) { active = i; break; }
-  }
-  if (active !== INTRO.lineIdx) {
-    INTRO.lineIdx = active;
-    INTRO.lineChars = 0;
-    if (active < 0) {
-      hideSubtitle();
-      stopIntroVoice();
-    } else {
-      playIntroVoice(INTRO_LINES[active]);
-    }
-  }
-  if (active >= 0) {
-    const L = INTRO_LINES[active];
-    const want = Math.min(L.text.length, Math.floor((t - L.t) * 26));
+  // ---- dialogue: voice-synced delivery (waits for onend/onended + safe fallback, never clips) ----
+  if (INTRO.lineIdx >= 0) {
+    const L = INTRO_LINES[INTRO.lineIdx];
+    const elapsed = Math.max(0, t - INTRO.lineStartT);
+    const want = Math.min(L.text.length, Math.floor(elapsed * 26));
     if (want > INTRO.lineChars) {
       INTRO.lineChars = want;
       showSubtitle(L.text.slice(0, want));
       if (want % 3 === 0) audioTick();
     }
+    const minRead = Math.min(L.dur, Math.max(2.2, L.text.length / 26 + 0.55));
+    const voiceReady = _introVoiceDone || INTRO.skipped;
+    if (voiceReady && (elapsed >= minRead || INTRO.skipped)) {
+      INTRO.lineIdx = -1;
+      INTRO.lineChars = 0;
+      INTRO.lineDoneT = t;
+      hideSubtitle();
+    }
+  }
+  if (INTRO.lineIdx < 0 && !INTRO.skipped && INTRO.lineCursor < INTRO_LINES.length) {
+    const nextL = INTRO_LINES[INTRO.lineCursor];
+    const breathOk = (t - INTRO.lineDoneT) >= 0.45;
+    if (t >= nextL.t && breathOk) {
+      INTRO.lineIdx = INTRO.lineCursor;
+      INTRO.lineCursor++;
+      INTRO.lineStartT = t;
+      INTRO.lineChars = 0;
+      playIntroVoice(nextL);
+    }
   }
 
   // ---- end: fade out as Dan walks ahead into the city threshold, then hand over ----
-  if (t >= INTRO_T - 2.8) INTRO.fadeTarget = 1;
-  if (t >= INTRO_T) {
+  const finalVoicePending = !INTRO.skipped && (INTRO.lineIdx >= 0 || !_introVoiceDone);
+  const endT = INTRO.skipped ? INTRO_T : Math.max(INTRO_T, INTRO.lineDoneT + 0.8);
+  if (t >= endT - 2.8 && !finalVoicePending) INTRO.fadeTarget = 1;
+  if (t >= endT && !finalVoicePending) {
     applyFade(1);
     // settle the player at the path end, facing north toward the village
     const end = introPosAt(INTRO_T, _ip2);

@@ -74,7 +74,7 @@ const URBAN_PLAN_BOUNDS = {
   transitionRadius: 680,   // smooth transition apron into continuous foothills
 };
 const CLEARINGS = [];
-const SPAWN = { x: 0, z: 210 }; // Central Civic Spine south threshold (north of river bridge)
+const SPAWN = { x: 0, z: 330 }; // River-town gateway just north of the shifted river bridge
 
 // ---- Settlement (populated cleanly by MASTER_PLANNER Stage 2) ----
 const SETTLEMENT = {
@@ -328,6 +328,116 @@ const WANTED = {
   responseMax: 4,         // max live 'response'-tagged units
 };
 
+// Stealth Pass 1 (Splinter Cell x TK Foundation):
+// Dual-LOS TK flagging, prop impact sound distractions, and lightweight
+// light/shadow/crouch visibility scaling.
+const STEALTH = {
+  // Crouch stance ([C] toggle)
+  crouchEyeHeight: 1.05,         // camera eye height when crouched (standing EYE_HEIGHT = 1.65)
+  crouchSpeedMult: 0.56,         // walk speed multiplier while crouched
+  crouchLerpRate: 11.0,          // eye-height blend speed
+
+  // Dual-LOS & suspicious investigate behavior
+  tkActiveWindow: 4.0,           // seconds a grabbed/launched TK prop stays tracked
+  witnessPollInterval: 0.22,     // ~4.5 Hz live check of held/flying TK objects & investigating guards
+  investigateWalkMax: 11.0,      // max seconds walking toward an object/sound spot before giving up
+  investigateScanTime: 4.5,      // seconds scanning left/right at the spot before returning to patrol
+  investigateArriveDist: 2.4,    // distance to investigate spot to begin scanning
+  investigateSpeedMult: 0.68,    // cautious alert walk pace while investigating
+  investigateSpotCloseRange: 13.5, // base close/mid exposed detection range while investigating (scaled by visibility)
+  investigateObjNearPlayer: 6.5, // spotting an exposed player right next to the disturbed spot escalates
+
+  // Prop impact sound distractions
+  noiseMinSpeed: 2.8,            // m/s minimum impact speed for a TK-moved prop to emit distraction noise
+  noiseCooldownPerBody: 0.45,    // seconds debounce per body so rolling doesn't spam
+  noiseSmallMassMax: 2.5,        // kg threshold for small cans/rocks/bottles
+  noiseSmallRadiusMin: 12,       // m distraction radius for light small-prop taps
+  noiseSmallRadiusMax: 18,       // m distraction radius for fast small-prop throws
+  noiseMedMassMax: 25,           // kg threshold for crates/barrels/medium props
+  noiseMedRadiusMin: 18,
+  noiseMedRadiusMax: 26,
+  noiseHeavyRadiusMin: 26,
+  noiseHeavyRadiusMax: 38,
+  noiseAlertMaxGuards: 4,        // cap closest unalerted guards lured per single impact
+
+  // Light / shadow / crouch visibility scalar (0..1)
+  visMin: 0.16,
+  visMax: 1.0,
+  ambientDayBase: 0.72,          // open daylight base exposure
+  ambientNightBase: 0.22,        // open nighttime base exposure
+  lampPoolMaxBoost: 0.58,        // max visibility boost standing under an active streetlamp
+  floodlightBoost: 0.72,         // harsh checkpoint/threshold floodlight exposure boost
+  crouchVisMult: 0.66,           // crouching drops visibility ~34%
+  sprintVisBoost: 0.12,          // sprinting increases profile/visibility
+  hoverVisBoost: 0.18,           // hovering in open air increases visibility
+  foliageShadowMax: 0.34,        // concealment from nearby foliage/trees
+  wallCoverShadow: 0.18,         // shadow/cover reduction tucked near solid building wall
+  detectRangeMinScale: 0.44,     // sight-range multiplier at visibility=0 (lerps to 1.0 at visibility=1)
+  hiddenThreshold: 0.34,
+  dimThreshold: 0.66,
+};
+
+// TK Progression & Low-Level Toppling Pass:
+// Lv 21+ structural concrete/brick gating, early fragile detachment (glass/signs/trim/awnings),
+// hybrid strain + smart-play XP bonuses with gentle same-object diminishing returns,
+// and small-prop multi-grab scaling.
+const TK_PROGRESSION = {
+  structuralUnlockLevel: 21,     // full attached structural concrete/brick building blocks & roots
+  fragileGlassLevel: 1,          // window glazing panes shatter right from Lv 1
+  fragileTrimLevel: 1,           // loose wooden trim / vents / small utility boxes
+  fragileSignLevel: 3,           // bolted small metal wall signs & brackets
+  fragileAwningLevel: 6,         // loose corrugated awnings / side-door rain canopies
+
+  // Multi-grab small props perk (scales smoothly with mastery)
+  multiGrabMaxMass: 3.5,         // kg ceiling per prop for small-prop multi-grab
+  multiGrabRadiusBase: 2.35,     // m capture radius around aimed small prop
+  multiGrabRadiusPerLv: 0.11,    // extra m per level (capped at 4.8m)
+  multiGrabRadiusMax: 4.8,
+  multiGrabTiers: [
+    { minLevel: 1,  count: 1 },
+    { minLevel: 3,  count: 2 },
+    { minLevel: 7,  count: 3 },
+    { minLevel: 12, count: 4 },
+    { minLevel: 18, count: 5 },
+    { minLevel: 21, count: 6 },
+    { minLevel: 35, count: 7 },
+    { minLevel: 50, count: 8 },
+  ],
+
+  // Pin duration perk scaling (reduces pin TK drain per level)
+  pinDurationBonusPerLv: 0.05,   // +5% pin duration per level (2.0x by Lv 21)
+
+  // Hybrid XP: strain + gentle same-object diminishing returns
+  xpCurveBase: 85,               // snappy early Lv 1 -> 21 pacing (~1h with story beats)
+  xpCurveExp: 1.26,
+  strainNearCapStart: 0.45,      // mass/liftCap threshold where strain bonus ramps up
+  strainMaxMult: 1.45,           // up to 1.45x XP when lifting/throwing near weight ceiling
+  sameObjWindowSec: 18.0,        // seconds before same-object diminishing counter resets
+  sameObjMoveResetDist: 3.5,     // meters moved that clears in-place farming penalty
+  sameObjSteps: [1.0, 0.80, 0.55, 0.35, 0.22, 0.15], // gentle decay floor 15%
+
+  // Grounded smart-play bonus XP awards & per-tag cooldowns (s)
+  bonusXp: {
+    DISTRACTION: 28,
+    STEALTH:     32,
+    PIN:         26,
+    'COVER RIP': 30,
+    CLEAN:       45,
+  },
+  bonusCooldownSec: {
+    DISTRACTION: 3.0,
+    STEALTH:     3.2,
+    PIN:         2.5,
+    'COVER RIP': 3.5,
+    CLEAN:       12.0,
+  },
+  pinFastSpeedMin: 3.5,          // m/s threshold for pinning a moving projectile/prop
+  coverRipEnemyDist: 7.0,        // m max distance from an active enemy to count as cover rip
+  coverRipMinMass: 2.0,          // kg minimum prop mass to count as meaningful cover
+  cleanMaxCollateral: 1,         // max collateral hits allowed to earn CLEAN encounter bonus
+};
+
+
 // ---- Enemy-driven Combine Enforcer patrol vehicles ----
 // Street loops aligned to the Master Planner arterial/collector road grid
 // (x, z in {-180, -90, 0, 90, 180}) with lane offsets so cruisers drive cleanly
@@ -450,8 +560,167 @@ const ICE_GIANT = {
 const PLAYER = {
   mass: 80,              // kg — self-lift weight for TK hover drain
   hpMax: 100,
-  hpRegen: 12,
-  hpRegenDelay: 5,
+  hpRegen: 15,
+  hpRegenPct: 0.15,      // 15% max HP/sec after 3s out of damage
+  hpRegenDelay: 3.0,
   fallSafe: 15,         // landing speed (m/s) above this starts hurting
   fallDmgPer: 4,
 };
+
+// ---- TK Feel Pass: Slot [1] Gravel Pouch, In-Flight Homing & Scaling ----
+const TK_FEEL = {
+  gravel: {
+    maxCharges: 4,
+    maxChargesLv12: 6,    // +2 max pips unlocked at TK Level 12+
+    chargesUpgradeLevel: 12,
+    fireCooldown: 0.22,   // seconds between pebble flicks
+    reloadTime: 1.10,     // seconds for ground-swirl palm reload at Lv 1
+    reloadTimeLv12: 0.88, // quicker reload pull at Lv 12
+    reloadTimeLv21: 0.72, // crisp rapid pull at Lv 21+
+    autoReloadDelay: 0.16,// brief beat after last shot before auto-reload starts
+    energyCost: 1.6,      // light TK pulse per shot
+    gravity: 15.5,        // ballistic gravity on pebble chips (m/s^2)
+    maxLife: 2.8,         // max flight seconds before chip despawns
+    hitRadius: 0.62,      // swept hit radius against enemy/drone center mass (m)
+    speedLv1: 24.0,       // m/s at TK Level 1
+    speedLv20: 54.0,      // m/s at TK Level 20
+    speedCap: 72.0,       // m/s ceiling at Lv 100
+    dmgLv1: 7.0,          // light interrupt/distraction at Lv 1
+    dmgLv20: 38.0,        // lethal precision shot at Lv 20
+    dmgCap: 68.0,         // high-mastery ceiling at Lv 100
+    impulseLv1: 12.0,     // N·s directional Cannon.js impulse at TK Level 1
+    impulseLv20: 42.0,    // N·s directional Cannon.js impulse at TK Level 20
+    impulseCap: 72.0,     // N·s high-mastery ceiling at Lv 100
+    noiseMass: 0.25,      // kg equivalent for Stealth Pass 1 distraction ring (12-16m)
+    poolActiveMax: 24,    // max simultaneous flying pebble instances (supports Scattershot fans)
+    poolSwirlMax: 24,     // max simultaneous reload swirl / orbiting chip instances
+    mods: {
+      scatter: {
+        pellets: 5,
+        spreadDeg: 4.8,
+        dmgMult: 0.44,
+        speedMult: 0.94,
+        gravityMult: 1.04,
+        homingMult: 0.85,
+        maxLife: 2.4,
+        noiseMult: 1.35,
+        staggerMult: 1.35,
+        impulseMult: 0.72,
+        maxDeltaV: 14.0,
+        enemyKbMax: 4.8,
+        energyCost: 2.0,
+      },
+      slug: {
+        pellets: 1,
+        spreadDeg: 0,
+        dmgMult: 1.55,
+        speedMult: 1.38,
+        gravityMult: 0.48,
+        homingMult: 1.28,
+        maxLife: 3.6,
+        noiseMult: 0.72,
+        staggerMult: 1.10,
+        impulseMult: 2.35,
+        maxDeltaV: 22.0,
+        enemyKbMax: 7.8,
+        energyCost: 2.2,
+      },
+    },
+  },
+  shield: {
+    unlockLevel: 7,
+    poolShards: 28,        // single InstancedMesh shard count (0 CANNON bodies)
+    energyDrainPerSec: 6.5,// base TK energy drain/s while raised (scales with tkDrainMult)
+    blockCost: 3.2,        // extra TK pulse per intercepted shot/projectile
+    minActivateEnergy: 5.0,
+    breakLockoutSec: 1.2,
+    wide: {
+      halfAngleDeg: 78,
+      arcWidth: 1.38,
+      arcHeight: 0.96,
+      radius: 1.72,
+      spinRate: 1.9,
+      blockCostMult: 1.0,
+    },
+    deflect: {
+      halfAngleDeg: 48,
+      arcWidth: 0.94,
+      arcHeight: 0.84,
+      radius: 1.58,
+      spinRate: 5.6,
+      blockCostMult: 1.15,
+      returnSpeedMult: 1.28,
+      returnDmgMult: 2.2,
+    },
+  },
+  smallProp: {
+    lightMassMax: 12.0,   // kg threshold for everyday small props (cans, stones, bottles, bricks)
+    speedLv1: 18.5,       // m/s launch at TK Level 1
+    speedLv20: 44.0,      // m/s high-velocity launch at TK Level 20
+    speedCap: 55.0,       // matches CCD velocity guard ceiling
+    minBaseDmg: 6.0,      // ensures light everyday objects (tin cans) scale cleanly with speed
+  },
+  homing: {
+    coneDeg: 11.5,        // forward acquisition half-angle (zero camera/reticle tug)
+    maxRange: 46.0,       // m acquisition range along aim ray
+    maxTrackRange: 58.0,  // m cancel distance in flight
+    maxDuration: 1.45,    // seconds max mid-air curve
+    breakAngleDeg: 48.0,  // cancel if target falls behind or sharply off flight path
+    minSpeedFrac: 0.48,   // cancel if projectile slows below 48% of launch speed
+    minSpeedAbs: 5.5,     // m/s absolute speed floor for homing
+    gravelTurnRate: 2.6,  // rad/s (~149 deg/s) smooth mid-air bend for gravel chips
+    propTurnRate: 2.1,    // rad/s (~120 deg/s) smooth mid-air bend for small thrown props
+    leadTime: 0.14,       // subtle target velocity lead (seconds, capped at 2.4m)
+  },
+  arc: {
+    gravelOpacity: 0.34,
+    propOpacity: 0.36,
+    markerOpacity: 0.40,
+  },
+};
+
+// ---- Natural TK Level Unlocks & Core Stat Upgrade Definitions ----
+const TK_UPGRADES = {
+  unlocks: {
+    grab: 1,
+    gravel: 1,
+    hurl: 1,
+    hover: 1,      // kept accessible for testing
+    shove: 2,
+    pin: 4,
+    pull: 5,
+    shield: 7,     // Slot [2] Debris Shield
+    gravel6: 12,   // Slot [1] Gravel Pouch +2 max pips (6/6)
+    structural: 21,// Structural building-chunk tear
+    seismic: 21,
+    massPin: null, // Slot [4] reserved for future Mass Pin Ultimate
+  },
+  stats: {
+    maxHp: {
+      id: 'maxHp',
+      name: 'MAX HP',
+      desc: 'Reinforces physical resilience against gunfire, falls, and impacts.',
+      maxRank: 5,
+      costs: [1, 1, 2, 2, 3],
+      perRank: 20, // +20 Max HP per tier (100 -> 200)
+    },
+    tkMax: {
+      id: 'tkMax',
+      name: 'TK ENERGY MAX',
+      desc: 'Expands your total telekinetic reserve for holds, gravel volleys, and Debris Shield.',
+      maxRank: 5,
+      costs: [1, 1, 2, 2, 3],
+      perRankPct: 15, // +15% TK Energy Max per tier (+75% at max)
+    },
+    tkRegen: {
+      id: 'tkRegen',
+      name: 'TK ENERGY REGEN',
+      desc: 'Accelerates telekinetic recovery between throws, pins, and shield blocks.',
+      maxRank: 5,
+      costs: [1, 1, 2, 2, 3],
+      perRankPct: 16, // +16% TK Energy Regen per tier (+80% at max)
+    },
+  },
+};
+
+

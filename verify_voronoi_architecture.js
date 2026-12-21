@@ -246,6 +246,7 @@ const wallHit = VORONOI_FRACTURE.raycastBuildings(camOrigin, camDir, 25);
 camera.position.copy(camOrigin);
 camera.lookAt(targetBldg.x, 4.2, targetBldg.z);
 camera.updateMatrixWorld(true);
+if (typeof prog !== 'undefined') prog.level = 21;
 tk.energy = tkEnergyMax();
 seizeTarget(wallHit);
 

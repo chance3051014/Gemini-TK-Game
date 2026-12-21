@@ -414,6 +414,7 @@ globalThis.STRUCTURAL_ASSEMBLIES = {
   },
 };
 const mockAsm = { building: { w: 10, d: 10 }, roofY: 12, totalMass: 1800, rootHeld: false };
+if (typeof prog !== 'undefined') prog.level = 21;
 tk.energy = 100;
 seizeTarget({ kind: 'struct_root', rec: mockAsm, assembly: mockAsm, body: rootBody, point: rootBody.position.clone() });
 check(rootGrabbed && tk.held && tk.held.kind === 'struct_root' && fpHands.action.name === 'heavy_grab',

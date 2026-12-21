@@ -1181,7 +1181,7 @@ function buildStreetLamps() {
     cap.position.y = 3.79; cap.castShadow = true;
     vis.add(base, pole, collar, lens, cap);
     const lamp = {
-      group: g, emberMat, light: null, held: false,
+      group: g, emberMat, light: null, held: false, broken: false,
       mass: 18, support: 1.8,
       home: new CANNON.Vec3(x, gy + 1.8, z),
       hitMeshes: [],
@@ -1216,7 +1216,11 @@ function updateLamps(dt, time) {
   for (const l of tkLamps) {
     const b = l.body;
     if (!l.held && b.sleepState === CANNON.Body.SLEEPING) {
-      if (l.light.visible) {
+      if (l.broken) {
+        l.light.visible = false;
+        l.light.intensity = 0;
+        l.emberMat.emissiveIntensity = 0.0;
+      } else if (l.light.visible) {
         const dx = b.position.x - px, dz = b.position.z - pz;
         if (dx * dx + dz * dz < 65 * 65) l.emberMat.emissiveIntensity = pulse;
       }
@@ -1234,19 +1238,21 @@ function updateLamps(dt, time) {
     }
     l.group.position.set(b.position.x, b.position.y, b.position.z);
     l.group.quaternion.copy(b.quaternion);
-    // light works only standing upright on the ground
+    // light works only standing upright on the ground and unbroken
     const q = b.quaternion;
     const upY = 1 - 2 * (q.x * q.x + q.z * q.z);
     const clear = b.position.y - 1.8 - gy;
-    const on = !l.held && upY > 0.55 && clear < 0.7;
+    const on = !l.broken && !l.held && upY > 0.55 && clear < 0.7;
     l.light.visible = on;
-    l.emberMat.emissiveIntensity = on ? pulse : 0.02;
+    if (!on) l.light.intensity = 0;
+    l.emberMat.emissiveIntensity = on ? pulse : (l.broken ? 0.0 : 0.02);
   }
 }
 
 function resetLamps() {
   for (const l of tkLamps) {
     l.held = false;
+    l.broken = false;
     const b = l.body;
     b.type = CANNON.Body.DYNAMIC;
     b.position.copy(l.home);

@@ -687,7 +687,8 @@
           roughnessMap: getMPRoughnessMap('concreteRough'),
           bumpMap: getMPTexture('plaza'),
           bumpScale: 0.014,
-          color: 0xb2b5b8,
+          color: 0xd0d2d4,
+          vertexColors: true,
           roughness: 0.94,
           metalness: 0.0,
           envMapIntensity: 0.24,
@@ -1229,13 +1230,107 @@
   }
 
   // =========================================================================
-  // 2. CENTRAL CIVIC PLAZA & SUBDIVIDED PARCEL SETBACK BUFFERS (GREEN SPACES PRESERVED)
+  // 2. CENTRAL CIVIC PLAZA, CONTINUOUS CITY-BLOCK PAVING & CURBED PLANTERS
   // =========================================================================
+  function _clipPolyHalfPlane(poly, nx, nz, rhs) {
+    // Keep points satisfying x*nx + z*nz >= rhs (convex half-plane clip)
+    const out = [];
+    const n = poly.length;
+    if (!n) return out;
+    for (let i = 0; i < n; i++) {
+      const a = poly[i];
+      const b = poly[(i + 1) % n];
+      const da = a.x * nx + a.z * nz - rhs;
+      const db = b.x * nx + b.z * nz - rhs;
+      const inA = da >= -1e-6;
+      const inB = db >= -1e-6;
+      if (inA && inB) {
+        out.push(b);
+      } else if (inA && !inB) {
+        const denom = da - db;
+        const t = Math.abs(denom) > 1e-8 ? da / denom : 0;
+        out.push({ x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t });
+      } else if (!inA && inB) {
+        const denom = da - db;
+        const t = Math.abs(denom) > 1e-8 ? da / denom : 0;
+        out.push({ x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t });
+        out.push(b);
+      }
+    }
+    return out;
+  }
+
+  function _polyAreaXZ(poly) {
+    let sum = 0;
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i];
+      const b = poly[(i + 1) % poly.length];
+      sum += a.x * b.z - b.x * a.z;
+    }
+    return sum * 0.5;
+  }
+
+  function _pushConvexPolySlab(batch, poly, y0, y1, hexColor, uvScale) {
+    if (!poly || poly.length < 3) return;
+    // Enforce CCW winding viewed from +Y (negative signed area in XZ gives +Y normal)
+    const pts = _polyAreaXZ(poly) > 0 ? poly.slice().reverse() : poly;
+    const sc = uvScale || 0.22;
+    const rgb = batch.col ? _mulHex(hexColor !== undefined ? hexColor : 0xffffff, 1.0) : null;
+    const sideRgb = batch.col ? _mulHex(hexColor !== undefined ? hexColor : 0xffffff, 0.78) : null;
+
+    // Top face fan (strictly +Y FrontSide CCW)
+    const base = batch.vCount;
+    for (let i = 0; i < pts.length; i++) {
+      const pt = pts[i];
+      batch.pos.push(pt.x, y1, pt.z);
+      batch.nrm.push(0, 1, 0);
+      batch.uv.push(pt.x * sc, pt.z * sc);
+      if (rgb) batch.col.push(rgb[0], rgb[1], rgb[2]);
+    }
+    for (let i = 1; i < pts.length - 1; i++) {
+      batch.idx.push(base, base + i, base + i + 1);
+    }
+    batch.vCount += pts.length;
+
+    // Skirted side walls so slopes/edges never expose gaps
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % pts.length];
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const len = Math.hypot(dx, dz);
+      if (len < 1e-4) continue;
+      // Outward normal for CCW XZ boundary with +Y up is (-dz/len, 0, dx/len)
+      const nx = -dz / len;
+      const nz = dx / len;
+      const sb = batch.vCount;
+      const h = y1 - y0;
+      batch.pos.push(
+        a.x, y0, a.z,
+        b.x, y0, b.z,
+        b.x, y1, b.z,
+        a.x, y1, a.z
+      );
+      batch.nrm.push(nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz);
+      batch.uv.push(0, 0, len * sc, 0, len * sc, h * sc, 0, h * sc);
+      if (sideRgb) {
+        for (let k = 0; k < 4; k++) batch.col.push(sideRgb[0], sideRgb[1], sideRgb[2]);
+      }
+      batch.idx.push(sb, sb + 1, sb + 2, sb, sb + 2, sb + 3);
+      batch.vCount += 4;
+    }
+  }
+
   function buildMasterPlanPlazasAndPads(plan, root) {
     const plazaBatch = createBatch(false);
-    const padPavedBatch = createBatch(false);
+    const padPavedBatch = createBatch(true);
     const padGreenBatch = createBatch(false);
     const trimBatch = createBatch(true);
+
+    const curbW = MASTER_PLANNER.MP_CURB_W;
+    const walkTopY = MASTER_PLANNER.MP_WALK_TOP_Y;
+    const blockTopY = walkTopY - 0.016; // flush courtyard surface tucked under 0.190m sidewalks
+    const apronTopY = walkTopY - 0.008; // parcel apron bridges sidewalk cleanly onto courtyard
 
     for (let i = 0; i < plan.plazas.length; i++) {
       const pl = plan.plazas[i];
@@ -1274,40 +1369,176 @@
       }
     }
 
-    for (let i = 0; i < plan.parcels.length; i++) {
-      const p = plan.parcels[i];
-      const elev = _sampleFootprintElevation(p.x, p.z, p.lotDepth * 0.5, p.lotFrontage * 0.5, p.ry);
-      const gy = elev.center;
-      const skirtY = elev.min - 0.16;
-      const padH = 0.055;
+    // 2a. Continuous block-interior courtyard paving across all 16 city superblocks (z <= 210),
+    // cleanly tucking under surrounding sidewalks and clipping around diagonal road corridors.
+    const gridRoads = (plan.roads || []).filter(r => !r.isDiag);
+    const diagRoads = (plan.roads || []).filter(r => !!r.isDiag);
+    const roadInsetAt = (axis, coord) => {
+      for (let i = 0; i < gridRoads.length; i++) {
+        const r = gridRoads[i];
+        const isVert = Math.abs(r.x0 - r.x1) < 0.5;
+        if (axis === 'x' && isVert && Math.abs(r.x0 - coord) < 0.5) {
+          return (r.corridorHW || (r.w * 0.5 + curbW + r.walkW)) - 0.14;
+        }
+        if (axis === 'z' && !isVert && Math.abs(r.z0 - coord) < 0.5) {
+          return (r.corridorHW || (r.w * 0.5 + curbW + r.walkW)) - 0.14;
+        }
+      }
+      return 7.1;
+    };
 
-      if (p.padKind === 'green') {
-        // Low-density edge: preserved matte green setback lawn + paved front entry walk
-        pushOrientedBox(padGreenBatch, p.x, skirtY, p.z, p.lotDepth, (gy + padH) - skirtY, p.lotFrontage, p.ry, 0xffffff, 0.25, true);
-        const c = Math.cos(p.ry), s = Math.sin(p.ry);
-        const frontLocalX = p.building.frontSignX * (p.lotDepth * 0.5 - p.setbacks.front * 0.5);
-        const ax = p.x + frontLocalX * c;
-        const az = p.z - frontLocalX * s;
-        pushOrientedBox(padPavedBatch, ax, skirtY + 0.02, az, p.setbacks.front + 0.2, (gy + padH + 0.014) - (skirtY + 0.02), Math.min(4.2, p.building.d * 0.42), p.ry, 0xffffff, 0.28, true);
-      } else if (p.padKind === 'mixed') {
-        // Mixed midrise: preserved green perimeter setback + stone forecourt
-        pushOrientedBox(padGreenBatch, p.x, skirtY, p.z, p.lotDepth, (gy + padH) - skirtY, p.lotFrontage, p.ry, 0xffffff, 0.25, true);
-        const c = Math.cos(p.ry), s = Math.sin(p.ry);
-        const frontLocalX = p.building.frontSignX * (p.lotDepth * 0.5 - p.setbacks.front * 0.5);
-        const ax = p.x + frontLocalX * c;
-        const az = p.z - frontLocalX * s;
-        pushOrientedBox(padPavedBatch, ax, skirtY + 0.02, az, p.setbacks.front + 0.15, (gy + padH + 0.015) - (skirtY + 0.02), p.lotFrontage - 1.2, p.ry, 0xffffff, 0.28, true);
-      } else {
-        pushOrientedBox(padPavedBatch, p.x, skirtY, p.z, p.lotDepth, (gy + padH) - skirtY, p.lotFrontage, p.ry, 0xffffff, 0.24, true);
+    const blocks = plan.blocks || [];
+    for (let bi = 0; bi < blocks.length; bi++) {
+      const blk = blocks[bi];
+      if (blk.z1 > 210) continue; // never touch river town / bridge (z > 210)
+
+      const ix0 = blk.x0 + roadInsetAt('x', blk.x0);
+      const ix1 = blk.x1 - roadInsetAt('x', blk.x1);
+      const iz0 = blk.z0 + roadInsetAt('z', blk.z0);
+      const iz1 = blk.z1 - roadInsetAt('z', blk.z1);
+      if (ix1 - ix0 < 4 || iz1 - iz0 < 4) continue;
+
+      let polys = [[
+        { x: ix0, z: iz1 },
+        { x: ix1, z: iz1 },
+        { x: ix1, z: iz0 },
+        { x: ix0, z: iz0 },
+      ]];
+
+      for (let di = 0; di < diagRoads.length; di++) {
+        const r = diagRoads[di];
+        const rLen = r.len || Math.hypot(r.x1 - r.x0, r.z1 - r.z0);
+        if (rLen < 1) continue;
+        const ux = r.ux !== undefined ? r.ux : (r.x1 - r.x0) / rLen;
+        const uz = r.uz !== undefined ? r.uz : (r.z1 - r.z0) / rLen;
+        const nx = r.nx !== undefined ? r.nx : -uz;
+        const nz = r.nz !== undefined ? r.nz : ux;
+        const chw = (r.corridorHW || (r.w * 0.5 + curbW + r.walkW)) - 0.14;
+        const rx = r.cx !== undefined ? r.cx : (r.x0 + r.x1) * 0.5;
+        const rz = r.cz !== undefined ? r.cz : (r.z0 + r.z1) * 0.5;
+        const c0 = rx * nx + rz * nz;
+        const halfLen = rLen * 0.5;
+
+        const nextPolys = [];
+        for (let pi = 0; pi < polys.length; pi++) {
+          const poly = polys[pi];
+          let minD = Infinity, maxD = -Infinity;
+          let minT = Infinity, maxT = -Infinity;
+          for (let vi = 0; vi < poly.length; vi++) {
+            const pt = poly[vi];
+            const d = pt.x * nx + pt.z * nz - c0;
+            const t = (pt.x - rx) * ux + (pt.z - rz) * uz;
+            if (d < minD) minD = d;
+            if (d > maxD) maxD = d;
+            if (t < minT) minT = t;
+            if (t > maxT) maxT = t;
+          }
+          // Only split when this diagonal road segment actually cuts through the block
+          if (maxT > -halfLen - 2 && minT < halfLen + 2 && minD < chw && maxD > -chw) {
+            const left = _clipPolyHalfPlane(poly, -nx, -nz, -(c0 - chw));
+            const right = _clipPolyHalfPlane(poly, nx, nz, c0 + chw);
+            if (Math.abs(_polyAreaXZ(left)) > 4.0) nextPolys.push(left);
+            if (Math.abs(_polyAreaXZ(right)) > 4.0) nextPolys.push(right);
+          } else {
+            nextPolys.push(poly);
+          }
+        }
+        polys = nextPolys;
       }
 
-      // Grounded stone parcel-line edging seated cleanly into earth
+      const elev = _sampleFootprintElevation((ix0 + ix1) * 0.5, (iz0 + iz1) * 0.5, (ix1 - ix0) * 0.5, (iz1 - iz0) * 0.5, 0);
+      const gy = elev.center;
+      const skirtY = elev.min - 0.22;
+      const blkTint = blk.zone === 'civic_core' ? 0xb4b8bc
+        : (blk.zone === 'civic_plaza' ? 0xc2c4c0
+        : (blk.zone === 'mixed_midrise' ? 0xaab0b5 : 0xa5abb0));
+
+      for (let pi = 0; pi < polys.length; pi++) {
+        _pushConvexPolySlab(padPavedBatch, polys[pi], skirtY, gy + blockTopY, blkTint, 0.20);
+      }
+    }
+
+    // 2b. Cohesive per-parcel concrete paving, darker service alleys, stone entry forecourts,
+    // and clean curbed planter/courtyard turf strips (zero bare green coaster pads under towers).
+    const pushParcelLocalBox = (batch, p, lx, y0, lz, wX, h, dZ, hexColor, uvScale, topShade, botShade) => {
       const c = Math.cos(p.ry), s = Math.sin(p.ry);
-      for (const sideSgn of [-1, 1]) {
-        const lz = sideSgn * (p.lotFrontage * 0.5 - 0.12);
-        const ex = p.x + lz * s;
-        const ez = p.z + lz * c;
-        pushOrientedBox(trimBatch, ex, skirtY, ez, p.lotDepth, (gy + 0.095) - skirtY, 0.20, p.ry, 0x5c6064, 0.3, true);
+      const wx = p.x + lx * c + lz * s;
+      const wz = p.z - lx * s + lz * c;
+      pushOrientedBox(batch, wx, y0, wz, wX, h, dZ, p.ry, hexColor, uvScale, true, topShade, botShade);
+    };
+
+    const pushCurbedPlanter = (p, lx, lz, wX, dZ, gy, skirtY) => {
+      if (wX < 1.3 || dZ < 1.6) return;
+      const curbT = 0.16;
+      const curbTop = gy + apronTopY + 0.11;
+      const curbBot = Math.max(skirtY, gy - 0.04);
+      const curbCol = 0x62666b;
+      const turfTop = gy + apronTopY + 0.045;
+      const turfBot = Math.max(skirtY, gy - 0.04);
+
+      pushParcelLocalBox(trimBatch, p, lx, curbBot, lz - dZ * 0.5 + curbT * 0.5, wX, curbTop - curbBot, curbT, curbCol, 0.30, 0.96, 0.72);
+      pushParcelLocalBox(trimBatch, p, lx, curbBot, lz + dZ * 0.5 - curbT * 0.5, wX, curbTop - curbBot, curbT, curbCol, 0.30, 0.96, 0.72);
+      pushParcelLocalBox(trimBatch, p, lx - wX * 0.5 + curbT * 0.5, curbBot, lz, curbT, curbTop - curbBot, dZ - curbT * 2, curbCol, 0.30, 0.96, 0.72);
+      pushParcelLocalBox(trimBatch, p, lx + wX * 0.5 - curbT * 0.5, curbBot, lz, curbT, curbTop - curbBot, dZ - curbT * 2, curbCol, 0.30, 0.96, 0.72);
+      pushParcelLocalBox(padGreenBatch, p, lx, turfBot, lz, Math.max(0.4, wX - curbT * 2 + 0.02), turfTop - turfBot, Math.max(0.4, dZ - curbT * 2 + 0.02), 0xffffff, 0.25);
+    };
+
+    for (let i = 0; i < plan.parcels.length; i++) {
+      const p = plan.parcels[i];
+      if (p.z > 210) continue; // strictly city grid only
+      const elev = _sampleFootprintElevation(p.x, p.z, p.lotDepth * 0.5, p.lotFrontage * 0.5, p.ry);
+      const gy = elev.center;
+      const skirtY = elev.min - 0.18;
+      const fSgn = p.building.frontSignX || 1;
+      const c = Math.cos(p.ry), s = Math.sin(p.ry);
+      // Local X offset of the building center relative to parcel center
+      const bLocalX = (p.building.x - p.x) * c - (p.building.z - p.z) * s;
+
+      // Full-lot cohesive weathered concrete apron extending 0.14m under the sidewalk edge
+      const extD = p.lotDepth + 0.14;
+      const extOffX = fSgn * 0.07;
+      const baseLotTint = p.padKind === 'paved' ? 0xbec2c6 : (p.padKind === 'mixed' ? 0xb8bcc0 : 0xb5b9bc);
+      pushParcelLocalBox(padPavedBatch, p, extOffX, skirtY, 0, extD, (gy + apronTopY) - skirtY, p.lotFrontage + 0.04, baseLotTint, 0.24, 1.0, 0.80);
+
+      // Subtle darker service-alley concrete band across the rear setback
+      if (p.setbacks.rear >= 2.0) {
+        const rearD = p.setbacks.rear - 0.20;
+        const rearX = -fSgn * (p.lotDepth * 0.5 - rearD * 0.5);
+        pushParcelLocalBox(padPavedBatch, p, rearX, skirtY + 0.01, 0, rearD, (gy + apronTopY - 0.003) - (skirtY + 0.01), p.lotFrontage - 0.08, 0x8e9399, 0.26, 1.0, 0.82);
+      }
+
+      if (p.padKind === 'paved') {
+        // Warm stone entry forecourt linking sidewalk seamlessly to storefront base
+        const fcD = p.setbacks.front + 0.20;
+        const fcX = fSgn * (p.lotDepth * 0.5 - p.setbacks.front * 0.5 + 0.06);
+        pushParcelLocalBox(padPavedBatch, p, fcX, skirtY + 0.01, 0, fcD, (gy + apronTopY + 0.004) - (skirtY + 0.01), p.lotFrontage - 0.12, 0xd8dad6, 0.28, 1.0, 0.82);
+      } else {
+        // Paved entry walkway straight from sidewalk to front door
+        const walkW = Math.min(4.4, Math.max(2.6, p.building.d * 0.36));
+        const walkD = p.setbacks.front + 0.32;
+        const walkX = fSgn * (p.lotDepth * 0.5 - p.setbacks.front * 0.5 + 0.12);
+        pushParcelLocalBox(padPavedBatch, p, walkX, skirtY + 0.01, 0, walkD, (gy + apronTopY + 0.005) - (skirtY + 0.01), walkW, 0xdcddda, 0.28, 1.0, 0.82);
+
+        // Curbed front setback planter beds flanking the entry walkway (clear of building wall & sidewalk)
+        const frontAvailX = p.setbacks.front - 0.90;
+        const frontBedX = fSgn * (p.lotDepth * 0.5 - 0.34 - frontAvailX * 0.5);
+        const halfRemZ = (p.lotFrontage - walkW) * 0.5 - 0.62;
+        if (frontAvailX >= 1.35 && halfRemZ >= 1.75) {
+          for (const sideSgn of [-1, 1]) {
+            const bedZ = sideSgn * (walkW * 0.5 + 0.34 + halfRemZ * 0.5);
+            pushCurbedPlanter(p, frontBedX, bedZ, frontAvailX, halfRemZ, gy, skirtY);
+          }
+        }
+
+        // Clean curbed side-yard courtyard strips along outer lot edges (never under buildings)
+        const sideAvailZ = p.setbacks.side - 0.72;
+        const sideSpanX = p.building.w - 0.8;
+        if (sideAvailZ >= 1.30 && sideSpanX >= 3.2) {
+          for (const sideSgn of [-1, 1]) {
+            const bedZ = sideSgn * (p.lotFrontage * 0.5 - 0.18 - sideAvailZ * 0.5);
+            pushCurbedPlanter(p, bLocalX, bedZ, sideSpanX, sideAvailZ, gy, skirtY);
+          }
+        }
       }
     }
 
@@ -1633,6 +1864,13 @@
     const plinthBot = Math.min(-0.45, skirtOffset - 0.35);
     const plinthTop = 0.58;
     pushBuildingLocalBox(trimBatch, b, 0, plinthBot, 0, bw + 0.20, plinthTop - plinthBot, bd + 0.20, baseCol, 0.22, 0.92, 0.72);
+
+    // 1b. Tight darker concrete baseboard collar & flush ground-contact curb skirt
+    // so facades feel firmly seated into block paving instead of dropped on top
+    const collarBot = Math.min(-0.40, skirtOffset - 0.30);
+    pushBuildingLocalBox(trimBatch, b, 0, collarBot, 0, bw + 0.44, 0.28 - collarBot, bd + 0.44, 0x34373b, 0.28, 0.90, 0.62);
+    const apronBot = Math.min(-0.32, skirtOffset - 0.22);
+    pushBuildingLocalBox(trimBatch, b, 0, apronBot, 0, bw + 0.88, 0.21 - apronBot, bd + 0.88, 0x4b4e52, 0.30, 0.88, 0.66);
 
     // 2. Opaque recessed ground-floor storefront glazing core (FrontSide outward-facing closed box)
     const inset = 0.56;

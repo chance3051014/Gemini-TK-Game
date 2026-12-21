@@ -13,35 +13,51 @@
     waterY: -1.70,
     bedDepthRiver: -4.55,
     bedDepthLake: -5.05,
+    // Carve starts strictly south of z = 334 so the widened river-town (z = 210..346)
+    // and developed city (z <= 210) sit on solid planar ground.
+    carveMinZ: 334.0,
+    carveMaxZ: 522.0,
     // City spine ends at z = 210.0 (maxLotZ = 210.61)
     spineEndZ: 210.0,
+    townZ0: 210.0,
+    townZ1: 346.0,
     northApproachZ0: 210.0,
-    northApproachZ1: 226.0,
-    bridgeZ0: 226.0,
-    bridgeZ1: 280.0,
+    northApproachZ1: 346.0,
+    bridgeApproachZ0: 330.0, // smooth 16m ramp from town datum up to north bridge abutment
+    bridgeApproachZ1: 346.0,
+    bridgeZ0: 346.0,
+    bridgeZ1: 400.0,
     bridgeLen: 54.0,
     bridgeRoadHW: 5.8,       // 11.6m roadway
     bridgeWalkW: 2.6,        // 2.6m raised sidewalk each side
     bridgeTotalHW: 8.4,      // 16.8m walkable width (railings at ±8.55)
     bridgeRailingX: 8.55,
     bridgeBaseY: 0.08,
-    bridgeArchRise: 0.88,    // peak roadway y = 0.96m at mid-span z = 253
+    bridgeArchRise: 0.88,    // peak roadway y = 0.96m at mid-span z = 373.0
     bridgeWalkLift: 0.18,    // sidewalk height above roadway
-    southApproachZ0: 280.0,
-    southApproachZ1: 338.0,
+    southApproachZ0: 400.0,
+    southApproachZ1: 458.0,
     southApproachRoadHWStart: 5.8,
     southApproachRoadHWEnd: 4.8,
-    // River & lake world extents (for Pass 2 / Pass 3 wiring)
+    // River-town Main Street extents (parallel to river, extending E/W as future route hooks)
+    mainStreetX0: -148.0,
+    mainStreetX1: 148.0,
+    mainStreetBaseZ: 314.0,
+    mainStreetRoadHW: 5.4,
+    mainStreetWalkW: 2.4,
+    mainStreetCoreX0: -88.0,
+    mainStreetCoreX1: 94.0,
+    // Shifted river & lake world extents (+120m south)
     riverX0: -265.0,
     riverX1: 240.0,
-    riverWaterZAtBridge0: 231.0,
-    riverWaterZAtBridge1: 275.0,
+    riverWaterZAtBridge0: 351.0,
+    riverWaterZAtBridge1: 395.0,
     lakeCenterX: 138.0,
-    lakeCenterZ: 304.0,
+    lakeCenterZ: 424.0,
     lakeRx: 108.0,
     lakeRz: 74.0,
     coveCenterX: 58.0,
-    coveCenterZ: 296.0,
+    coveCenterZ: 416.0,
     coveRx: 46.0,
     coveRz: 36.0,
   };
@@ -57,10 +73,191 @@
     return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
   }
 
-  // Smooth meandering east-west river centerline; exactly z = 253.0 at x = 0.
+  // Smooth meandering east-west river centerline; exactly z = 373.0 at x = 0 (+120m shift).
   function southRiverCenterZ(x) {
-    return 253.0 + 6.5 * Math.sin(x * 0.015) + 3.0 * Math.sin(x * 0.036);
+    return 373.0 + 6.5 * Math.sin(x * 0.015) + 3.0 * Math.sin(x * 0.036);
   }
+
+  // Smooth river-town Main Street centerline echoing the river bend; z = 314.0 at x = 0.
+  function townMainStreetZ(x) {
+    return 314.0 + 4.2 * Math.sin(x * 0.016) + 1.6 * Math.sin(x * 0.034);
+  }
+  function townMainStreetSlope(x) {
+    return 4.2 * 0.016 * Math.cos(x * 0.016) + 1.6 * 0.034 * Math.cos(x * 0.034);
+  }
+
+  // Non-grid S-bend connecting city spine (x = 0, z = 210) to Main Street (x = -22, z ≈ 311.5).
+  function townConnectorX(z) {
+    if (z <= 222.0) return 0.0;
+    if (z >= 305.0) return -22.0;
+    return -22.0 * _ss(222.0, 305.0, z);
+  }
+  function townConnectorRoadHW(z) {
+    return 5.5 + 1.5 * (1.0 - _ss(210.0, 248.0, z));
+  }
+  function townConnectorWalkOuter(z) {
+    return 8.0 + 2.04 * (1.0 - _ss(210.0, 248.0, z));
+  }
+
+  // Sample a smooth Catmull-Rom polyline for secondary angled town side lanes
+  function _sampleCatmull2D(ctrl, stepsPerSeg) {
+    const out = [];
+    const n = ctrl.length;
+    for (let i = 0; i < n - 1; i++) {
+      const p0 = ctrl[Math.max(0, i - 1)];
+      const p1 = ctrl[i];
+      const p2 = ctrl[i + 1];
+      const p3 = ctrl[Math.min(n - 1, i + 2)];
+      const steps = stepsPerSeg || 6;
+      const start = i === 0 ? 0 : 1;
+      for (let s = start; s <= steps; s++) {
+        const t = s / steps;
+        const t2 = t * t, t3 = t2 * t;
+        const x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
+        const z = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
+        out.push([x, z]);
+      }
+    }
+    return out;
+  }
+
+  // Secondary angled town lanes (breaking rectangular city grid)
+  // 1. East Mill Lane: Main St (x=38) -> NNE past eastern storefronts -> bends WNW into North Connector (z=252)
+  const _EAST_LANE_MAIN_X = 38.0;
+  const _EAST_LANE_CONN_Z = 252.0;
+  const _EAST_LANE_CTRL = [
+    [_EAST_LANE_MAIN_X, townMainStreetZ(_EAST_LANE_MAIN_X) - SOUTH_RIVER_CFG.mainStreetRoadHW + 0.55],
+    [42.2, 298.0],
+    [46.5, 272.0],
+    [43.0, 255.0],
+    [22.0, 252.5],
+    [townConnectorX(_EAST_LANE_CONN_Z) + townConnectorRoadHW(_EAST_LANE_CONN_Z) - 0.55, _EAST_LANE_CONN_Z],
+  ];
+  const _EAST_LANE_PTS = _sampleCatmull2D(_EAST_LANE_CTRL, 6);
+
+  // 2. West Creek Lane: Main St (x=-62) -> NNE past west storefronts -> bends E into North Connector (z=260)
+  const _WEST_LANE_MAIN_X = -62.0;
+  const _WEST_LANE_CONN_Z = 260.0;
+  const _WEST_LANE_CTRL = [
+    [_WEST_LANE_MAIN_X, townMainStreetZ(_WEST_LANE_MAIN_X) - SOUTH_RIVER_CFG.mainStreetRoadHW + 0.55],
+    [-60.2, 288.0],
+    [-56.5, 266.0],
+    [-46.0, 259.5],
+    [-28.0, 259.8],
+    [townConnectorX(_WEST_LANE_CONN_Z) - townConnectorRoadHW(_WEST_LANE_CONN_Z) + 0.55, _WEST_LANE_CONN_Z],
+  ];
+  const _WEST_LANE_PTS = _sampleCatmull2D(_WEST_LANE_CTRL, 6);
+
+  const _TOWN_SECONDARY_LANES = [
+    { id: 'lane_east_mill',  name: 'East Mill Lane',  roadHW: 3.8, vergeW: 1.6, pts: _EAST_LANE_PTS },
+    { id: 'lane_west_creek', name: 'West Creek Lane', roadHW: 3.6, vergeW: 1.5, pts: _WEST_LANE_PTS },
+  ];
+
+  // Authoritative river-town road polylines exposed for minimap & Town Pass 2
+  const SOUTH_RIVER_TOWN_ROADS = (() => {
+    const mainPts = [];
+    for (let x = SOUTH_RIVER_CFG.mainStreetX0; x <= SOUTH_RIVER_CFG.mainStreetX1; x += 8) {
+      mainPts.push([x, townMainStreetZ(x)]);
+    }
+    const connPts = [];
+    for (let z = 210; z <= 311.5; z += 6) connPts.push([townConnectorX(z), z]);
+    connPts.push([-22.0, townMainStreetZ(-22.0)]);
+    return [
+      { id: 'town_main_street',    name: 'River-Town Main Street', w: 10.8, pts: mainPts },
+      { id: 'town_north_connector',name: 'North Town Connector',   w: 11.6, pts: connPts },
+      { id: 'town_bridge_stem',    name: 'Bridge Gateway & Span',  w: 11.6, pts: [[0, 314.0], [0, 346.0], [0, 400.0], [0, 458.0]] },
+      { id: 'lane_east_mill',      name: 'East Mill Lane',         w: 7.6,  pts: _EAST_LANE_PTS },
+      { id: 'lane_west_creek',     name: 'West Creek Lane',        w: 7.2,  pts: _WEST_LANE_PTS },
+    ];
+  })();
+
+  // Authoritative parcel footprints (Town Pass 1 -> Town Pass 2 handoff contract).
+  // Every pad is mathematically clear of all roads, curbs, and the river carve (z <= 334).
+  const SOUTH_RIVER_TOWN_PARCELS = [
+    // ---- Riverfront Lots (south of Main Street, deeper yards / trees / small riverside shop) ----
+    {
+      id: 'RF-01', name: 'West Bridgehead River Shop Lot', zone: 'riverfront',
+      x: -34.0, z: 329.5, width: 24.0, depth: 14.0, rotY: 0.08, frontDir: 'north',
+      surface: 'yard_gravel', parkingCutout: { side: 'north', w: 12.0, d: 3.6, surface: 'gravel' },
+      alleyGap: 'west_8m_green', notes: 'Small riverside shop + deep wooded backyard sloping toward riverbank',
+    },
+    {
+      id: 'RF-02', name: 'West Creekside Yard & Homestead Lot', zone: 'riverfront',
+      x: -66.0, z: 326.5, width: 24.0, depth: 15.0, rotY: 0.05, frontDir: 'north',
+      surface: 'yard_turf', parkingCutout: { side: 'north', w: 10.0, d: 3.4, surface: 'gravel' },
+      alleyGap: 'east_8m_green', notes: 'Deep riverfront residential/craft yard with open tree breathing room',
+    },
+    {
+      id: 'RF-03', name: 'East Bridgehead Overlook Shop Lot', zone: 'riverfront',
+      x: 28.0, z: 332.0, width: 22.0, depth: 10.0, rotY: -0.07, frontDir: 'north',
+      surface: 'yard_gravel', parkingCutout: { side: 'north', w: 11.0, d: 2.2, surface: 'gravel' },
+      alleyGap: 'east_9m_grove', notes: 'Small boat/tackle shop overlooking the river widening into eastern lake',
+    },
+    {
+      id: 'RF-04', name: 'East Lakeside Boathouse Yard Lot', zone: 'riverfront',
+      x: 60.0, z: 333.2, width: 24.0, depth: 9.5, rotY: -0.04, frontDir: 'north',
+      surface: 'yard_turf', parkingCutout: { side: 'north', w: 10.0, d: 1.8, surface: 'gravel' },
+      alleyGap: 'west_9m_grove', notes: 'Lakeside yard & timber slipway lot facing eastern lake shore',
+    },
+
+    // ---- Town-Middle Lots (along Main Street, 6 staggered storefronts + front parking cutouts & alleys) ----
+    {
+      id: 'TM-01', name: 'Central T-Junction Anchor Storefront', zone: 'town_middle',
+      x: 2.0, z: 293.0, width: 16.0, depth: 15.0, rotY: -0.05, frontDir: 'south',
+      surface: 'concrete', parkingCutout: { side: 'south', w: 14.0, d: 5.8, surface: 'asphalt', stalls: 4 },
+      alleyGap: 'east_4.0m_alley', notes: 'Primary town storefront terminating the north bridge sightline',
+    },
+    {
+      id: 'TM-02', name: 'East-Central Staggered Shop Pad', zone: 'town_middle',
+      x: 21.5, z: 296.5, width: 15.0, depth: 14.0, rotY: -0.07, frontDir: 'south',
+      surface: 'concrete', parkingCutout: { side: 'south', w: 12.5, d: 5.0, surface: 'gravel', stalls: 3 },
+      alleyGap: 'west_4.0m_alley', notes: 'Stepped +3.5m forward of TM-01 across 4m service alley, west of East Mill Ln',
+    },
+    {
+      id: 'TM-03', name: 'East Mill Corner Storefront Pad', zone: 'town_middle',
+      x: 61.0, z: 298.5, width: 17.5, depth: 15.0, rotY: -0.03, frontDir: 'south',
+      surface: 'concrete', parkingCutout: { side: 'south', w: 14.0, d: 4.8, surface: 'asphalt', stalls: 4 },
+      alleyGap: 'east_7.0m_alley', notes: 'Corner laundromat lot east of East Mill Lane with paved front pull-in',
+    },
+    {
+      id: 'TM-04', name: 'East Main General Store / Hardware Pad', zone: 'town_middle',
+      x: 85.5, z: 296.0, width: 17.0, depth: 16.0, rotY: 0.02, frontDir: 'south',
+      surface: 'concrete', parkingCutout: { side: 'south', w: 14.5, d: 6.0, surface: 'gravel', stalls: 4 },
+      alleyGap: 'west_7.0m_alley', notes: 'Staggered -2.5m back from TM-03 with generous gravel hardware parking apron',
+    },
+    {
+      id: 'TM-05', name: 'West Connector Corner Storefront Pad', zone: 'town_middle',
+      x: -42.5, z: 291.5, width: 16.0, depth: 15.0, rotY: 0.08, frontDir: 'south',
+      surface: 'concrete', parkingCutout: { side: 'south', w: 13.0, d: 4.0, surface: 'asphalt', stalls: 3 },
+      alleyGap: 'west_4.2m_lane_buffer', notes: 'West Main civic/post office tucked between North Connector and West Creek Lane',
+    },
+    {
+      id: 'TM-06', name: 'West Creek Walk-Up / Cafe Pad', zone: 'town_middle',
+      x: -80.0, z: 291.0, width: 18.0, depth: 15.0, rotY: 0.03, frontDir: 'south',
+      surface: 'concrete', parkingCutout: { side: 'south', w: 15.0, d: 4.0, surface: 'gravel', stalls: 4 },
+      alleyGap: 'east_6.1m_lane_buffer', notes: 'Western town-edge storefront apartments & cafe along west route hook',
+    },
+
+    // ---- City-Fringe Lots (z = 218..244, larger low-rise warehouse & utility yard pads) ----
+    {
+      id: 'CF-01', name: 'East City-Fringe Warehouse & Loading Yard', zone: 'city_fringe',
+      x: 30.0, z: 229.0, width: 26.0, depth: 22.0, rotY: 0.0, frontDir: 'south',
+      surface: 'industrial_concrete', parkingCutout: { side: 'south', w: 18.5, d: 5.2, surface: 'asphalt', stalls: 5 },
+      alleyGap: 'east_15m_service_drive', notes: 'Grid-aligned low-rise warehouse transitioning to brutalist city edge',
+    },
+    {
+      id: 'CF-02', name: 'West City-Fringe Utility Yard & Depot', zone: 'city_fringe',
+      x: -34.0, z: 231.0, width: 30.0, depth: 24.0, rotY: 0.0, frontDir: 'south',
+      surface: 'industrial_concrete', parkingCutout: { side: 'south', w: 22.0, d: 5.8, surface: 'gravel', stalls: 5 },
+      alleyGap: 'east_8m_connector_buffer', notes: 'Large municipal garage & fenced utility depot pad transitioning west city fringe',
+    },
+    {
+      id: 'CF-03', name: 'Far-East Fringe Storage & Substation Yard', zone: 'city_fringe',
+      x: 70.0, z: 232.0, width: 24.0, depth: 22.0, rotY: 0.0, frontDir: 'south',
+      surface: 'industrial_gravel', parkingCutout: { side: 'south', w: 15.0, d: 5.2, surface: 'gravel', stalls: 3 },
+      alleyGap: 'west_15m_service_drive', notes: 'Secondary fringe storage & substation yard bridging brutalist grid and eastern pines',
+    },
+  ];
 
   // Smooth polynomial min (k > 0) so the river channel widens organically into the lake
   // with zero pinched corners or overlapping circle silhouettes.
@@ -69,12 +266,12 @@
     return b * (1 - h) + a * h - k * h * (1 - h);
   }
 
-  // Pure O(1) terrain carve depth (<= 0). Guaranteed === 0 for z <= 214 so the
-  // developed Master Planner city (maxLotZ = 210.61) is completely untouched.
+  // Pure O(1) terrain carve depth (<= 0). Guaranteed === 0 for z <= 334 so the
+  // widened river-town (z = 210..346) and developed city (z <= 210) sit on solid ground.
   function southRiverCarve(x, z) {
-    if (z <= 214.0 || z >= 402.0 || x <= -320.0 || x >= 275.0) return 0;
+    if (z <= 334.0 || z >= 522.0 || x <= -320.0 || x >= 275.0) return 0;
 
-    // 1. East-west river channel passing beneath the x = 0 bridge
+    // 1. East-west river channel passing beneath the x = 0 bridge (crown z = 373)
     const cz = southRiverCenterZ(x);
     const westFade = 1.0 - _ss(215.0, 310.0, -x);
     const eastFade = 1.0 - _ss(165.0, 245.0, x);
@@ -89,17 +286,16 @@
       riverCarve = SOUTH_RIVER_CFG.bedDepthRiver * bankT * westFade * eastFade;
     }
 
-    // 2. Single smooth, organic east lake basin (gently rotated curved ellipse,
-    //    modulated only by low-frequency smooth coordinate warp — zero circular lobes)
+    // 2. Single smooth, organic east lake basin (shifted +120m to z = 414)
     let lakeCarve = 0;
     const wx = (typeof fbm === 'function')
-      ? (fbm(x * 0.011 + 3.1, z * 0.011 - 5.7, 2) - 0.5) * 18.0
-      : 6.0 * Math.sin(z * 0.022 + 0.4);
+      ? (fbm(x * 0.011 + 3.1, (z - 120.0) * 0.011 - 5.7, 2) - 0.5) * 18.0
+      : 6.0 * Math.sin((z - 120.0) * 0.022 + 0.4);
     const wz = (typeof fbm === 'function')
-      ? (fbm(x * 0.012 - 7.3, z * 0.012 + 2.9, 2) - 0.5) * 14.0
+      ? (fbm(x * 0.012 - 7.3, (z - 120.0) * 0.012 + 2.9, 2) - 0.5) * 14.0
       : 5.0 * Math.sin(x * 0.019 - 0.6);
     const rx0 = (x + wx) - 126.0;
-    const rz0 = (z + wz) - 294.0;
+    const rz0 = (z + wz) - 414.0;
     // Slight ESE rotation (-0.18 rad) so lake flows naturally from the river mouth
     const cA = 0.9838, sA = -0.1790;
     const ex = (rx0 * cA - rz0 * sA) / 112.0;
@@ -114,11 +310,11 @@
     const combined = Math.min(0, _smin(riverCarve, lakeCarve, 1.15));
     if (combined >= 0) return 0;
 
-    // Hard north safety apron so city edge (z <= 214) stays strictly y = 0
-    const northGuard = _ss(214.0, 224.0, z);
+    // Hard north safety apron so river-town edge (z <= 334) stays strictly y = 0
+    const northGuard = _ss(334.0, 344.0, z);
     // Gentle micro-undulation on banks/bed only (keeps shoreline organic)
     const ripple = (typeof fbm === 'function')
-      ? (fbm(x * 0.035 + 11.2, z * 0.035 - 7.4, 2) - 0.5) * 0.24 * _ss(0, 1.4, -combined)
+      ? (fbm(x * 0.035 + 11.2, (z - 120.0) * 0.035 - 7.4, 2) - 0.5) * 0.24 * _ss(0, 1.4, -combined)
       : 0;
     return Math.min(0, (combined + ripple) * northGuard);
   }
@@ -130,11 +326,30 @@
     return SOUTH_RIVER_CFG.bridgeBaseY + SOUTH_RIVER_CFG.bridgeArchRise * arch;
   }
 
-  // Unified walkable surface elevation for the bridge + north/south approach roads.
-  // Returns a finite number when (x, z) lies on the bridge or approach roads, else null.
+  // Fast squared-distance from (x, z) to a 2D polyline
+  function _distToPolyline(x, z, pts) {
+    let best2 = Infinity;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const ax = pts[i][0], az = pts[i][1];
+      const bx = pts[i + 1][0], bz = pts[i + 1][1];
+      const dx = bx - ax, dz = bz - az;
+      const len2 = dx * dx + dz * dz;
+      let t = len2 > 1e-6 ? ((x - ax) * dx + (z - az) * dz) / len2 : 0;
+      if (t < 0) t = 0; else if (t > 1) t = 1;
+      const px = ax + t * dx - x, pz = az + t * dz - z;
+      const d2 = px * px + pz * pz;
+      if (d2 < best2) best2 = d2;
+    }
+    return Math.sqrt(best2);
+  }
+
+  // Unified walkable surface elevation for bridge, south approach, and river-town roads.
+  // Returns a finite number when (x, z) lies on any bridge/town roadway or sidewalk, else null.
   function southRiverSurfaceY(x, z) {
     const cfg = SOUTH_RIVER_CFG;
-    // 1. Bridge deck (roadway + raised sidewalks)
+    if (z <= cfg.spineEndZ || z > cfg.southApproachZ1 || Math.abs(x) > cfg.mainStreetX1 + 12.0) return null;
+
+    // 1. Bridge deck (z = 346..400, roadway + raised sidewalks)
     if (z >= cfg.bridgeZ0 && z <= cfg.bridgeZ1) {
       const ax = Math.abs(x);
       if (ax <= cfg.bridgeTotalHW) {
@@ -148,31 +363,7 @@
       return null;
     }
 
-    // 2. North approach connecting Master Planner spine (z=210) to bridge abutment (z=226)
-    //    Matches exact Master Planner constants at z=210: edge=0.046, crown=0.066, walk=0.190.
-    if (z > cfg.northApproachZ0 && z < cfg.northApproachZ1) {
-      const t = (z - cfg.northApproachZ0) / (cfg.northApproachZ1 - cfg.northApproachZ0);
-      const sm = t * t * (3 - 2 * t);
-      const roadHW = 7.0 + (cfg.bridgeRoadHW - 7.0) * sm;
-      const walkOuter = 10.04 + (cfg.bridgeTotalHW - 10.04) * sm;
-      const ax = Math.abs(x);
-      if (ax > walkOuter) return null;
-      const gy = (typeof heightAt === 'function') ? heightAt(x, z) : 0;
-      const base = Math.max(0, gy);
-      const crown0 = (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER.MP_ROAD_CROWN_Y !== undefined) ? MASTER_PLANNER.MP_ROAD_CROWN_Y : 0.066;
-      const edge0  = (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER.MP_ROAD_EDGE_Y  !== undefined) ? MASTER_PLANNER.MP_ROAD_EDGE_Y  : 0.046;
-      const walk0  = (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER.MP_WALK_TOP_Y   !== undefined) ? MASTER_PLANNER.MP_WALK_TOP_Y   : 0.190;
-      const crownLift = crown0 + (cfg.bridgeBaseY + 0.035 - crown0) * sm;
-      const edgeLift = edge0 + (cfg.bridgeBaseY - edge0) * sm;
-      if (ax <= roadHW) {
-        const u = ax / roadHW;
-        return base + edgeLift + (crownLift - edgeLift) * (1 - u * u);
-      }
-      const walkLift = walk0 + (cfg.bridgeBaseY + cfg.bridgeWalkLift - walk0) * sm;
-      return base + walkLift;
-    }
-
-    // 3. South outskirts approach (z=280..338)
+    // 2. South outskirts approach (z = 400..458)
     if (z > cfg.southApproachZ0 && z <= cfg.southApproachZ1) {
       const t = (z - cfg.southApproachZ0) / (cfg.southApproachZ1 - cfg.southApproachZ0);
       const sm = t * t * (3 - 2 * t);
@@ -193,15 +384,104 @@
       return base + (walkBlend * (1 - shT) + 0.025 * (1 - shT)) * endFade;
     }
 
-    return null;
+    // 3. River-Town Road Network (z = 210..346) — asphalt always takes priority over
+    //    sidewalk at intersections so junctions stay flush and walkable.
+    const edge0  = (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER.MP_ROAD_EDGE_Y  !== undefined) ? MASTER_PLANNER.MP_ROAD_EDGE_Y  : 0.046;
+    const crown0 = (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER.MP_ROAD_CROWN_Y !== undefined) ? MASTER_PLANNER.MP_ROAD_CROWN_Y : 0.066;
+    const walk0  = (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER.MP_WALK_TOP_Y   !== undefined) ? MASTER_PLANNER.MP_WALK_TOP_Y   : 0.190;
+    let bestRoadY = null;
+    let bestWalkY = null;
+
+    // 3a. Bridge Gateway Stem (x = 0, z = 314..346): flat town datum 314..330, smooth ramp 330..346
+    if (z >= 314.0 && z < cfg.bridgeZ0) {
+      const ax = Math.abs(x);
+      const rampT = _ss(cfg.bridgeApproachZ0, cfg.bridgeApproachZ1, z);
+      const roadHW = 5.6 + (cfg.bridgeRoadHW - 5.6) * rampT;
+      const walkOuter = 8.2 + (cfg.bridgeTotalHW - 8.2) * rampT;
+      if (ax <= walkOuter) {
+        const eY = edge0 + (cfg.bridgeBaseY - edge0) * rampT;
+        const cY = crown0 + (cfg.bridgeBaseY + 0.035 - crown0) * rampT;
+        const wY = walk0 + (cfg.bridgeBaseY + cfg.bridgeWalkLift - walk0) * rampT;
+        if (ax <= roadHW) {
+          const u = ax / roadHW;
+          const juncFlat = _ss(319.4, 322.5, z);
+          bestRoadY = eY + (cY - eY) * (1 - u * u) * juncFlat;
+        } else if (z >= 321.6) {
+          bestWalkY = wY;
+        }
+      }
+    }
+
+    // 3b. River-Town Main Street (x = -148..+148)
+    if (x >= cfg.mainStreetX0 && x <= cfg.mainStreetX1) {
+      const mz = townMainStreetZ(x);
+      const dz = Math.abs(z - mz);
+      const inCore = x >= cfg.mainStreetCoreX0 && x <= cfg.mainStreetCoreX1;
+      const roadHW = cfg.mainStreetRoadHW;
+      const outerHW = roadHW + (inCore ? cfg.mainStreetWalkW : 2.2);
+      if (dz <= outerHW) {
+        if (dz <= roadHW) {
+          const u = dz / roadHW;
+          const ry = edge0 + (crown0 - edge0) * (1 - u * u);
+          if (bestRoadY === null || ry > bestRoadY) bestRoadY = ry;
+        } else if (inCore) {
+          if (bestWalkY === null || walk0 > bestWalkY) bestWalkY = walk0;
+        } else {
+          const shT = (dz - roadHW) / 2.2;
+          const sy = edge0 * (1 - shT) + 0.015 * shT;
+          if (bestWalkY === null || sy > bestWalkY) bestWalkY = sy;
+        }
+      }
+    }
+
+    // 3c. North Town-to-City Connector (z = 210..312)
+    if (z > cfg.spineEndZ && z <= 312.0) {
+      const cx = townConnectorX(z);
+      const dx = Math.abs(x - cx);
+      const roadHW = townConnectorRoadHW(z);
+      const walkOuter = townConnectorWalkOuter(z);
+      if (dx <= walkOuter) {
+        if (dx <= roadHW) {
+          const u = dx / roadHW;
+          const juncFlat = 1.0 - _ss(303.0, 306.1, z);
+          const ry = edge0 + (crown0 - edge0) * (1 - u * u) * juncFlat;
+          if (bestRoadY === null || ry > bestRoadY) bestRoadY = ry;
+        } else if (z <= 304.0) {
+          if (bestWalkY === null || walk0 > bestWalkY) bestWalkY = walk0;
+        }
+      }
+    }
+
+    // 3d. Secondary Angled Town Lanes (East Mill Lane & West Creek Lane)
+    if (bestRoadY === null && z >= 244.0 && z <= 322.0) {
+      for (let i = 0; i < _TOWN_SECONDARY_LANES.length; i++) {
+        const ln = _TOWN_SECONDARY_LANES[i];
+        const dist = _distToPolyline(x, z, ln.pts);
+        if (dist <= ln.roadHW) {
+          const u = dist / ln.roadHW;
+          const ry = edge0 + (crown0 - edge0) * 0.75 * (1 - u * u);
+          if (bestRoadY === null || ry > bestRoadY) bestRoadY = ry;
+        } else if (dist <= ln.roadHW + ln.vergeW) {
+          const vt = (dist - ln.roadHW) / ln.vergeW;
+          const vy = edge0 * (1 - vt) + 0.015 * vt;
+          if (bestWalkY === null || vy > bestWalkY) bestWalkY = vy;
+        }
+      }
+    }
+
+    return bestRoadY !== null ? bestRoadY : bestWalkY;
   }
 
-  // Expose pure math helpers immediately so noise.js / world.js can call them before init()
+  // Expose pure math helpers & Town Pass 1 contracts immediately so noise.js / world.js / Pass 2 can read them
   global.SOUTH_RIVER_CFG = SOUTH_RIVER_CFG;
+  global.SOUTH_RIVER_TOWN_ROADS = SOUTH_RIVER_TOWN_ROADS;
+  global.SOUTH_RIVER_TOWN_PARCELS = SOUTH_RIVER_TOWN_PARCELS;
   global.southRiverCenterZ = southRiverCenterZ;
   global.southRiverCarve = southRiverCarve;
   global.southRiverBridgeRoadY = southRiverBridgeRoadY;
   global.southRiverSurfaceY = southRiverSurfaceY;
+  global.townMainStreetZ = townMainStreetZ;
+  global.townConnectorX = townConnectorX;
 
   // =========================================================================
   // RUNTIME 3D BUILDER + WATER ANIMATION + CANNON.JS COLLIDERS
@@ -211,6 +491,8 @@
   let _srWaterNormalTex = null;
   let _srWaterRoughTex = null;
   let _srWaterMesh = null;
+  let _srMistIM = null;
+  const _srMistData = [];
   const _srBodies = [];
   const _srAabbs = [];
   const _srTextures = [];
@@ -546,7 +828,7 @@
   // Single-draw-call water mesh pruned strictly to the wet river & lake basin
   function _buildWaterMesh(root) {
     const cfg = SOUTH_RIVER_CFG;
-    const x0 = -275, x1 = 255, z0 = 218, z1 = 392;
+    const x0 = -275, x1 = 255, z0 = 338, z1 = 512;
     const step = 4.0;
     const nx = Math.ceil((x1 - x0) / step);
     const nz = Math.ceil((z1 - z0) / step);
@@ -878,7 +1160,7 @@
     }
 
     // ---- C. Twin reinforced-concrete river piers with cutwater noses & cap beams ----
-    const pierZs = [244.0, 262.0];
+    const pierZs = [364.0, 382.0];
     const cylGeo = new THREE.CylinderGeometry(0.95, 1.15, 6.2, 10);
     for (const pz of pierZs) {
       const deckY = southRiverBridgeRoadY(pz);
@@ -917,52 +1199,118 @@
       bridgeGroup.add(im);
     }
 
-    // ---- D. Seamless North Approach Road (z = 210.0 .. 226.0) ----
-    // Uses exact Master Planner z=210 elevations (edge=0.046, crown=0.066, walk=0.190) and
-    // bridges the MP segment-end stripe setback (amber stops at z=208.8, white at z=209.4).
+    // ---- D. River-Town Road Hierarchy (z = 210.0 .. 346.0) ----
+    // Reuses exact Master Planner 1024px asphalt & sidewalk materials (#292d31 / #898c8d)
+    // and exact z = 210 elevations (edge=0.046, crown=0.066, walk=0.190), with clean
+    // flush T-junction crown-flattening so zero overlapping triangles or dark seams occur.
     const mpEdge0  = (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER.MP_ROAD_EDGE_Y  !== undefined) ? MASTER_PLANNER.MP_ROAD_EDGE_Y  : 0.046;
     const mpCrown0 = (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER.MP_ROAD_CROWN_Y !== undefined) ? MASTER_PLANNER.MP_ROAD_CROWN_Y : 0.066;
     const mpWalk0  = (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER.MP_WALK_TOP_Y   !== undefined) ? MASTER_PLANNER.MP_WALK_TOP_Y   : 0.190;
 
-    const northZ = [209.92];
-    for (let i = 0; i <= 8; i++) northZ.push(cfg.northApproachZ0 + (16.0 * i) / 8);
-    const northAmberZ = [208.60, 209.40, ...northZ.slice(1)];
-    const northEdgeZ  = [209.20, 209.60, ...northZ.slice(1)];
+    // Helper: build a curved 3-vertex crowned roadway + optional sidewalks/curbs/verges along 2D polyline
+    function _buildCurvedStrip(pts, hwFn, edgeYFn, crownYFn, mat, name, uvSc) {
+      const pos = [], uvs = [], idx = [];
+      const n = pts.length;
+      const sc = uvSc || 0.16;
+      let dist = 0;
+      for (let i = 0; i < n; i++) {
+        const p = pts[i];
+        const prev = pts[Math.max(0, i - 1)];
+        const next = pts[Math.min(n - 1, i + 1)];
+        if (i > 0) dist += Math.hypot(p[0] - prev[0], p[1] - prev[1]);
+        let tx = next[0] - prev[0], tz = next[1] - prev[1];
+        const tl = Math.hypot(tx, tz) || 1;
+        tx /= tl; tz /= tl;
+        // Right normal (+90° CW in XZ plane: (tz, -tx)) -> ensure consistent upward winding
+        const nx = -tz, nz = tx;
+        const hw = typeof hwFn === 'function' ? hwFn(i, p, dist) : hwFn;
+        const ye = typeof edgeYFn === 'function' ? edgeYFn(i, p, dist) : edgeYFn;
+        const yc = typeof crownYFn === 'function' ? crownYFn(i, p, dist) : crownYFn;
+        const v = dist * sc;
+        pos.push(
+          p[0] - nx * hw, ye, p[1] - nz * hw,
+          p[0],           yc, p[1],
+          p[0] + nx * hw, ye, p[1] + nz * hw
+        );
+        uvs.push(0, v, hw * sc, v, hw * 2 * sc, v);
+        if (i > 0) {
+          const a = (i - 1) * 3, c = i * 3;
+          idx.push(a, a + 1, c, a + 1, c + 1, c);
+          idx.push(a + 1, a + 2, c + 1, a + 2, c + 2, c + 1);
+        }
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      g.setIndex(idx);
+      g.computeVertexNormals();
+      const m = new THREE.Mesh(g, mat);
+      m.name = name;
+      m.receiveShadow = true;
+      return m;
+    }
 
-    const northRoadHW = z => {
-      const t = _clamp((z - cfg.northApproachZ0) / 16.0, 0, 1);
-      const sm = t * t * (3 - 2 * t);
-      return 7.0 + (cfg.bridgeRoadHW - 7.0) * sm;
-    };
-    const northWalkOuter = z => {
-      const t = _clamp((z - cfg.northApproachZ0) / 16.0, 0, 1);
-      const sm = t * t * (3 - 2 * t);
-      return 10.04 + (cfg.bridgeTotalHW - 10.04) * sm;
-    };
-    const northRoadY = (z, x) => {
-      const t = _clamp((z - cfg.northApproachZ0) / 16.0, 0, 1);
-      const sm = t * t * (3 - 2 * t);
-      const hw = northRoadHW(z);
-      const u = Math.min(1, Math.abs(x) / hw);
-      const edgeL = mpEdge0 + (cfg.bridgeBaseY - mpEdge0) * sm;
-      const crownL = mpCrown0 + (cfg.bridgeBaseY + 0.035 - mpCrown0) * sm;
-      return edgeL + (crownL - edgeL) * (1 - u * u);
-    };
-    const northWalkY = z => {
-      const t = _clamp((z - cfg.northApproachZ0) / 16.0, 0, 1);
-      const sm = t * t * (3 - 2 * t);
-      return mpWalk0 + (cfg.bridgeBaseY + cfg.bridgeWalkLift - mpWalk0) * sm;
-    };
+    function _buildOffsetBand(pts, off0Fn, off1Fn, y0Fn, y1Fn, mat, name, uvSc) {
+      const pos = [], uvs = [], idx = [];
+      const n = pts.length;
+      const sc = uvSc || 0.24;
+      let dist = 0;
+      for (let i = 0; i < n; i++) {
+        const p = pts[i];
+        const prev = pts[Math.max(0, i - 1)];
+        const next = pts[Math.min(n - 1, i + 1)];
+        if (i > 0) dist += Math.hypot(p[0] - prev[0], p[1] - prev[1]);
+        let tx = next[0] - prev[0], tz = next[1] - prev[1];
+        const tl = Math.hypot(tx, tz) || 1;
+        tx /= tl; tz /= tl;
+        const nx = -tz, nz = tx;
+        const o0 = typeof off0Fn === 'function' ? off0Fn(i, p, dist) : off0Fn;
+        const o1 = typeof off1Fn === 'function' ? off1Fn(i, p, dist) : off1Fn;
+        const y0 = typeof y0Fn === 'function' ? y0Fn(i, p, dist) : y0Fn;
+        const y1 = typeof y1Fn === 'function' ? y1Fn(i, p, dist) : y1Fn;
+        const v = dist * sc;
+        pos.push(p[0] + nx * o0, y0, p[1] + nz * o0, p[0] + nx * o1, y1, p[1] + nz * o1);
+        uvs.push(0, v, Math.abs(o1 - o0) * sc, v);
+        if (i > 0) {
+          const a = (i - 1) * 2, b = a + 1, c = i * 2, d = c + 1;
+          idx.push(a, b, c, b, d, c);
+        }
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      g.setIndex(idx);
+      g.computeVertexNormals();
+      const m = new THREE.Mesh(g, mat);
+      m.name = name;
+      m.receiveShadow = true;
+      return m;
+    }
 
-    // North approach roadway (3-vertex crowned strip matching Master Planner 0.16 world UV scale)
+    // ---- D1. Bridge Approach Stem (x = 0, z = 318.2 .. 346.0) ----
+    // Connects Main Street south edge cleanly (flat y = 0.046 through the curved throat)
+    // up the 16m bridge ramp (z = 330..346) flush into the north bridge abutment (z = 346.0).
     {
+      const stemZ = [318.2, 320.2, 322.5, 326.0, 330.0];
+      for (let i = 1; i <= 8; i++) stemZ.push(cfg.bridgeApproachZ0 + (16.0 * i) / 8);
+      const stemRoadHW = z => 5.6 + (cfg.bridgeRoadHW - 5.6) * _ss(cfg.bridgeApproachZ0, cfg.bridgeApproachZ1, z);
+      const stemWalkOuter = z => 8.2 + (cfg.bridgeTotalHW - 8.2) * _ss(cfg.bridgeApproachZ0, cfg.bridgeApproachZ1, z);
+      const stemEdgeY = z => mpEdge0 + (cfg.bridgeBaseY - mpEdge0) * _ss(cfg.bridgeApproachZ0, cfg.bridgeApproachZ1, z);
+      const stemCrownY = z => {
+        const rampT = _ss(cfg.bridgeApproachZ0, cfg.bridgeApproachZ1, z);
+        const eY = mpEdge0 + (cfg.bridgeBaseY - mpEdge0) * rampT;
+        const cY = mpCrown0 + (cfg.bridgeBaseY + 0.035 - mpCrown0) * rampT;
+        return eY + (cY - eY) * _ss(320.2, 323.2, z);
+      };
+      const stemWalkY = z => mpWalk0 + (cfg.bridgeBaseY + cfg.bridgeWalkLift - mpWalk0) * _ss(cfg.bridgeApproachZ0, cfg.bridgeApproachZ1, z);
+
       const pos = [], uvs = [], idx = [];
       const uvSc = 0.16;
-      for (let i = 0; i < northZ.length; i++) {
-        const z = northZ[i];
-        const hw = northRoadHW(z);
-        const ye = northRoadY(z, hw), yc = northRoadY(z, 0);
-        const v = (z - cfg.northApproachZ0) * uvSc;
+      for (let i = 0; i < stemZ.length; i++) {
+        const z = stemZ[i];
+        const hw = stemRoadHW(z);
+        const ye = stemEdgeY(z), yc = stemCrownY(z);
+        const v = (z - 318.2) * uvSc;
         pos.push(-hw, ye, z, 0, yc, z, hw, ye, z);
         uvs.push(0, v, hw * uvSc, v, hw * 2 * uvSc, v);
         if (i > 0) {
@@ -977,63 +1325,241 @@
       g.setIndex(idx);
       g.computeVertexNormals();
       const m = new THREE.Mesh(g, mats.asphaltMat);
-      m.name = 'NORTH_APPROACH_ROAD';
+      m.name = 'BRIDGE_STEM_ROAD';
       m.receiveShadow = true;
       bridgeGroup.add(m);
-    }
 
-    // North approach raised sidewalks + curbs + continuous paint lines into art_ns_spine
-    for (const sgn of [-1, 1]) {
-      const swTop = _buildRibbonMesh(
-        northZ,
-        z => sgn < 0 ? -northWalkOuter(z) : northRoadHW(z),
-        z => sgn < 0 ? -northRoadHW(z) : northWalkOuter(z),
-        z => northWalkY(z),
-        z => northWalkY(z),
-        mats.sidewalkMat, 'NORTH_APPROACH_SIDEWALK', 0.28
-      );
-      bridgeGroup.add(swTop);
+      // Sidewalks & curbs start cleanly south of Main Street's curved south sidewalk line per side
+      for (const sgn of [-1, 1]) {
+        const swStartZ = townMainStreetZ(sgn * 7.0) + cfg.mainStreetRoadHW + cfg.mainStreetWalkW + 0.15;
+        const stemSwZ = [swStartZ, 326.0, 330.0];
+        for (let i = 1; i <= 8; i++) stemSwZ.push(cfg.bridgeApproachZ0 + (16.0 * i) / 8);
 
-      // Inner curb vertical face & outer skirt so sidewalk is grounded
-      const curbFace = _buildRibbonMesh(
-        northZ,
-        z => sgn * northRoadHW(z),
-        z => sgn * northRoadHW(z),
-        z => sgn < 0 ? northWalkY(z) : -0.18,
-        z => sgn < 0 ? -0.18 : northWalkY(z),
-        mats.concreteMat, 'NORTH_APPROACH_CURB', 0.35
-      );
-      bridgeGroup.add(curbFace);
-
-      const outerSkirt = _buildRibbonMesh(
-        northZ,
-        z => sgn * northWalkOuter(z),
-        z => sgn * northWalkOuter(z),
-        z => sgn < 0 ? -0.24 : northWalkY(z),
-        z => sgn < 0 ? northWalkY(z) : -0.24,
-        mats.concreteMat, 'NORTH_APPROACH_SKIRT', 0.35
-      );
-      bridgeGroup.add(outerSkirt);
-
+        bridgeGroup.add(_buildRibbonMesh(
+          stemSwZ,
+          z => sgn < 0 ? -stemWalkOuter(z) : stemRoadHW(z),
+          z => sgn < 0 ? -stemRoadHW(z) : stemWalkOuter(z),
+          z => stemWalkY(z), z => stemWalkY(z),
+          mats.sidewalkMat, 'BRIDGE_STEM_SIDEWALK', 0.28
+        ));
+        bridgeGroup.add(_buildRibbonMesh(
+          stemSwZ,
+          z => sgn * stemRoadHW(z), z => sgn * stemRoadHW(z),
+          z => sgn < 0 ? stemWalkY(z) : -0.18, z => sgn < 0 ? -0.18 : stemWalkY(z),
+          mats.concreteMat, 'BRIDGE_STEM_CURB', 0.35
+        ));
+        bridgeGroup.add(_buildRibbonMesh(
+          stemSwZ,
+          z => sgn * stemWalkOuter(z), z => sgn * stemWalkOuter(z),
+          z => sgn < 0 ? -0.24 : stemWalkY(z), z => sgn < 0 ? stemWalkY(z) : -0.24,
+          mats.concreteMat, 'BRIDGE_STEM_SKIRT', 0.35
+        ));
+        // Double amber centerlines + white edge lines continuous into bridge deck (clear of Main St mouth)
+        const paintZ = stemZ.slice(2);
+        bridgeGroup.add(_buildRibbonMesh(
+          paintZ,
+          () => sgn * 0.16 - 0.065, () => sgn * 0.16 + 0.065,
+          z => stemCrownY(z) + 0.010, z => stemCrownY(z) + 0.010,
+          mats.amberPaintMat, 'BRIDGE_STEM_AMBER', 0.2
+        ));
+        bridgeGroup.add(_buildRibbonMesh(
+          paintZ,
+          z => sgn * (stemRoadHW(z) - 0.34) - 0.06, z => sgn * (stemRoadHW(z) - 0.34) + 0.06,
+          z => stemEdgeY(z) + 0.012, z => stemEdgeY(z) + 0.012,
+          mats.whitePaintMat, 'BRIDGE_STEM_EDGE', 0.2
+        ));
+      }
+      // Crisp white T-junction stop bar facing north into Main Street
       bridgeGroup.add(_buildRibbonMesh(
-        northAmberZ,
-        () => sgn * 0.16 - 0.065,
-        () => sgn * 0.16 + 0.065,
-        z => northRoadY(z, 0) + 0.010,
-        z => northRoadY(z, 0) + 0.010,
-        mats.amberPaintMat, 'NORTH_APPROACH_AMBER', 0.2
-      ));
-      bridgeGroup.add(_buildRibbonMesh(
-        northEdgeZ,
-        z => sgn * (northRoadHW(z) - 0.34) - 0.06,
-        z => sgn * (northRoadHW(z) - 0.34) + 0.06,
-        z => northRoadY(z, northRoadHW(z) - 0.34) + 0.012,
-        z => northRoadY(z, northRoadHW(z) - 0.34) + 0.012,
-        mats.whitePaintMat, 'NORTH_APPROACH_EDGE', 0.2
+        [321.4, 321.85],
+        () => 0.35, () => 5.15,
+        () => mpEdge0 + 0.014, () => mpEdge0 + 0.014,
+        mats.whitePaintMat, 'BRIDGE_STEM_STOPBAR', 0.2
       ));
     }
 
-    // ---- E. South Outskirts Approach Road (z = 280.0 .. 338.0) ----
+    // ---- D2. River-Town Main Street (x = -148..+148, curving parallel to river) ----
+    {
+      const mainPts = [];
+      const nMain = 52;
+      for (let i = 0; i <= nMain; i++) {
+        const x = cfg.mainStreetX0 + ((cfg.mainStreetX1 - cfg.mainStreetX0) * i) / nMain;
+        mainPts.push([x, townMainStreetZ(x)]);
+      }
+      const rHW = cfg.mainStreetRoadHW;
+      const wOuter = rHW + cfg.mainStreetWalkW;
+      bridgeGroup.add(_buildCurvedStrip(
+        mainPts, rHW, mpEdge0, mpCrown0, mats.asphaltMat, 'TOWN_MAIN_STREET_ROAD', 0.16
+      ));
+
+      // Helper to sample Main Street sub-span [xA..xB] cleanly (used for gapped sidewalks & shoulders)
+      const _mainSpanPts = (xA, xB) => {
+        const segs = Math.max(4, Math.ceil(Math.abs(xB - xA) / 6.0));
+        const arr = [];
+        for (let i = 0; i <= segs; i++) {
+          const x = xA + ((xB - xA) * i) / segs;
+          arr.push([x, townMainStreetZ(x)]);
+        }
+        return arr;
+      };
+
+      // Note: Main Street runs West->East (+X), so right-normal nx=-tz, nz=+tx points SOUTH (+Z)!
+      // Wide mouth clearances account for curved normal offsets so sidewalks never cut across junctions.
+      const southWalkSpans = [
+        [cfg.mainStreetCoreX0, -8.8],
+        [8.8, cfg.mainStreetCoreX1],
+      ];
+      const northWalkSpans = [
+        [cfg.mainStreetCoreX0, -67.4], // west of West Creek Lane
+        [-56.6, -28.8],                // between West Creek Lane & North Connector
+        [-15.2, 32.2],                 // central storefronts (TM-01, TM-02)
+        [43.8, cfg.mainStreetCoreX1],  // east storefronts (TM-03, TM-04)
+      ];
+
+      for (const [xA, xB] of southWalkSpans) {
+        const sp = _mainSpanPts(xA, xB);
+        bridgeGroup.add(_buildOffsetBand(sp, rHW, wOuter, mpWalk0, mpWalk0, mats.sidewalkMat, 'TOWN_MAIN_SW_SOUTH', 0.28));
+        bridgeGroup.add(_buildOffsetBand(sp, rHW, rHW, -0.14, mpWalk0, mats.concreteMat, 'TOWN_MAIN_CURB_S', 0.35));
+        bridgeGroup.add(_buildOffsetBand(sp, wOuter, wOuter, mpWalk0, -0.20, mats.concreteMat, 'TOWN_MAIN_SKIRT_S', 0.35));
+      }
+      for (const [xA, xB] of northWalkSpans) {
+        const sp = _mainSpanPts(xA, xB);
+        bridgeGroup.add(_buildOffsetBand(sp, -wOuter, -rHW, mpWalk0, mpWalk0, mats.sidewalkMat, 'TOWN_MAIN_SW_NORTH', 0.28));
+        bridgeGroup.add(_buildOffsetBand(sp, -rHW, -rHW, mpWalk0, -0.14, mats.concreteMat, 'TOWN_MAIN_CURB_N', 0.35));
+        bridgeGroup.add(_buildOffsetBand(sp, -wOuter, -wOuter, -0.20, mpWalk0, mats.concreteMat, 'TOWN_MAIN_SKIRT_N', 0.35));
+      }
+
+      // Outer East & West future-route-hook gravel shoulders (x = -148..-88 and 94..148)
+      const hookSpans = [
+        [cfg.mainStreetX0, cfg.mainStreetCoreX0],
+        [cfg.mainStreetCoreX1, cfg.mainStreetX1],
+      ];
+      for (const [xA, xB] of hookSpans) {
+        const sp = _mainSpanPts(xA, xB);
+        bridgeGroup.add(_buildOffsetBand(sp, rHW - 0.06, rHW + 2.2, mpEdge0, 0.015, mats.shoulderMat, 'TOWN_MAIN_HOOK_SH_S', 0.16));
+        bridgeGroup.add(_buildOffsetBand(sp, -(rHW + 2.2), -(rHW - 0.06), 0.015, mpEdge0, mats.shoulderMat, 'TOWN_MAIN_HOOK_SH_N', 0.16));
+      }
+
+      // White edge lines (broken cleanly across junctions) + dashed amber centerlines
+      for (const [xA, xB] of [[-146, -8.8], [8.8, 146]]) {
+        const sp = _mainSpanPts(xA, xB);
+        bridgeGroup.add(_buildOffsetBand(sp, rHW - 0.40, rHW - 0.28, mpEdge0 + 0.012, mpEdge0 + 0.012, mats.whitePaintMat, 'TOWN_MAIN_EDGE_S', 0.2));
+      }
+      for (const [xA, xB] of [[-146, -67.4], [-56.6, -28.8], [-15.2, 32.2], [43.8, 146]]) {
+        const sp = _mainSpanPts(xA, xB);
+        bridgeGroup.add(_buildOffsetBand(sp, -(rHW - 0.28), -(rHW - 0.40), mpEdge0 + 0.012, mpEdge0 + 0.012, mats.whitePaintMat, 'TOWN_MAIN_EDGE_N', 0.2));
+      }
+      for (let x = cfg.mainStreetX0 + 4; x < cfg.mainStreetX1 - 6; x += 7.5) {
+        // Leave small clearings inside major junction centers
+        if ((x > -28 && x < -16) || (x > -7 && x < 7) || (x > 33 && x < 43) || (x > -67 && x < -57)) continue;
+        const sp = _mainSpanPts(x, Math.min(x + 3.2, cfg.mainStreetX1 - 4));
+        bridgeGroup.add(_buildOffsetBand(sp, -0.07, 0.07, mpCrown0 + 0.010, mpCrown0 + 0.010, mats.amberPaintMat, 'TOWN_MAIN_DASH', 0.3));
+      }
+    }
+
+    // ---- D3. North Town-to-City Connector (z = 209.92..306.1, organic S-bend) ----
+    // Flush at z = 210 with Master Planner art_ns_spine (x=0, roadHW=7.0, walkOuter=10.04)
+    // and sweeps gently west to Main Street at x = -22.0, flattening cleanly into Main Street's north edge.
+    {
+      const connZ = [209.92, 210.0, 214.0, 218.0, 222.0];
+      const connEndZ = townMainStreetZ(-22.0) - cfg.mainStreetRoadHW; // ≈ 306.06
+      for (let i = 1; i <= 24; i++) {
+        connZ.push(222.0 + ((connEndZ - 222.0) * i) / 24);
+      }
+      const connPts = connZ.map(z => [townConnectorX(z), z]);
+
+      // Note: North->South (+Z), so right-normal nx=-tz, nz=+tx points WEST (-X)!
+      // Therefore negative offset = EAST side, positive offset = WEST side.
+      bridgeGroup.add(_buildCurvedStrip(
+        connPts,
+        (i, p) => townConnectorRoadHW(p[1]),
+        () => mpEdge0,
+        (i, p) => mpEdge0 + (mpCrown0 - mpEdge0) * (1.0 - _ss(connEndZ - 3.2, connEndZ, p[1])),
+        mats.asphaltMat, 'NORTH_APPROACH_ROAD', 0.16
+      ));
+
+      const _connSpanPts = (zA, zB) => {
+        const segs = Math.max(4, Math.ceil(Math.abs(zB - zA) / 4.5));
+        const arr = [];
+        for (let i = 0; i <= segs; i++) {
+          const z = zA + ((zB - zA) * i) / segs;
+          arr.push([townConnectorX(z), z]);
+        }
+        return arr;
+      };
+
+      const connWalkEndZ = connEndZ - cfg.mainStreetWalkW - 0.35; // stops cleanly behind Main St north sidewalk
+      // Wide mouth gaps account for S-bend curve normal tilt so sidewalks never cut across lane mouths
+      const eastConnSw = [[209.92, 244.8], [259.2, connWalkEndZ]];
+      const westConnSw = [[209.92, 253.2], [267.8, connWalkEndZ]];
+
+      for (const [zA, zB] of eastConnSw) {
+        const sp = _connSpanPts(zA, zB);
+        bridgeGroup.add(_buildOffsetBand(sp, (i, p) => -townConnectorWalkOuter(p[1]), (i, p) => -townConnectorRoadHW(p[1]), mpWalk0, mpWalk0, mats.sidewalkMat, 'NORTH_APPROACH_SIDEWALK', 0.28));
+        bridgeGroup.add(_buildOffsetBand(sp, (i, p) => -townConnectorRoadHW(p[1]), (i, p) => -townConnectorRoadHW(p[1]), mpWalk0, -0.14, mats.concreteMat, 'NORTH_APPROACH_CURB', 0.35));
+        bridgeGroup.add(_buildOffsetBand(sp, (i, p) => -townConnectorWalkOuter(p[1]), (i, p) => -townConnectorWalkOuter(p[1]), -0.20, mpWalk0, mats.concreteMat, 'NORTH_APPROACH_SKIRT', 0.35));
+      }
+      for (const [zA, zB] of westConnSw) {
+        const sp = _connSpanPts(zA, zB);
+        bridgeGroup.add(_buildOffsetBand(sp, (i, p) => townConnectorRoadHW(p[1]), (i, p) => townConnectorWalkOuter(p[1]), mpWalk0, mpWalk0, mats.sidewalkMat, 'NORTH_APPROACH_SIDEWALK', 0.28));
+        bridgeGroup.add(_buildOffsetBand(sp, (i, p) => townConnectorRoadHW(p[1]), (i, p) => townConnectorRoadHW(p[1]), -0.14, mpWalk0, mats.concreteMat, 'NORTH_APPROACH_CURB', 0.35));
+        bridgeGroup.add(_buildOffsetBand(sp, (i, p) => townConnectorWalkOuter(p[1]), (i, p) => townConnectorWalkOuter(p[1]), mpWalk0, -0.20, mats.concreteMat, 'NORTH_APPROACH_SKIRT', 0.35));
+      }
+
+      // Continuous double-amber centerlines bridging Master Planner setback (z = 208.60) down to Main St stop bar
+      const amberPts = [[0, 208.60], [0, 209.40], ...connPts.slice(1, connPts.length - 1)];
+      for (const sgn of [-1, 1]) {
+        bridgeGroup.add(_buildOffsetBand(
+          amberPts,
+          sgn * 0.16 - 0.065, sgn * 0.16 + 0.065,
+          mpCrown0 + 0.010, mpCrown0 + 0.010,
+          mats.amberPaintMat, 'NORTH_APPROACH_AMBER', 0.2
+        ));
+      }
+      // White edge lines bridging MP setback (z = 209.20) cleanly, broken at side lane mouths
+      for (const [zA, zB] of [[209.20, 244.8], [259.2, connEndZ - 0.8]]) {
+        const sp = _connSpanPts(zA, zB);
+        bridgeGroup.add(_buildOffsetBand(sp, (i, p) => -(townConnectorRoadHW(p[1]) - 0.28), (i, p) => -(townConnectorRoadHW(p[1]) - 0.40), mpEdge0 + 0.012, mpEdge0 + 0.012, mats.whitePaintMat, 'NORTH_APPROACH_EDGE', 0.2));
+      }
+      for (const [zA, zB] of [[209.20, 253.2], [267.8, connEndZ - 0.8]]) {
+        const sp = _connSpanPts(zA, zB);
+        bridgeGroup.add(_buildOffsetBand(sp, (i, p) => townConnectorRoadHW(p[1]) - 0.40, (i, p) => townConnectorRoadHW(p[1]) - 0.28, mpEdge0 + 0.012, mpEdge0 + 0.012, mats.whitePaintMat, 'NORTH_APPROACH_EDGE', 0.2));
+      }
+      // White stop bar approaching Main Street
+      bridgeGroup.add(_buildRibbonMesh(
+        [connEndZ - 1.35, connEndZ - 0.90],
+        () => -22.0 - 5.1, () => -22.0 - 0.35,
+        () => mpEdge0 + 0.014, () => mpEdge0 + 0.014,
+        mats.whitePaintMat, 'CONNECTOR_STOPBAR', 0.2
+      ));
+    }
+
+    // ---- D4. Secondary Angled Town Lanes (East Mill Lane & West Creek Lane) ----
+    for (const ln of _TOWN_SECONDARY_LANES) {
+      const pts = ln.pts;
+      let totalLen = 0;
+      for (let i = 1; i < pts.length; i++) totalLen += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+      // Flatten crown at both endpoints (first & last 3m) so asphalt meets parent edges flush with zero Z-fighting
+      bridgeGroup.add(_buildCurvedStrip(
+        pts,
+        ln.roadHW,
+        mpEdge0,
+        (i, p, d) => {
+          const endFade = Math.min(_ss(0, 3.0, d), 1.0 - _ss(totalLen - 3.0, totalLen, d));
+          return mpEdge0 + (mpCrown0 - mpEdge0) * 0.75 * endFade;
+        },
+        mats.asphaltMat, 'TOWN_' + ln.id.toUpperCase() + '_ROAD', 0.16
+      ));
+      // Compacted gravel shoulders starting slightly clear of parent sidewalks
+      const trimPts = pts.slice(1, pts.length - 1);
+      bridgeGroup.add(_buildOffsetBand(trimPts, ln.roadHW - 0.05, ln.roadHW + ln.vergeW, mpEdge0, 0.015, mats.shoulderMat, 'TOWN_' + ln.id.toUpperCase() + '_SH_R', 0.16));
+      bridgeGroup.add(_buildOffsetBand(trimPts, -(ln.roadHW + ln.vergeW), -(ln.roadHW - 0.05), 0.015, mpEdge0, mats.shoulderMat, 'TOWN_' + ln.id.toUpperCase() + '_SH_L', 0.16));
+      // Subtle weathered edge stripes on secondary lanes
+      bridgeGroup.add(_buildOffsetBand(trimPts, ln.roadHW - 0.34, ln.roadHW - 0.24, mpEdge0 + 0.011, mpEdge0 + 0.011, mats.whitePaintMat, 'TOWN_' + ln.id.toUpperCase() + '_EDGE_R', 0.2));
+      bridgeGroup.add(_buildOffsetBand(trimPts, -(ln.roadHW - 0.24), -(ln.roadHW - 0.34), mpEdge0 + 0.011, mpEdge0 + 0.011, mats.whitePaintMat, 'TOWN_' + ln.id.toUpperCase() + '_EDGE_L', 0.2));
+    }
+
+    // ---- E. South Outskirts Approach Road (z = 400.0 .. 458.0) ----
     const southSegs = 16;
     const southZ = [];
     for (let i = 0; i <= southSegs; i++) {
@@ -1142,7 +1668,17 @@
     };
 
     const isClearOfRoad = (x, z, pad) => {
-      if (z >= 205 && z <= 345 && Math.abs(x) < (11.5 + (pad || 0))) return false;
+      const p = pad || 0;
+      if (z >= 332 && z <= 465 && Math.abs(x) < (11.5 + p)) return false;
+      // Keep shoreline nature strictly clear of Main Street & town parcel pads
+      if (z < 336) return false;
+      for (let i = 0; i < SOUTH_RIVER_TOWN_PARCELS.length; i++) {
+        const lot = SOUTH_RIVER_TOWN_PARCELS[i];
+        if (Math.abs(x - lot.x) < lot.width * 0.5 + 2.0 + p &&
+            Math.abs(z - lot.z) < lot.depth * 0.5 + 2.0 + p) {
+          return false;
+        }
+      }
       return true;
     };
 
@@ -1163,7 +1699,7 @@
     const rockSpots = [];
     for (let tries = 0; tries < 1400 && rockSpots.length < 115; tries++) {
       const x = -230 + rnd() * 475;
-      const z = 222 + rnd() * 160;
+      const z = 342 + rnd() * 160;
       if (!isClearOfRoad(x, z, 2.2)) continue;
       const h = (typeof heightAt === 'function') ? heightAt(x, z) : 0;
       // Sit along wet/damp bank edge
@@ -1172,6 +1708,9 @@
       }
     }
     if (rockSpots.length) {
+      if (typeof _srTkAnchors !== 'undefined' && _srTkAnchors) {
+        for (let i = 0; i < rockSpots.length; i++) _srTkAnchors.riverRocks.push(rockSpots[i]);
+      }
       const rockIM = new THREE.InstancedMesh(rockGeo, rockMat, rockSpots.length);
       rockIM.name = 'SOUTH_RIVER_ROCKS';
       rockIM.castShadow = true;
@@ -1225,7 +1764,7 @@
     const reedSpots = [];
     for (let tries = 0; tries < 2200 && reedSpots.length < 180; tries++) {
       const x = -225 + rnd() * 470;
-      const z = 224 + rnd() * 158;
+      const z = 344 + rnd() * 158;
       if (!isClearOfRoad(x, z, 3.0)) continue;
       const h = (typeof heightAt === 'function') ? heightAt(x, z) : 0;
       if (h > cfg.waterY - 0.45 && h < cfg.waterY + 0.42) {
@@ -1294,15 +1833,15 @@
     _srMaterials.push(canopyMat);
 
     const treeSpots = [];
-    // Curated clusters flanking the south outskirts approach, west banks, and lake shore
-    // — strictly outside |x| < 17 on the approach/bridge so the north spine sightline stays wide open.
+    // Curated clusters flanking the shifted south outskirts approach, west banks, and lake shore (+120m)
+    // — strictly outside |x| < 17 on the approach/bridge and south of riverfront pads.
     const treeZones = [
-      { x0: -140, x1: -20, z0: 218, z1: 230, n: 8 },  // north-west riverbank edge
-      { x0:  -95, x1: -18, z0: 278, z1: 345, n: 12 }, // south-west bank & approach flank
-      { x0:   18, x1:  60, z0: 326, z1: 372, n: 8 },  // south-east approach & lakeside grove
-      { x0:   32, x1: 110, z0: 218, z1: 234, n: 6 },  // north shore overlooking lake
-      { x0:  185, x1: 255, z0: 245, z1: 365, n: 10 }, // far east lake shore backdrop
-      { x0:   75, x1: 195, z0: 364, z1: 396, n: 8 },  // far south lake shore backdrop
+      { x0: -140, x1: -20, z0: 340, z1: 354, n: 8 },  // north-west riverbank edge
+      { x0:  -95, x1: -18, z0: 398, z1: 465, n: 12 }, // south-west bank & approach flank
+      { x0:   18, x1:  60, z0: 446, z1: 492, n: 8 },  // south-east approach & lakeside grove
+      { x0:   76, x1: 128, z0: 342, z1: 358, n: 6 },  // north shore overlooking lake (clear of RF-04)
+      { x0:  185, x1: 255, z0: 365, z1: 485, n: 10 }, // far east lake shore backdrop
+      { x0:   75, x1: 195, z0: 484, z1: 516, n: 8 },  // far south lake shore backdrop
     ];
     for (const tz of treeZones) {
       let placed = 0;
@@ -1324,6 +1863,9 @@
     }
 
     if (treeSpots.length) {
+      if (typeof _srTkAnchors !== 'undefined' && _srTkAnchors) {
+        for (let i = 0; i < treeSpots.length; i++) _srTkAnchors.riverTrees.push(treeSpots[i]);
+      }
       const trunkIM = new THREE.InstancedMesh(trunkGeo, trunkMat, treeSpots.length);
       const canopyIM = new THREE.InstancedMesh(canopyGeo, canopyMat, treeSpots.length);
       trunkIM.name = 'SOUTH_RIVER_TREE_TRUNKS';
@@ -1373,9 +1915,9 @@
     storyGroup.name = 'SOUTH_RIVER_STORYTELLING';
 
     // 1. ONE weathered, overturned metal bucket on the east bridge sidewalk
-    //    tucked near the railing around z = 252.4 (near arch crown z = 253.0).
+    //    tucked near the railing around z = 372.4 (near arch crown z = 373.0).
     {
-      const bx = 7.72, bz = 252.40;
+      const bx = 7.72, bz = 372.40;
       const by = _groundY(bx, bz);
       const rTop = 0.165, rBot = 0.130, h = 0.30;
       const coneTilt = Math.atan2(rTop - rBot, h); // rests both rim & base flush on sidewalk
@@ -1446,7 +1988,7 @@
     // 2. ONE cold, weathered metal signpost on the west bridge sidewalk edge
     //    facing south (+Z) toward an approaching player: "NO LOITERING"
     {
-      const sx = -7.95, sz = 265.80;
+      const sx = -7.95, sz = 385.80;
       const sy = _groundY(sx, sz);
 
       const signTex = _makeCanvasTex(256, (ctx, s) => {
@@ -1642,12 +2184,12 @@
       return rec;
     }
 
-    // 1. Loose shoreline stones (4 items, 0.85..1.25 kg)
+    // 1. Loose shoreline stones (4 items, 0.85..1.25 kg, shifted +120m)
     const stoneSpecs = [
-      { x:  6.85, z: 290.5, yaw: 0.42, mass: 0.95, tint: 0x868a86 },
-      { x: -6.55, z: 296.8, yaw: 1.85, mass: 1.15, tint: 0x7b7e78 },
-      { x: 11.80, z: 279.6, yaw: 2.61, mass: 1.25, tint: 0x727874 },
-      { x: -6.30, z: 316.0, yaw: 0.97, mass: 0.85, tint: 0x8f8e86 },
+      { x:  6.85, z: 410.5, yaw: 0.42, mass: 0.95, tint: 0x868a86 },
+      { x: -6.55, z: 416.8, yaw: 1.85, mass: 1.15, tint: 0x7b7e78 },
+      { x: 11.80, z: 399.6, yaw: 2.61, mass: 1.25, tint: 0x727874 },
+      { x: -6.30, z: 436.0, yaw: 0.97, mass: 0.85, tint: 0x8f8e86 },
     ];
     const stoneGeo = new THREE.DodecahedronGeometry(0.19, 0);
     stoneGeo.scale(1.12, 0.68, 0.96);
@@ -1672,10 +2214,10 @@
     }
     if (stonePool.mesh.instanceColor) stonePool.mesh.instanceColor.needsUpdate = true;
 
-    // 2. Weathered driftwood sticks / twigs (2 items, 0.68..0.82 kg, lying flat)
+    // 2. Weathered driftwood sticks / twigs (2 items, 0.68..0.82 kg, lying flat, shifted +120m)
     const stickSpecs = [
-      { x: -10.80, z: 278.4, yaw: 0.72, mass: 0.82, tint: 0x7c6854 },
-      { x:   6.95, z: 305.5, yaw: 2.18, mass: 0.68, tint: 0x87735d },
+      { x: -10.80, z: 398.4, yaw: 0.72, mass: 0.82, tint: 0x7c6854 },
+      { x:   6.95, z: 425.5, yaw: 2.18, mass: 0.68, tint: 0x87735d },
     ];
     const stickGeo = new THREE.CylinderGeometry(0.034, 0.052, 1.08, 6);
     stickGeo.computeVertexNormals();
@@ -1698,12 +2240,12 @@
     }
     if (stickPool.mesh.instanceColor) stickPool.mesh.instanceColor.needsUpdate = true;
 
-    // 3. Small weathered tin cans near south bridge abutment (2 items, 0.28..0.32 kg)
+    // 3. Small weathered tin cans near south bridge abutment (2 items, 0.28..0.32 kg, shifted +120m)
     //    Registered as non-explosive 'stone' type in propMeshPool so Level 1 TK handles
     //    grab, hold, pin, push, and throw cleanly with zero config changes.
     const canSpecs = [
-      { x:  7.15, z: 281.2, yaw: 1.15, pitch: 0.0,            mass: 0.28, tint: 0x8d9598 },
-      { x: -6.95, z: 282.6, yaw: 2.40, pitch: Math.PI * 0.5,  mass: 0.32, tint: 0x9b5444 },
+      { x:  7.15, z: 401.2, yaw: 1.15, pitch: 0.0,            mass: 0.28, tint: 0x8d9598 },
+      { x: -6.95, z: 402.6, yaw: 2.40, pitch: Math.PI * 0.5,  mass: 0.32, tint: 0x9b5444 },
     ];
     const canGeo = new THREE.CylinderGeometry(0.072, 0.072, 0.20, 10);
     canGeo.computeVertexNormals();
@@ -1804,12 +2346,13 @@
       _addYawColliderBox(bs.x, by + 0.44, bs.z, jLen * 0.5, 0.44, 0.30, bs.ry);
     }
 
-    // 2. Four heavy concrete curb bollards (instanced by layer = 3 draw calls total)
+    // 2. Four heavy concrete curb bollards pushed strictly to the city-fringe threshold (z = 211.6..224.8)
+    //    keeping the south bridgehead, riverfront, and Main Street peaceful and civilian.
     const bollardSpots = [
       { x: -7.42, z: 211.6 },
       { x:  7.42, z: 211.6 },
-      { x: -6.38, z: 223.8 },
-      { x:  6.38, z: 223.8 },
+      { x: -7.35, z: 224.8 },
+      { x:  7.10, z: 224.8 },
     ];
     const bolCoreGeo = new THREE.CylinderGeometry(0.14, 0.17, 0.90, 10);
     bolCoreGeo.translate(0, 0.45, 0);
@@ -1846,43 +2389,51 @@
     bolCapIM.instanceMatrix.needsUpdate = true;
     occGroup.add(bolCoreIM, bolBandIM, bolCapIM);
 
-    // 3. Three caution traffic cones flanking the threshold barriers (instanced by layer)
+    // 3. Three caution traffic cones flanking the threshold barriers
+    //    When tk_progression_world.js is active, hand these off to the shared lazy-TK cone pool
+    //    (saves 3 static draw calls and makes every threshold cone TK-grabbable with zero load bodies).
     const coneSpots = [
       { x: -7.52, z: 215.1 },
       { x:  7.68, z: 216.3 },
       { x:  7.05, z: 220.6 },
     ];
-    const coneBaseGeo = new THREE.BoxGeometry(0.36, 0.045, 0.36);
-    coneBaseGeo.translate(0, 0.0225, 0);
-    const coneBodyGeo = new THREE.CylinderGeometry(0.036, 0.135, 0.62, 10);
-    coneBodyGeo.translate(0, 0.355, 0);
-    const coneCollarGeo = new THREE.CylinderGeometry(0.072, 0.095, 0.13, 10);
-    coneCollarGeo.translate(0, 0.44, 0);
-
-    const coneBaseIM = new THREE.InstancedMesh(coneBaseGeo, darkRubberMat, coneSpots.length);
-    const coneBodyIM = new THREE.InstancedMesh(coneBodyGeo, coneOrangeMat, coneSpots.length);
-    const coneBandIM = new THREE.InstancedMesh(coneCollarGeo, coneBandMat, coneSpots.length);
-    coneBaseIM.name = 'THRESHOLD_CONES_BASE';
-    coneBodyIM.name = 'THRESHOLD_CONES_BODY';
-    coneBandIM.name = 'THRESHOLD_CONES_BAND';
-    coneBodyIM.castShadow = coneBodyIM.receiveShadow = true;
-    coneBaseIM.frustumCulled = coneBodyIM.frustumCulled = coneBandIM.frustumCulled = false;
-
     for (let i = 0; i < coneSpots.length; i++) {
       const cp = coneSpots[i];
-      const cy = _groundY(cp.x, cp.z);
-      dm.position.set(cp.x, cy, cp.z);
-      dm.rotation.set(0, i * 0.7, 0);
-      dm.scale.set(1, 1, 1);
-      dm.updateMatrix();
-      coneBaseIM.setMatrixAt(i, dm.matrix);
-      coneBodyIM.setMatrixAt(i, dm.matrix);
-      coneBandIM.setMatrixAt(i, dm.matrix);
+      _srTkAnchors.cones.push({ x: cp.x, y: _groundY(cp.x, cp.z), z: cp.z, ry: i * 0.7 });
     }
-    coneBaseIM.instanceMatrix.needsUpdate = true;
-    coneBodyIM.instanceMatrix.needsUpdate = true;
-    coneBandIM.instanceMatrix.needsUpdate = true;
-    occGroup.add(coneBaseIM, coneBodyIM, coneBandIM);
+    if (typeof initTkProgressionWorld !== 'function') {
+      const coneBaseGeo = new THREE.BoxGeometry(0.36, 0.045, 0.36);
+      coneBaseGeo.translate(0, 0.0225, 0);
+      const coneBodyGeo = new THREE.CylinderGeometry(0.036, 0.135, 0.62, 10);
+      coneBodyGeo.translate(0, 0.355, 0);
+      const coneCollarGeo = new THREE.CylinderGeometry(0.072, 0.095, 0.13, 10);
+      coneCollarGeo.translate(0, 0.44, 0);
+
+      const coneBaseIM = new THREE.InstancedMesh(coneBaseGeo, darkRubberMat, coneSpots.length);
+      const coneBodyIM = new THREE.InstancedMesh(coneBodyGeo, coneOrangeMat, coneSpots.length);
+      const coneBandIM = new THREE.InstancedMesh(coneCollarGeo, coneBandMat, coneSpots.length);
+      coneBaseIM.name = 'THRESHOLD_CONES_BASE';
+      coneBodyIM.name = 'THRESHOLD_CONES_BODY';
+      coneBandIM.name = 'THRESHOLD_CONES_BAND';
+      coneBodyIM.castShadow = coneBodyIM.receiveShadow = true;
+      coneBaseIM.frustumCulled = coneBodyIM.frustumCulled = coneBandIM.frustumCulled = false;
+
+      for (let i = 0; i < coneSpots.length; i++) {
+        const cp = coneSpots[i];
+        const cy = _groundY(cp.x, cp.z);
+        dm.position.set(cp.x, cy, cp.z);
+        dm.rotation.set(0, i * 0.7, 0);
+        dm.scale.set(1, 1, 1);
+        dm.updateMatrix();
+        coneBaseIM.setMatrixAt(i, dm.matrix);
+        coneBodyIM.setMatrixAt(i, dm.matrix);
+        coneBandIM.setMatrixAt(i, dm.matrix);
+      }
+      coneBaseIM.instanceMatrix.needsUpdate = true;
+      coneBodyIM.instanceMatrix.needsUpdate = true;
+      coneBandIM.instanceMatrix.needsUpdate = true;
+      occGroup.add(coneBaseIM, coneBodyIM, coneBandIM);
+    }
 
     // 4. Two harsh utilitarian floodlight poles framing the brutalist city entry
     //    (emissive fixtures only — zero extra real-time shadow lights for high FPS)
@@ -1944,6 +2495,384 @@
     root.add(occGroup);
   }
 
+  // =========================================================================
+  // TOWN PASS 1: GRADED PARCEL PADS, PARKING CUTOUTS & SERVICE ALLEYS
+  // Ready-to-populate footprints for Town Pass 2 (zero buildings yet).
+  // =========================================================================
+  function _buildTownParcels(root, mats) {
+    const parcelRoot = new THREE.Group();
+    parcelRoot.name = 'SOUTH_RIVER_TOWN_PARCELS';
+
+    const indConcMap = _makeCanvasTex(512, (ctx, s) => {
+      ctx.fillStyle = '#5f6466';
+      ctx.fillRect(0, 0, s, s);
+      _srApplyGrit(ctx, s, 26, 619);
+      ctx.strokeStyle = 'rgba(30,33,36,0.42)';
+      ctx.lineWidth = 3;
+      for (let k = 0; k < s; k += 128) {
+        ctx.beginPath(); ctx.moveTo(0, k); ctx.lineTo(s, k); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(k, 0); ctx.lineTo(k, s); ctx.stroke();
+      }
+    }, true, 2, 2);
+
+    const indConcMat = new THREE.MeshStandardMaterial({
+      map: indConcMap, bumpMap: indConcMap, bumpScale: 0.018,
+      color: 0xaab0b2, roughness: 0.95, metalness: 0.0,
+      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+    });
+
+    // Soft feathered organic yard-ground blend (no hard rectangular coaster edges!)
+    const softYardTex = _makeCanvasTex(256, (ctx, s) => {
+      ctx.clearRect(0, 0, s, s);
+      const lobes = [
+        [0.50, 0.50, 0.44, 0.52],
+        [0.28, 0.46, 0.28, 0.36],
+        [0.72, 0.52, 0.28, 0.36],
+        [0.48, 0.30, 0.26, 0.28],
+        [0.52, 0.70, 0.26, 0.28],
+      ];
+      for (const [cx, cy, r, a] of lobes) {
+        const g = ctx.createRadialGradient(cx * s, cy * s, r * s * 0.12, cx * s, cy * s, r * s);
+        g.addColorStop(0.0, `rgba(74,82,58,${a})`);
+        g.addColorStop(0.58, `rgba(68,76,54,${a * 0.48})`);
+        g.addColorStop(1.0, 'rgba(62,70,50,0.0)');
+        ctx.fillStyle = g;
+        ctx.beginPath(); ctx.arc(cx * s, cy * s, r * s, 0, Math.PI * 2); ctx.fill();
+      }
+      _srApplyGrit(ctx, s, 14, 733);
+    }, true, 1, 1);
+    if (softYardTex) softYardTex.wrapS = softYardTex.wrapT = THREE.ClampToEdgeWrapping;
+
+    const yardBlendMat = new THREE.MeshStandardMaterial({
+      map: softYardTex, color: 0x9aa28a, roughness: 0.98, metalness: 0.0,
+      transparent: true, opacity: 0.54, depthWrite: false,
+      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+    });
+
+    // Toned-down compacted gravel material so driveways blend naturally into earth & asphalt
+    const tonedGravelMat = mats.shoulderMat.clone();
+    tonedGravelMat.color.setHex(0x6e695c);
+    tonedGravelMat.roughness = 0.97;
+
+    _srMaterials.push(indConcMat, yardBlendMat, tonedGravelMat);
+
+    // Helper: add a world-aligned driveway/access slab tucked cleanly under parent curbs (zero Z-fighting)
+    function _addDriveStub(name, x0, z0, x1, z1, width, mat, h) {
+      const dx = x1 - x0, dz = z1 - z0;
+      const len = Math.hypot(dx, dz);
+      if (len < 0.4) return;
+      const cy = h || 0.024;
+      const m = new THREE.Mesh(new THREE.BoxGeometry(width, cy, len), mat);
+      m.name = name;
+      m.position.set((x0 + x1) * 0.5, cy * 0.5, (z0 + z1) * 0.5);
+      m.rotation.y = Math.atan2(dx, dz);
+      m.receiveShadow = true;
+      parcelRoot.add(m);
+    }
+
+    const wheelStopGeo = new THREE.BoxGeometry(1.75, 0.12, 0.18);
+    const wheelStopSpots = [];
+
+    for (let i = 0; i < SOUTH_RIVER_TOWN_PARCELS.length; i++) {
+      const p = SOUTH_RIVER_TOWN_PARCELS[i];
+      const grp = new THREE.Group();
+      grp.name = 'TOWN_PARCEL_' + p.id;
+      grp.userData.parcel = p;
+      grp.position.set(p.x, 0, p.z);
+      grp.rotation.y = p.rotY || 0;
+
+      // Soft organic yard ground patch blending lot naturally into town grass (replaces stark rectangular coaster)
+      const yardW = p.width + (p.zone === 'riverfront' ? 4.5 : 3.2);
+      const yardD = p.depth + (p.zone === 'riverfront' ? 4.5 : 3.0);
+      const yardGeo = new THREE.PlaneGeometry(yardW, yardD);
+      yardGeo.rotateX(-Math.PI * 0.5);
+      const yardPatch = new THREE.Mesh(yardGeo, yardBlendMat);
+      yardPatch.name = 'PARCEL_PAD_' + p.id;
+      yardPatch.position.y = 0.012;
+      yardPatch.receiveShadow = true;
+      grp.add(yardPatch);
+
+      // Keep hard concrete/gravel pads strictly tight to the actual building & utility footprints
+      let tightW = p.width, tightD = p.depth, tightOffZ = 0, tightMat = null, tightH = 0.024;
+      if (p.zone === 'riverfront') {
+        // Riverfront lots: NO full-lot coaster — just a small front stoop/walkway landing strip
+        tightW = (p.id === 'RF-01') ? 10.6 : 6.8;
+        tightD = 2.6;
+        tightOffZ = -(p.depth * 0.5 - 1.5);
+        tightMat = mats.sidewalkMat;
+        tightH = 0.026;
+      } else if (p.zone === 'town_middle') {
+        // Storefronts: tight concrete apron hugging the building base & opening straight to front parking
+        tightW = p.width - 2.0;
+        tightD = 10.8;
+        tightOffZ = 1.6;
+        tightMat = mats.sidewalkMat;
+        tightH = 0.032;
+      } else if (p.id === 'CF-01') {
+        tightW = 22.8; tightD = 16.4; tightOffZ = 1.8; tightMat = indConcMat; tightH = 0.040;
+      } else if (p.id === 'CF-02') {
+        tightW = 26.8; tightD = 19.6; tightOffZ = 0.4; tightMat = indConcMat; tightH = 0.040;
+      } else if (p.id === 'CF-03') {
+        tightW = 21.6; tightD = 18.8; tightOffZ = 0.2; tightMat = tonedGravelMat; tightH = 0.024;
+      }
+
+      if (tightMat) {
+        const apron = new THREE.Mesh(new THREE.BoxGeometry(tightW, tightH, tightD), tightMat);
+        apron.name = 'PARCEL_APRON_' + p.id;
+        apron.position.set(0, tightH * 0.5, tightOffZ);
+        apron.receiveShadow = true;
+        grp.add(apron);
+      }
+
+      // Front driveway / parking apron extended FLUSH to Main Street curb (zero grass gap!)
+      if (p.parkingCutout) {
+        const cut = p.parkingCutout;
+        const dirZ = (cut.side === 'north') ? -1 : 1;
+        const cutH = (cut.surface === 'asphalt') ? 0.028 : 0.022;
+        const cutMat = (cut.surface === 'asphalt') ? mats.asphaltMat : tonedGravelMat;
+
+        if (p.zone === 'riverfront' || p.zone === 'town_middle') {
+          // Calculate exact world-Z distance straight from the tight front apron edge to UNDER Main St sidewalk curb
+          const msZ = townMainStreetZ(p.x);
+          const curbFace = (dirZ < 0)
+            ? (msZ + SOUTH_RIVER_CFG.mainStreetRoadHW + 0.15)
+            : (msZ - SOUTH_RIVER_CFG.mainStreetRoadHW - 0.15);
+          // Start slightly tucked beneath the tight building apron so there is never a seam
+          const innerLocalZ = (p.zone === 'riverfront')
+            ? (tightOffZ - tightD * 0.5 + 0.35)
+            : (tightOffZ + tightD * 0.5 - 0.35);
+          const innerWorldZ = p.z + innerLocalZ;
+          const fullLen = Math.max(2.6, Math.abs(curbFace - innerWorldZ));
+          const midLocalZ = innerLocalZ + dirZ * (fullLen * 0.5);
+          const cutW = (p.zone === 'riverfront') ? Math.min(cut.w, 6.2) : cut.w;
+
+          const cutMesh = new THREE.Mesh(new THREE.BoxGeometry(cutW, cutH, fullLen), cutMat);
+          cutMesh.name = 'PARCEL_PARKING_' + p.id;
+          cutMesh.position.set(0, cutH * 0.5, midLocalZ);
+          cutMesh.receiveShadow = true;
+          grp.add(cutMesh);
+
+          // Also add a modest crisp front pedestrian path linking porch stoop to Main St sidewalk on RF lots
+          if (p.zone === 'riverfront') {
+            const pathMesh = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.025, fullLen), mats.sidewalkMat);
+            pathMesh.name = 'PARCEL_WALKPATH_' + p.id;
+            pathMesh.position.set(p.id === 'RF-01' ? 2.2 : 0.0, 0.0125, midLocalZ);
+            pathMesh.receiveShadow = true;
+            grp.add(pathMesh);
+          }
+
+          // Stall lines on asphalt cutouts + concrete wheel stops set near the building side
+          const stalls = cut.stalls || 0;
+          if (stalls >= 2) {
+            const pitch = cutW / stalls;
+            const lineLen = Math.min(fullLen - 3.0, 3.8);
+            const stopLocalZ = innerLocalZ + dirZ * 0.85;
+            if (cut.surface === 'asphalt' && lineLen > 1.0) {
+              const stripeGeo = new THREE.BoxGeometry(0.11, 0.008, lineLen);
+              const lineCenterZ = innerLocalZ + dirZ * (0.45 + lineLen * 0.5);
+              for (let s = 1; s < stalls; s++) {
+                const lx = -cutW * 0.5 + s * pitch;
+                const st = new THREE.Mesh(stripeGeo, mats.whitePaintMat);
+                st.position.set(lx, cutH + 0.005, lineCenterZ);
+                grp.add(st);
+              }
+            }
+            const cy = Math.cos(p.rotY || 0), sy = Math.sin(p.rotY || 0);
+            for (let s = 0; s < stalls; s++) {
+              const lx = -cutW * 0.5 + (s + 0.5) * pitch;
+              const wx = p.x + lx * cy + stopLocalZ * sy;
+              const wz = p.z - lx * sy + stopLocalZ * cy;
+              wheelStopSpots.push({ x: wx, y: cutH + 0.06, z: wz, ry: p.rotY || 0 });
+            }
+          }
+        } else {
+          // City-fringe lots: compact front loading apron tucked flush under building pad
+          const cutD = cut.d;
+          const cutLocalZ = dirZ * (tightOffZ + tightD * 0.5 + cutD * 0.5 - 0.35);
+          const cutMesh = new THREE.Mesh(new THREE.BoxGeometry(cut.w, cutH, cutD), cutMat);
+          cutMesh.name = 'PARCEL_PARKING_' + p.id;
+          cutMesh.position.set(0, cutH * 0.5, cutLocalZ);
+          cutMesh.receiveShadow = true;
+          grp.add(cutMesh);
+        }
+      }
+
+      parcelRoot.add(grp);
+    }
+
+    // Continuous City-Fringe Driveway Access Stubs connecting CF-01..CF-03 directly to the road network
+    // CF-01 -> North Connector (west) & East Mill Lane (south)
+    _addDriveStub('DRIVE_STUB_CF01_CONN',     5.4, 236.0, 19.0, 236.0, 6.2, mats.asphaltMat, 0.028);
+    _addDriveStub('DRIVE_STUB_CF01_EASTMILL', 27.5, 239.0, 27.5, 252.8, 7.2, mats.asphaltMat, 0.028);
+    // CF-02 -> North Connector (east) & West Creek Lane (south)
+    _addDriveStub('DRIVE_STUB_CF02_CONN',    -21.0, 238.0, -7.2, 238.0, 6.4, mats.asphaltMat, 0.028);
+    _addDriveStub('DRIVE_STUB_CF02_WESTCRK', -35.5, 240.5, -35.5, 259.6, 6.8, tonedGravelMat, 0.022);
+    // CF-03 -> Service Drive -> East Mill Lane (west & south)
+    _addDriveStub('DRIVE_STUB_CF03_WEST',     49.5, 236.5, 60.5, 236.5, 6.4, tonedGravelMat, 0.020);
+    _addDriveStub('TOWN_FRINGE_SERVICE_DRV',  49.5, 233.0, 44.5, 257.5, 6.6, tonedGravelMat, 0.022);
+
+    // Subtle service alleys between staggered storefronts extending cleanly flush to Main Street curb
+    _addDriveStub('TOWN_ALLEY_CENTRAL_EAST', 12.0, 289.0, 12.0, townMainStreetZ(12.0) - SOUTH_RIVER_CFG.mainStreetRoadHW - 0.15, 3.4, tonedGravelMat, 0.020);
+    _addDriveStub('TOWN_ALLEY_FAR_EAST',     73.4, 290.5, 73.4, townMainStreetZ(73.4) - SOUTH_RIVER_CFG.mainStreetRoadHW - 0.15, 3.8, tonedGravelMat, 0.020);
+
+    // Shared InstancedMesh for all parking wheel stops (1 draw call)
+    if (wheelStopSpots.length) {
+      const wsIM = new THREE.InstancedMesh(wheelStopGeo, mats.concreteMat, wheelStopSpots.length);
+      wsIM.name = 'TOWN_PARKING_WHEEL_STOPS';
+      wsIM.castShadow = true;
+      wsIM.receiveShadow = true;
+      wsIM.frustumCulled = false;
+      const dm = new THREE.Object3D();
+      for (let i = 0; i < wheelStopSpots.length; i++) {
+        const w = wheelStopSpots[i];
+        dm.position.set(w.x, w.y, w.z);
+        dm.rotation.set(0, w.ry, 0);
+        dm.scale.set(1, 1, 1);
+        dm.updateMatrix();
+        wsIM.setMatrixAt(i, dm.matrix);
+      }
+      wsIM.instanceMatrix.needsUpdate = true;
+      parcelRoot.add(wsIM);
+    }
+
+    root.add(parcelRoot);
+  }
+
+  // =========================================================================
+  // LOCALIZED VALLEY MIST (RIVER, LAKE & PINE WOODS ONLY — ZERO CITY/TOWN FOG)
+  // Single lightweight InstancedMesh of feathered low-lying mist ribbons.
+  // =========================================================================
+  let _srMistDummy = null;
+
+  function _buildValleyMist(root) {
+    const cfg = SOUTH_RIVER_CFG;
+    if (!_srMistDummy) _srMistDummy = new THREE.Object3D();
+    _srMistData.length = 0;
+
+    // Procedural 256x256 soft multi-lobe feathered cloud wisp (zero hard quad edges)
+    const mistTex = _makeCanvasTex(256, (ctx, s) => {
+      ctx.clearRect(0, 0, s, s);
+      const lobes = [
+        [0.50, 0.50, 0.44, 0.55],
+        [0.34, 0.47, 0.30, 0.36],
+        [0.67, 0.53, 0.31, 0.34],
+        [0.48, 0.36, 0.25, 0.24],
+        [0.54, 0.64, 0.24, 0.22],
+      ];
+      for (const [cx, cy, r, alpha] of lobes) {
+        const gx = cx * s, gy = cy * s, gr = r * s;
+        const grad = ctx.createRadialGradient(gx, gy, gr * 0.08, gx, gy, gr);
+        grad.addColorStop(0.0, `rgba(226,236,242,${alpha})`);
+        grad.addColorStop(0.45, `rgba(216,228,236,${alpha * 0.52})`);
+        grad.addColorStop(0.78, `rgba(206,220,230,${alpha * 0.14})`);
+        grad.addColorStop(1.0, 'rgba(200,216,228,0.0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(gx, gy, gr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }, true, 1, 1);
+    if (mistTex) mistTex.wrapS = mistTex.wrapT = THREE.ClampToEdgeWrapping;
+
+    const mistGeo = new THREE.PlaneGeometry(1, 1);
+    mistGeo.rotateX(-Math.PI * 0.5); // horizontal low-lying vapor sheet
+
+    const mistMat = new THREE.MeshBasicMaterial({
+      map: mistTex,
+      color: 0xcbd8e0,
+      transparent: true,
+      opacity: 0.20,
+      depthWrite: false,
+      fog: false,
+      side: THREE.DoubleSide,
+    });
+    _srMaterials.push(mistMat);
+
+    // Deterministic PRNG for localized river/lake/pine-woods mist placement
+    let mseed = 0x4d495354;
+    const mrnd = () => {
+      mseed = (mseed + 0x6D2B79F5) | 0;
+      let t = Math.imul(mseed ^ (mseed >>> 15), 1 | mseed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+
+    const addMist = (x, y, z, sx, sz, speed, phase, bobAmp, shade) => {
+      // Strict hard guard: never let any mist patch encroach north of z = 340 into the town/city
+      const minZ = 340.0 + sz * 0.5;
+      const clampedZ = z < minZ ? minZ : z;
+      _srMistData.push({
+        baseX: x, baseY: y, baseZ: clampedZ,
+        sx, sz, rotY: (mrnd() - 0.5) * 0.45,
+        speed, phase, bobAmp, shade,
+      });
+    };
+
+    // 1. River channel wisps (west -> bridge -> east widening, low over water)
+    for (let i = 0; i < 16; i++) {
+      const x = -195 + (i / 15) * 320 + (mrnd() - 0.5) * 14;
+      const cz = southRiverCenterZ(x);
+      const sx = 24 + mrnd() * 18;
+      const sz = 12 + mrnd() * 9;
+      const z = cz + (mrnd() - 0.5) * 14;
+      const y = cfg.waterY + 0.55 + mrnd() * 0.85;
+      addMist(x, y, z, sx, sz, 0.55 + mrnd() * 0.45, mrnd() * Math.PI * 2, 0.14, 0.94 + mrnd() * 0.06);
+    }
+
+    // 2. Eastern lake basin mist (broader calm vapor sheets floating above lake)
+    for (let i = 0; i < 16; i++) {
+      const ang = mrnd() * Math.PI * 2;
+      const rad = Math.sqrt(mrnd()) * 0.82;
+      const x = cfg.lakeCenterX + Math.cos(ang) * cfg.lakeRx * rad;
+      const z = cfg.lakeCenterZ + Math.sin(ang) * cfg.lakeRz * rad;
+      const sx = 30 + mrnd() * 24;
+      const sz = 20 + mrnd() * 16;
+      const y = cfg.waterY + 0.70 + mrnd() * 1.15;
+      addMist(x, y, z, sx, sz, 0.38 + mrnd() * 0.34, mrnd() * Math.PI * 2, 0.18, 0.90 + mrnd() * 0.10);
+    }
+
+    // 3. Pine-woods floor mist (south-west bank, south-east grove, far east & south pines)
+    const woodsSpecs = [
+      { x0: -125, x1: -28, z0: 354, z1: 462, n: 6 },
+      { x0:   28, x1:  85, z0: 452, z1: 492, n: 4 },
+      { x0:  188, x1: 248, z0: 374, z1: 482, n: 4 },
+      { x0:   88, x1: 185, z0: 484, z1: 512, n: 2 },
+    ];
+    for (const wz of woodsSpecs) {
+      for (let k = 0; k < wz.n; k++) {
+        const x = wz.x0 + mrnd() * (wz.x1 - wz.x0);
+        const z = wz.z0 + mrnd() * (wz.z1 - wz.z0);
+        const h = (typeof heightAt === 'function') ? heightAt(x, z) : 0;
+        const sx = 22 + mrnd() * 16;
+        const sz = 16 + mrnd() * 12;
+        const y = Math.max(cfg.waterY + 0.9, h + 0.95 + mrnd() * 1.15);
+        addMist(x, y, z, sx, sz, 0.28 + mrnd() * 0.24, mrnd() * Math.PI * 2, 0.12, 0.84 + mrnd() * 0.12);
+      }
+    }
+
+    if (!_srMistData.length) return;
+    const mistIM = new THREE.InstancedMesh(mistGeo, mistMat, _srMistData.length);
+    mistIM.name = 'SOUTH_RIVER_VALLEY_MIST';
+    mistIM.renderOrder = 3;
+    mistIM.frustumCulled = false;
+
+    const col = new THREE.Color();
+    for (let i = 0; i < _srMistData.length; i++) {
+      const m = _srMistData[i];
+      _srMistDummy.position.set(m.baseX, m.baseY, m.baseZ);
+      _srMistDummy.rotation.set(0, m.rotY, 0);
+      _srMistDummy.scale.set(m.sx, 1, m.sz);
+      _srMistDummy.updateMatrix();
+      mistIM.setMatrixAt(i, _srMistDummy.matrix);
+      col.setRGB(m.shade * 0.96, m.shade * 0.99, m.shade * 1.02);
+      mistIM.setColorAt(i, col);
+    }
+    mistIM.instanceMatrix.needsUpdate = true;
+    if (mistIM.instanceColor) mistIM.instanceColor.needsUpdate = true;
+    root.add(mistIM);
+    _srMistIM = mistIM;
+  }
+
   function disposeSouthRiver() {
     // Clean up our 8 Level 1 TK props from global propBodies / propMeshPool / PHYS_WORLD
     if (_srTkProps.length) {
@@ -1982,6 +2911,8 @@
     _srWaterMat = null;
     _srWaterNormalTex = null;
     _srWaterRoughTex = null;
+    _srMistIM = null;
+    _srMistData.length = 0;
 
     for (const t of _srTextures) { try { t.dispose(); } catch (_) {} }
     _srTextures.length = 0;
@@ -2002,9 +2933,22 @@
     _srAabbs.length = 0;
   }
 
+  const _srTkAnchors = {
+    trashCans: [],
+    cones: [],
+    townTrees: [],
+    riverTrees: [],
+    riverRocks: [],
+  };
+
   function initSouthRiver() {
     if (typeof scene === 'undefined' || !scene || typeof THREE === 'undefined') return null;
     disposeSouthRiver();
+    _srTkAnchors.trashCans.length = 0;
+    _srTkAnchors.cones.length = 0;
+    _srTkAnchors.townTrees.length = 0;
+    _srTkAnchors.riverTrees.length = 0;
+    _srTkAnchors.riverRocks.length = 0;
 
     const root = new THREE.Group();
     root.name = 'SOUTH_RIVER_OUTSKIRTS_ROOT';
@@ -2013,41 +2957,78 @@
     const mats = _buildBridgeMaterials();
     _buildWaterMesh(root);
     _buildBridgeAndRoads(root, mats);
+    _buildTownParcels(root, mats);
+    if (typeof buildSouthTown === 'function') {
+      buildSouthTown(root, mats, {
+        materials: _srMaterials,
+        textures: _srTextures,
+        addColliderBox: _addColliderBox,
+        addYawColliderBox: _addYawColliderBox,
+        makeCanvasTex: _makeCanvasTex,
+        applyGrit: _srApplyGrit,
+        hash: _hash,
+        groundY: _groundY,
+        tkAnchors: _srTkAnchors,
+      });
+    }
     _buildShorelineNature(root);
     _buildBridgeStorytelling(root, mats);
     _buildRiverTkProps(root, mats);
     _buildNorthThresholdOccupation(root, mats);
+    _buildValleyMist(root);
 
     scene.add(root);
     _srRoot = root;
     return root;
   }
 
-  // Lightweight single-pass water animation (UV drift + subtle normal scale breathing)
+  // Lightweight single-pass water + localized valley mist animation (zero per-frame allocations)
   function updateSouthRiver(dt, time) {
-    if (!_srWaterNormalTex || !_srWaterMat) return;
     const h = Math.min(0.05, Math.max(0, dt || 0));
-    // Gentle west -> east current feeding into the lake
-    _srWaterNormalTex.offset.x = (_srWaterNormalTex.offset.x - h * 0.042) % 1;
-    _srWaterNormalTex.offset.y = (_srWaterNormalTex.offset.y + h * 0.014) % 1;
-    if (_srWaterRoughTex) {
-      _srWaterRoughTex.offset.x = (_srWaterRoughTex.offset.x - h * 0.026) % 1;
-      _srWaterRoughTex.offset.y = (_srWaterRoughTex.offset.y - h * 0.011) % 1;
-    }
     const t = time || 0;
-    const ns = 0.52 + Math.sin(t * 0.85) * 0.08;
-    _srWaterMat.normalScale.set(ns, ns * 0.92);
+    if (_srWaterNormalTex && _srWaterMat) {
+      // Gentle west -> east current feeding into the lake
+      _srWaterNormalTex.offset.x = (_srWaterNormalTex.offset.x - h * 0.042) % 1;
+      _srWaterNormalTex.offset.y = (_srWaterNormalTex.offset.y + h * 0.014) % 1;
+      if (_srWaterRoughTex) {
+        _srWaterRoughTex.offset.x = (_srWaterRoughTex.offset.x - h * 0.026) % 1;
+        _srWaterRoughTex.offset.y = (_srWaterRoughTex.offset.y - h * 0.011) % 1;
+      }
+      const ns = 0.52 + Math.sin(t * 0.85) * 0.08;
+      _srWaterMat.normalScale.set(ns, ns * 0.92);
+    }
+
+    if (_srMistIM && _srMistData.length) {
+      for (let i = 0; i < _srMistData.length; i++) {
+        const m = _srMistData[i];
+        const driftX = Math.sin(t * 0.08 * m.speed + m.phase) * 5.2;
+        const bobY = Math.sin(t * 0.24 + m.phase) * m.bobAmp;
+        const breathe = 1.0 + Math.sin(t * 0.16 + m.phase * 1.3) * 0.055;
+        _srMistDummy.position.set(m.baseX + driftX, m.baseY + bobY, m.baseZ);
+        _srMistDummy.rotation.set(0, m.rotY + Math.sin(t * 0.06 + m.phase) * 0.05, 0);
+        _srMistDummy.scale.set(m.sx * breathe, 1, m.sz * (2.0 - breathe));
+        _srMistDummy.updateMatrix();
+        _srMistIM.setMatrixAt(i, _srMistDummy.matrix);
+      }
+      _srMistIM.instanceMatrix.needsUpdate = true;
+    }
   }
 
+  global.SOUTH_TOWN_TK_ANCHORS = _srTkAnchors;
   global.initSouthRiver = initSouthRiver;
   global.disposeSouthRiver = disposeSouthRiver;
   global.updateSouthRiver = updateSouthRiver;
   if (typeof globalThis !== 'undefined') {
     globalThis.SOUTH_RIVER_CFG = SOUTH_RIVER_CFG;
+    globalThis.SOUTH_RIVER_TOWN_ROADS = SOUTH_RIVER_TOWN_ROADS;
+    globalThis.SOUTH_RIVER_TOWN_PARCELS = SOUTH_RIVER_TOWN_PARCELS;
+    globalThis.SOUTH_TOWN_TK_ANCHORS = _srTkAnchors;
     globalThis.southRiverCenterZ = southRiverCenterZ;
     globalThis.southRiverCarve = southRiverCarve;
     globalThis.southRiverBridgeRoadY = southRiverBridgeRoadY;
     globalThis.southRiverSurfaceY = southRiverSurfaceY;
+    globalThis.townMainStreetZ = townMainStreetZ;
+    globalThis.townConnectorX = townConnectorX;
     globalThis.initSouthRiver = initSouthRiver;
     globalThis.disposeSouthRiver = disposeSouthRiver;
     globalThis.updateSouthRiver = updateSouthRiver;

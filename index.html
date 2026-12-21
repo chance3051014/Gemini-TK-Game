@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>PSION — telekinetic sandbox</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="style.css?v=82">
+<link rel="stylesheet" href="style.css?v=86">
 </head>
 <body>
 <div id="app"></div>
@@ -20,6 +20,14 @@
   </div>
   <div id="energyWrap"><div id="energyFill"></div><span class="barLabel">TK</span></div>
   <div id="hpWrap"><div id="hpFill"></div><span id="hpGodBadge" class="hidden">GOD</span><span class="barLabel">HP</span></div>
+  <div id="stealthHud" class="state-lit" title="Visibility & stealth state [C] crouch">
+    <div class="stealth-top">
+      <span class="stealth-dot"></span>
+      <span id="stealthLabel">LIT</span>
+      <span id="stealthCrouch" class="hidden">CROUCH</span>
+    </div>
+    <div class="stealth-bar"><div id="stealthFill"></div></div>
+  </div>
   <button id="godToggleBtn" type="button" title="Toggle God Mode [U / ~]">GOD: OFF [U]</button>
   <div id="coords"></div>
   <div id="clock"></div>
@@ -30,6 +38,7 @@
   <div id="modeTag">TK PUSH</div>
   <div id="interactPrompt" class="hidden"></div>
   <div id="toast"></div>
+  <div id="xpPop"></div>
   <div id="alertTag" class="hidden"></div>
   <canvas id="minimap" width="180" height="180"></canvas>
   <div id="questPanel" class="hidden"><h3>QUESTS</h3><div id="questList"></div></div>
@@ -38,13 +47,13 @@
   <div id="vignette"></div>
   <div id="helpPanel">
     <b>PSION</b> — telekinetic sandbox<br>
-    WASD move · Shift sprint · Space jump · Space×2 TK hover (drains TK, speed scales with mastery) · MMB pin object · Mouse look<br>
+    WASD move · Shift sprint · <b>C</b> crouch · Space jump · Space×2 TK hover (drains TK, speed scales with mastery) · MMB pin object · Mouse look<br>
     <b>LMB</b> seize / release &nbsp;·&nbsp; <b>RMB</b> yeet (held) / shockwave (tap) &nbsp;·&nbsp; <b>R</b> or <b>Alt+LMB</b> heavy grab (10m radius: troops, vehicles, objects & buildings)<br>
     <b>Ctrl</b> toggle pull mode — RMB becomes tractor pull<br>
     Scroll = hold distance · Watch your TK energy<br>
     Aim underfoot + RMB = propelled jump · rip columns, slabs, panels, rebar & debris · Heavy mode lifts & hurls everything within 10m<br>
-    E collect small items · 1–5 hotbar · F throw held item · <b>6</b> gun · <b>7</b> club · <b>X</b> cycle weapon · <b>LMB/V</b> fire or swing (TK auto-holsters)<br>
-    H hide help · M mute · G graphics · P perf · Q quests · E talk · TAB skills · U/~ god mode
+    E collect small items · <b>1</b> Gravel Pouch · <b>2</b> Debris Shield (Lv 7) · <b>3/5</b> items · F throw · <b>6</b> gun · <b>7</b> club · <b>X</b> cycle weapon<br>
+    H hide help · M mute · G graphics · P perf · Q quests · E talk · <b>TAB</b> upgrades &amp; mods · U/~ god mode
     <span id="muteTag"></span>
   </div>
 </div>
@@ -112,7 +121,7 @@
   <div class="panel tab-panel">
     <div id="tabBar">
       <button id="tabInvTab" type="button" class="folder-tab active">INVENTORY</button>
-      <button id="tabSkillsTab" type="button" class="folder-tab">SKILLS<span id="tabPtsBadge" class="tab-pts hidden"></span></button>
+      <button id="tabSkillsTab" type="button" class="folder-tab">UPGRADES<span id="tabPtsBadge" class="tab-pts hidden"></span></button>
       <span class="tab-spacer"></span>
       <button id="tabCloseBtn" type="button" class="tab-close">CLOSE</button>
     </div>
@@ -121,14 +130,7 @@
     </div>
     <div id="tabSkillsPanel" class="tab-view hidden">
       <div id="skillPoints"></div>
-      <div id="skillTreeWrap">
-        <div id="skillWorld">
-          <svg id="skillEdges"></svg>
-          <div id="skillNodes"></div>
-          <div id="skillTip" class="skill-tip hidden"></div>
-        </div>
-      </div>
-      <div id="skillDesc">drag to pan · scroll to zoom · hover a node for details</div>
+      <div id="upgradeMenuRoot"></div>
     </div>
   </div>
 </div>
@@ -147,48 +149,50 @@
 <script src="lib/SkeletonUtils.js?v=73"></script>
 <script src="lib/fflate.min.js?v=1"></script>
 <script src="lib/FBXLoader.js?v=1"></script>
-<script src="js/config.js?v=98"></script>
-<script src="js/noise.js?v=77"></script>
-<script src="js/south_river.js?v=5"></script>
+<script src="js/config.js?v=106"></script>
+<script src="js/noise.js?v=78"></script>
+<script src="js/south_river.js?v=9"></script>
+<script src="js/south_town.js?v=3"></script>
+<script src="js/tk_progression_world.js?v=6"></script>
 <script src="js/master_planner.js?v=6"></script>
-<script src="js/world.js?v=116"></script>
-<script src="js/structural_assemblies.js?v=12"></script>
-<script src="js/master_planner_builder.js?v=6"></script>
+<script src="js/world.js?v=119"></script>
+<script src="js/structural_assemblies.js?v=13"></script>
+<script src="js/master_planner_builder.js?v=7"></script>
 <script src="js/voronoi_fracture.js?v=5"></script>
 <script src="js/material_pipeline.js?v=3"></script>
 <script src="js/characters.js?v=121"></script>
 <script src="js/vehicles.js?v=90"></script>
-<script src="js/lighting.js?v=78"></script>
-<script src="js/props.js?v=92"></script>
+<script src="js/lighting.js?v=80"></script>
+<script src="js/props.js?v=96"></script>
 <script src="js/environment.js?v=83"></script>
-<script src="js/env_nature.js?v=89"></script>
+<script src="js/env_nature.js?v=90"></script>
 <script src="js/env_sites.js?v=75"></script>
 <script src="js/env_buildings.js?v=98"></script>
 <script src="js/brutalist_buildings.js?v=6"></script>
-<script src="js/env_forces.js?v=81"></script>
+<script src="js/env_forces.js?v=82"></script>
 <script src="js/env_kinematic.js?v=79"></script>
 <script src="js/drones.js?v=82"></script>
-<script src="js/enemies.js?v=111"></script>
-<script src="js/sentries.js?v=87"></script>
-<script src="js/player.js?v=101"></script>
-<script src="js/tk.js?v=101"></script>
-<script src="js/inventory.js?v=73"></script>
-<script src="js/progression.js?v=74"></script>
-<script src="js/fx.js?v=76"></script>
+<script src="js/enemies.js?v=115"></script>
+<script src="js/sentries.js?v=90"></script>
+<script src="js/player.js?v=106"></script>
+<script src="js/tk.js?v=111"></script>
+<script src="js/inventory.js?v=75"></script>
+<script src="js/progression.js?v=78"></script>
+<script src="js/fx.js?v=77"></script>
 <script src="js/dmgnums.js?v=74"></script>
-<script src="js/audio.js?v=76"></script>
-<script src="js/ui.js?v=96"></script>
+<script src="js/audio.js?v=77"></script>
+<script src="js/ui.js?v=99"></script>
 <script src="js/phprops.js?v=10"></script>
-<script src="js/settlement.js?v=129"></script>
-<script src="js/world_dressing.js?v=5"></script>
+<script src="js/settlement.js?v=130"></script>
+<script src="js/world_dressing.js?v=8"></script>
 <script src="js/shop.js?v=74"></script>
-<script src="js/skills.js?v=74"></script>
+<script src="js/skills.js?v=76"></script>
 <script src="js/camp.js?v=77"></script>
-<script src="js/intro.js?v=88"></script>
+<script src="js/intro.js?v=90"></script>
 <script src="js/icegiant.js?v=82"></script>
 <script src="js/story.js?v=78"></script>
 <script src="js/occupation.js?v=3"></script>
 <script src="js/postfx.js?v=11"></script>
-<script src="js/main.js?v=101"></script>
+<script src="js/main.js?v=103"></script>
 </body>
 </html>

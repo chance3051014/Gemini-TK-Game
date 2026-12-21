@@ -15,6 +15,7 @@ function init() {
   if (typeof MASTER_PLANNER !== 'undefined') MASTER_PLANNER.evaluateGlobalPlan({ force: true });
   if (typeof buildMasterPlanCity === 'function') buildMasterPlanCity();
   if (typeof initSouthRiver === 'function') initSouthRiver();
+  if (typeof initTkProgressionWorld === 'function') initTkProgressionWorld();
   initLighting();
   initEnvironment();
   if (typeof initEnemies === 'function') initEnemies();
@@ -561,7 +562,9 @@ function loop() {
     updateProps(player.pos);
     if (typeof updatePhCulling === 'function') updatePhCulling(player.pos.x, player.pos.z, 0);
     profMark('lightProps');
-    if (typeof audioUpdateAmbience === 'function') audioUpdateAmbience(0, 0, 0, false, 0);
+    if (typeof audioUpdateAmbience === 'function') {
+      audioUpdateAmbience(0, 0, 0, false, 0, { paused: true });
+    }
   } else if (active) {
     if (_hitStopT > 0) {
       _hitStopT = Math.max(0, _hitStopT - rawDt);
@@ -611,11 +614,27 @@ function loop() {
     if (typeof audioUpdateAmbience === 'function') {
       const heldMass = (typeof tk !== 'undefined' && tk.held && tk.held.rec) ? (tk.held.rec.mass || 20) : 0;
       const rainF = (typeof weather !== 'undefined' && weather) ? (weather.rainF || 0) : 0;
-      audioUpdateAmbience(rawDt, rainF, Math.hypot(player.vel.x, player.vel.z), !!player.hover, heldMass);
+      const speaking = typeof isIntroSpeaking === 'function' && isIntroSpeaking();
+      audioUpdateAmbience(rawDt, rainF, Math.hypot(player.vel.x, player.vel.z), !!player.hover, heldMass, {
+        z: player.pos.z,
+        speaking,
+        paused: false,
+      });
     }
     profMark('fx');
   } else if (typeof audioUpdateAmbience === 'function') {
-    audioUpdateAmbience(0, 0, 0, false, 0);
+    const introLive = !timePaused && typeof INTRO !== 'undefined' && INTRO && INTRO.active;
+    if (introLive) {
+      const rainF = (typeof weather !== 'undefined' && weather) ? (weather.rainF || 0) : 0;
+      const speaking = typeof isIntroSpeaking === 'function' && isIntroSpeaking();
+      audioUpdateAmbience(rawDt, rainF, 2.08, false, 0, {
+        z: player && player.pos ? player.pos.z : 380,
+        speaking,
+        paused: false,
+      });
+    } else {
+      audioUpdateAmbience(0, 0, 0, false, 0, { paused: true });
+    }
   }
   if (typeof pumpBuildingQueue === 'function') pumpBuildingQueue();
   // intro cutscene runs even before uiStarted resolves its first frames —
@@ -656,6 +675,7 @@ function resetWorld() {
   if (typeof MASTER_PLANNER !== 'undefined') MASTER_PLANNER.evaluateGlobalPlan({ force: true });
   if (typeof buildMasterPlanCity === 'function') buildMasterPlanCity();
   if (typeof initSouthRiver === 'function') initSouthRiver();
+  if (typeof resetTkProgressionWorld === 'function') resetTkProgressionWorld();
   if (typeof resetEnemies === 'function') resetEnemies();
   if (typeof resetEnforcerVehicles === 'function') resetEnforcerVehicles();
   if (typeof sentryStandDown === 'function') sentryStandDown();

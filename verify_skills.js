@@ -1,6 +1,6 @@
-// Headless check: skill tree — points from levels, unlock gating
-// (root grab free, pull requires shove), TAB menu open/close/pause,
-// tree + inventory panel render.
+// Headless check: reworked natural TK level unlocks, TAB Upgrade &
+// Specialization menu (Core Stats + free A/B mods), Slot [1] Gravel
+// Pouch evolution/mods, and Slot [2] Debris Shield interception/deflect.
 const stub = require('./verify_stub.js');
 const { els, makeEl, fireLockChange } = stub;
 stub.installDom();
@@ -9,6 +9,7 @@ stub.loadScripts([
   'js/config.js', 'js/noise.js', 'js/world.js', 'js/lighting.js',
   'js/progression.js', 'js/props.js', 'js/inventory.js',
   'js/shop.js', 'js/ui.js', 'js/skills.js',
+  'js/enemies.js', 'js/tk.js',
 ]);
 
 // ---------- init ----------
@@ -16,18 +17,29 @@ scene = new THREE.Scene();
 PHYS_WORLD = new CANNON.World();
 PHYS_WORLD.gravity.set(0, -9.82, 0);
 STATIC_AABBS.length = 0;
-player = { pos: { x: 0, y: 0, z: 0 }, dead: false, grounded: true, hp: 60, vel: new THREE.Vector3() };
+player = {
+  pos: new THREE.Vector3(0, 1.8, 0),
+  dead: false, grounded: true, hp: 100, vel: new THREE.Vector3(),
+};
 const domEl = makeEl('canvas');
 domEl.requestPointerLock = () => { pointerLocked = true; fireLockChange(); };
 renderer = { domElement: domEl };
 camera = new THREE.PerspectiveCamera();
-camera.position.set(0, 5, 0); camera.updateMatrixWorld();
+camera.position.set(0, 2.8, 0);
+camera.lookAt(0, 2.8, -10);
+camera.updateMatrixWorld();
 refs = new Proxy({}, { get: (t, k) => t[k] || (t[k] = makeEl('div')) });
 uiStarted = true;
-audioUi = audioDenied = audioThrow = audioLevelUp = audioGrab = () => {}; // audio.js not loaded
+audioUi = audioDenied = audioThrow = audioLevelUp = audioGrab = audioImpact = () => {};
+fxSparks = fxDebris = fxImpact = fxMuzzle = fxTkMotes = () => {};
+uiToast = uiHitMarker = uiSetEnergy = () => {};
+playerControlActive = () => true;
 initProps();
 initInventory();
-els.npcDialog.style.display = 'none'; // real markup starts hidden — shop Escape guard
+const bodiesBeforeTk = PHYS_WORLD.bodies.length;
+initTK();
+const bodiesAfterTk = PHYS_WORLD.bodies.length;
+els.npcDialog.style.display = 'none';
 
 let pass = 0, fail = 0;
 function check(name, cond) {
@@ -35,138 +47,200 @@ function check(name, cond) {
   cond ? pass++ : fail++;
 }
 
-// ---------- 1. starting state: only GRAB ----------
-console.log('--- starting powers ---');
-check('grab always unlocked', skillUnlocked('grab'));
-for (const id of ['hurl', 'shove', 'pin', 'pull', 'hover'])
-  check(id + ' locked at start', !skillUnlocked(id));
-check('no points at start', skillPoints() === 0);
+// ---------- 1. Natural level unlocks (no point-gating on core verbs) ----------
+console.log('--- natural level unlocks ---');
+resetProgress();
+check('Lv 1: grab, gravel, hurl, hover unlocked',
+  skillUnlocked('grab') && skillUnlocked('gravel') && skillUnlocked('hurl') && skillUnlocked('hover'));
+check('Lv 1: shove/pin/pull/shield/structural locked',
+  !skillUnlocked('shove') && !skillUnlocked('pin') && !skillUnlocked('pull') &&
+  !skillUnlocked('shield') && !skillUnlocked('structural'));
+check('retired guided chain stays false at all levels',
+  !skillUnlocked('guided') && !skillUnlocked('guided2') && !skillUnlocked('guided3') && !skillUnlocked('eternalPull'));
+check('Slot [4] Mass Pin reserved (locked)', !skillUnlocked('massPin'));
 
-// ---------- 2. level-up grants a point ----------
-console.log('--- level → point ---');
-awardTkXp(tkXpNeed(prog.level) + 5); // crosses into level 2
-check('level is 2', prog.level === 2);
-check('level granted 1 point', prog.points === 1);
+awardTkXp(tkXpNeed(prog.level) + 5);
+check('Lv 2: shove auto-unlocked + 1 upgrade point granted',
+  prog.level === 2 && skillUnlocked('shove') && skillPoints() === 1);
 
-// ---------- 3. unlock gating: costs, reqs, level gates ----------
-console.log('--- unlock gating ---');
-// shove is the first unlock — 1pt, no level gate
-unlockSkill('shove');
-check('shove unlocked for 1pt', skillUnlocked('shove') && prog.points === 0);
-// pull needs shove (met) but is level-gated at 5 — we're level 2
-unlockSkill('pull');
-check('pull sealed below level 5', !skillUnlocked('pull') && prog.points === 0);
-// hurl sits above shove — 2pt and requires shove
-prog.level = 5; prog.points = 5;
-unlockSkill('pull');
-check('pull unlocked at lvl5 (2pt)', skillUnlocked('pull') && prog.points === 3);
-unlockSkill('hurl');
-check('hurl unlocked above shove (2pt)', skillUnlocked('hurl') && prog.points === 1);
-// guided hurl sits above hurl — 3pt, requires hurl
-unlockSkill('guided');
-check('guided denied: needs 3pt', !skillUnlocked('guided'));
+prog.level = 4;
+check('Lv 4: pin auto-unlocked, pull still locked', skillUnlocked('pin') && !skillUnlocked('pull'));
+prog.level = 5;
+check('Lv 5: pull auto-unlocked, shield still locked', skillUnlocked('pull') && !skillUnlocked('shield'));
+prog.level = 7;
+check('Lv 7: Slot [2] Debris Shield auto-unlocked', skillUnlocked('shield') && !skillUnlocked('structural'));
+prog.level = 21;
+check('Lv 21: structural tear & seismic auto-unlocked',
+  skillUnlocked('structural') && skillUnlocked('seismic') && seismicCap() >= 1500);
+check('retired guided chain still false at Lv 21', !skillUnlocked('guided') && !skillUnlocked('eternalPull'));
+
+// ---------- 2. Core Stat Upgrades + Free A/B Mods + Persistence ----------
+console.log('--- core stat upgrades & A/B mods ---');
+resetProgress();
+prog.level = 7;
 prog.points = 4;
-unlockSkill('guided');
-check('guided unlocked above hurl (3pt)', skillUnlocked('guided') && prog.points === 1);
-// pin is level-gated at 4 (met at lvl5) but costs 2 — only 1 banked
-unlockSkill('pin');
-check('pin denied: not enough points', !skillUnlocked('pin') && prog.points === 1);
-prog.points = 2;
-unlockSkill('pin');
-check('pin unlocked', skillUnlocked('pin') && prog.points === 0);
-// hover is level-gated at 8 — denied even with points to spare
-prog.points = 5;
-unlockSkill('hover');
-check('hover sealed below level 8', !skillUnlocked('hover') && prog.points === 5);
-prog.level = 8; prog.points = 3;
-unlockSkill('hover');
-check('hover unlocked at lvl8 (3pt)', skillUnlocked('hover') && prog.points === 0);
-// persistence round-trip — grab is implicit, never stored
+const hp0 = playerMaxHp();
+const eMax0 = tkEnergyMax();
+const eReg0 = tkRegen();
+check('upgrade maxHp costs 1pt and raises Max HP by +20',
+  upgradeStat('maxHp') && playerMaxHp() === hp0 + 20 && prog.points === 3);
+check('upgrade tkMax costs 1pt and boosts tkEnergyMax +15%',
+  upgradeStat('tkMax') && tkEnergyMax() > eMax0 * 1.14 && prog.points === 2);
+check('upgrade tkRegen costs 1pt and boosts tkRegen +16%',
+  upgradeStat('tkRegen') && tkRegen() > eReg0 * 1.15 && prog.points === 1);
+check('second maxHp tier costs 1pt (rank 2 -> +40 HP)',
+  upgradeStat('maxHp') && playerMaxHp() === hp0 + 40 && prog.points === 0);
+check('third maxHp tier denied when 0 points remain', !upgradeStat('maxHp') && prog.points === 0);
+
+// Free A/B mod swaps at 0 points
+check('free swap Gravel Mod A -> Mod B (slug) at 0 pts',
+  setAbilityMod('gravel', 'slug') && tkActiveMod('gravel') === 'slug' && prog.points === 0);
+check('free swap Shield Mod A -> Mod B (deflect) at 0 pts',
+  setAbilityMod('shield', 'deflect') && tkActiveMod('shield') === 'deflect' && prog.points === 0);
+
 const saved = JSON.parse(localStorage.getItem('psion_tk_v1'));
-check('skills persisted', saved.skills.shove && saved.skills.pull && saved.skills.hurl &&
-  saved.skills.pin && saved.skills.hover && saved.skills.guided && !saved.skills.grab);
-check('points persisted', saved.points === 0);
+check('stats & mods persisted in save',
+  saved && saved.stats && saved.stats.maxHp === 2 && saved.stats.tkMax === 1 &&
+  saved.stats.tkRegen === 1 && saved.mods && saved.mods.gravel === 'slug' && saved.mods.shield === 'deflect');
 
-// ---------- 4. boss kill point ----------
 addSkillPoint('boss down');
-check('boss kill grants point', prog.points === 1);
+check('boss kill grants upgrade point', prog.points === 1);
 
-// ---------- 5. TAB menu — folder tabs, INVENTORY is the landing view ----------
+// ---------- 3. TAB Menu — INVENTORY & UPGRADES views ----------
 console.log('--- TAB menu ---');
-prog.points += 6; // bank points so a node shows as affordable (guided2 costs 5)
-// simulate pointer lock held, then press Tab
 pointerLocked = true;
 document.pointerLockElement = renderer.domElement;
 const tabEvt = { code: 'Tab', repeat: false, preventDefault() { this._pd = true; } };
 (document._h.keydown || []).forEach(f => f(tabEvt));
-check('tab prevented default', !!tabEvt._pd);
-check('menu opened', els.tabMenu.style.display === 'flex');
-check('modal flag set', uiModalOpen === true);
-check('pointer released for cursor', !pointerLocked && document.pointerLockElement === null);
-check('pause overlay suppressed', !els.pauseOverlay || els.pauseOverlay.style.display !== 'flex');
-check('INVENTORY is the default view', !els.tabInvPanel._cls.has('hidden') && els.tabSkillsPanel._cls.has('hidden'));
-check('skills tab badge shows points', els.tabPtsBadge.textContent !== '');
+check('tab prevented default & menu opened', !!tabEvt._pd && els.tabMenu.style.display === 'flex' && uiModalOpen === true);
+check('INVENTORY is default landing view', !els.tabInvPanel._cls.has('hidden') && els.tabSkillsPanel._cls.has('hidden'));
+check('upgrades tab badge shows available point', els.tabPtsBadge.textContent === '1');
 
-// folder tab switches views — skills tree only renders on click
 els.tabSkillsTab.click();
-check('skills view shown', !els.tabSkillsPanel._cls.has('hidden') && els.tabInvPanel._cls.has('hidden'));
-check('tree nodes rendered', els.skillNodes.children.length === SKILL_NODES.length);
-check('tree edges drawn', (els.skillEdges.innerHTML.match(/sk-edge/g) || []).length === SKILL_EDGES.length);
-check('unlocked node class present', els.skillNodes.children.some(c => c._cls.has('unlocked')));
-check('avail node class present', els.skillNodes.children.some(c => c._cls.has('avail')) ||
-  els.skillNodes.children.every(c => c._cls.has('unlocked'))); // all bought → none avail is fine
+check('upgrades view shown with 3 sections (Stats, Mods, Unlocks)',
+  !els.tabSkillsPanel._cls.has('hidden') && els.upgradeMenuRoot.children.length === 3);
+
 els.tabInvTab.click();
-check('inv view shown', !els.tabInvPanel._cls.has('hidden') && els.tabSkillsPanel._cls.has('hidden'));
-check('inv panel has stats', els.invPanelBody.innerHTML.includes('TK MASTERY') && els.invPanelBody.innerHTML.includes('GOLD'));
-check('inv panel has 5 slots', (els.invPanelBody.innerHTML.match(/invp-slot/g) || []).length === 5);
+check('inv panel shows TK MASTERY, GOLD & 5 hotbar slots',
+  els.invPanelBody.innerHTML.includes('TK MASTERY') &&
+  els.invPanelBody.innerHTML.includes('GOLD') &&
+  (els.invPanelBody.innerHTML.match(/invp-slot/g) || []).length === 5);
+
 els.tabCloseBtn.click();
-check('CLOSE closes + relocks', els.tabMenu.style.display === 'none' && pointerLocked);
+check('CLOSE closes menu and relocks pointer', els.tabMenu.style.display === 'none' && pointerLocked);
 
-// reopen — nothing renders until a tab is clicked; skills re-renders fresh
-pointerLocked = true; document.pointerLockElement = renderer.domElement;
-(document._h.keydown || []).forEach(f => f({ code: 'Tab', repeat: false, preventDefault() {} }));
-els.tabSkillsTab.click();
+// ---------- 4. Slot [1] Gravel Pouch Evolution & A/B Mods ----------
+console.log('--- Slot [1] Gravel Pouch evolution & mods ---');
+prog.level = 1;
+syncGravelCapacity(false);
+resetGravelPouch();
+tk.energy = tkEnergyMax();
+invSelect(0, false);
+check('Lv 1 Gravel: 4/4 charges, reload ~1.10s, orbit tier 1',
+  getGravelPouchState().maxCharges === 4 &&
+  Math.abs(tkGravelReloadTime(1) - 1.10) < 0.01 &&
+  getGravelPouchState().orbitTier === 1);
 
-// ---------- 6. tree navigation: drag pan + click suppression + zoom ----------
-console.log('--- tree nav ---');
-const wrap = els.skillTreeWrap;
-const world = els.skillWorld;
-check('world transform initialized', /translate\(/.test(world.style.transform || ''));
-const t0 = world.style.transform;
-// drag 60px right / 40px down
-(wrap._handlers.pointerdown || []).forEach(f => f({ clientX: 100, clientY: 100, pointerId: 1, preventDefault() {} }));
-(wrap._handlers.pointermove || []).forEach(f => f({ clientX: 160, clientY: 140, pointerId: 1 }));
-(wrap._handlers.pointerup || []).forEach(f => f({ clientX: 160, clientY: 140, pointerId: 1 }));
-check('drag panned the world', world.style.transform !== t0 && /translate\(/.test(world.style.transform));
-// the click that ends a drag is swallowed (no accidental unlock)
-let suppressed = false;
-(wrap._handlers.click || []).forEach(f => f({ stopPropagation() { suppressed = true; }, preventDefault() {} }));
-check('post-drag click suppressed', suppressed);
-// next pointerdown re-arms clicks
-(wrap._handlers.pointerdown || []).forEach(f => f({ clientX: 0, clientY: 0, pointerId: 1, preventDefault() {} }));
-(wrap._handlers.pointerup || []).forEach(f => f({ clientX: 0, clientY: 0, pointerId: 1 }));
-suppressed = false;
-(wrap._handlers.click || []).forEach(f => f({ stopPropagation() { suppressed = true; }, preventDefault() {} }));
-check('plain click NOT suppressed', !suppressed);
-// tiny move <6px is a click, not a drag
-const t1 = world.style.transform;
-(wrap._handlers.pointerdown || []).forEach(f => f({ clientX: 0, clientY: 0, pointerId: 1, preventDefault() {} }));
-(wrap._handlers.pointermove || []).forEach(f => f({ clientX: 3, clientY: 2, pointerId: 1 }));
-(wrap._handlers.pointerup || []).forEach(f => f({ clientX: 3, clientY: 2, pointerId: 1 }));
-check('sub-threshold move does not pan', world.style.transform === t1);
-// wheel zoom changes scale
-(wrap._handlers.wheel || []).forEach(f => f({ deltaY: -120, clientX: 0, clientY: 0, preventDefault() {} }));
-check('wheel zooms', /scale\(/.test(world.style.transform) && !/scale\(1\)/.test(world.style.transform));
+setAbilityMod('gravel', 'scatter');
+fireGravelShot();
+const scatterAlive = gravelState.active.filter(s => s.alive).length;
+check('Mod A Scattershot spawns 5-chip fan burst & uses 1 pip',
+  scatterAlive === 5 && gravelState.charges === 3);
 
-// unlock while the skills view is open refreshes the tree live
-prog.skills.pin = false; prog.points = 2; // simulate an unspent node
-unlockSkill('pin');
-check('pin re-unlocked via menu path', skillUnlocked('pin'));
-check('tree re-rendered after unlock', els.skillNodes.children.length === SKILL_NODES.length);
+// Clear active chips and swap freely to Mod B Condensed Slug
+resetGravelPouch();
+setAbilityMod('gravel', 'slug');
+const slugSlot = fireGravelShot();
+const slugAlive = gravelState.active.filter(s => s.alive).length;
+check('Mod B Condensed Slug spawns 1 high-velocity compressed slug',
+  slugAlive === 1 && slugSlot && slugSlot.isSlug && slugSlot.initSpd > tkGravelSpeed(1) * 1.30);
 
-// ESC closes the menu and relocks
-(document._h.keydown || []).forEach(f => f({ code: 'Escape', repeat: false, preventDefault() {} }));
-check('ESC closes menu', els.tabMenu.style.display === 'none' && uiModalOpen === false && pointerLocked);
+prog.level = 12;
+syncGravelCapacity(true);
+check('Lv 12 Gravel: 6/6 max pips, faster reload, orbit tier 2',
+  getGravelPouchState().maxCharges === 6 &&
+  tkGravelReloadTime(12) < tkGravelReloadTime(1) &&
+  getGravelPouchState().orbitTier === 2);
 
-console.log(`\nSKILLS: ${pass} passed, ${fail} failed`);
+prog.level = 18;
+check('Lv 18 Gravel: crisp high-RPM orbit tier 3 & faster reload',
+  getGravelPouchState().orbitTier === 3 &&
+  tkGravelReloadTime(21) < tkGravelReloadTime(12));
+
+// ---------- 5. Slot [2] Debris Shield (Lv 7, 0 CANNON bodies, Wide Guard + Deflect) ----------
+console.log('--- Slot [2] Debris Shield ---');
+check('Debris Shield + Gravel add 0 CANNON bodies', bodiesAfterTk === bodiesBeforeTk);
+check('Debris Shield uses single InstancedMesh (28 shards)',
+  !!debrisShieldState.mesh && debrisShieldState.mesh.count === 28);
+
+prog.level = 6;
+invSelect(1, true);
+check('Lv 6: Slot [2] Debris Shield cannot equip yet', !invIsShieldEquipped() && !debrisShieldState.equipped);
+
+prog.level = 7;
+tk.energy = tkEnergyMax();
+invSelect(1, true);
+for (let i = 0; i < 20; i++) updateDebrisShield(1 / 60, i / 60);
+check('Lv 7: Slot [2] equips & snaps shield open',
+  invIsShieldEquipped() && debrisShieldState.active && debrisShieldState.openW > 0.9);
+
+// Wide Guard absorbs incoming enemy gunfire at wide angle (e.g. 60 deg off-center)
+setAbilityMod('shield', 'wide');
+const eBeforeWide = tk.energy;
+const wideShot = {
+  mesh: new THREE.Mesh(),
+  x: 1.0, y: 2.85, z: -0.65, // ~57 deg off -Z forward
+  vx: -20, vy: 0, vz: 13,
+  dmg: 10, life: 1.0, ox: 8, oz: -6, shooter: null, reflected: false,
+};
+const wideRes = debrisShieldInterceptShot(wideShot, player.pos);
+check('Mod A Wide Guard absorbs 57° front-angle bullet & drains shield energy',
+  wideRes === 'absorbed' && tk.energy < eBeforeWide);
+
+// Mod B Deflect rejects wide 60° angle (narrower ±48° arc) but reflects front bullet back into shooter!
+setAbilityMod('shield', 'deflect');
+const offAngleShot = {
+  mesh: new THREE.Mesh(),
+  x: 1.05, y: 2.85, z: -0.50, // ~64° off -Z
+  vx: -20, vy: 0, vz: 10,
+  dmg: 10, life: 1.0, ox: 8, oz: -4, shooter: null, reflected: false,
+};
+check('Mod B Deflect narrower cone ignores 64° side angle',
+  debrisShieldInterceptShot(offAngleShot, player.pos) === false);
+
+// Spawn synthetic enemy shooter directly ahead at z = -8
+const fakeEnemy = {
+  dead: false, hp: 80, maxHp: 80, radius: 0.55,
+  body: { position: new CANNON.Vec3(0, 2.7, -8), velocity: new CANNON.Vec3() },
+  mesh: new THREE.Group(), stats: { hp: 80, gun: { dmg: 10, speed: 30, range: 40, spread: 0 } },
+};
+enemies.push(fakeEnemy);
+let enemyHitDmg = 0;
+const origDamageEnemy = typeof damageEnemy === 'function' ? damageEnemy : null;
+damageEnemy = (e, dmg) => { if (e === fakeEnemy) { enemyHitDmg += dmg; e.hp -= dmg; } };
+
+const frontShotMesh = new THREE.Mesh();
+scene.add(frontShotMesh);
+const frontShot = {
+  mesh: frontShotMesh,
+  x: 0, y: 2.85, z: -1.1,
+  vx: 0, vy: 0, vz: 30, // heading straight toward player at z=0
+  dmg: 10, life: 1.5, ox: 0, oz: -8, shooter: fakeEnemy, reflected: false,
+};
+shots.push(frontShot);
+const hpPlayerBefore = player.hp;
+for (let step = 0; step < 40; step++) {
+  updateShots(1 / 60, player.pos);
+}
+check('Mod B Deflect reflects bullet back to damage enemy shooter with 0 player dmg',
+  debrisShieldState.reflectedCount >= 1 && enemyHitDmg >= 18 && player.hp === hpPlayerBefore);
+if (origDamageEnemy) damageEnemy = origDamageEnemy;
+
+// Unequipping disperses shards cleanly
+invUnequipShield();
+check('Unequipping triggers disperse animation', debrisShieldState.dispersing === true && !debrisShieldState.active);
+for (let i = 0; i < 40; i++) updateDebrisShield(1 / 60, i / 60);
+check('After disperse completes, shield hides cleanly', !debrisShieldState.dispersing && debrisShieldState.openW === 0);
+
+console.log(`\nSKILLS & HOTBAR: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

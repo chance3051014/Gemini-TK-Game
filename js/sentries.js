@@ -125,6 +125,7 @@ function wantedReportCrime(amount, reason, pos) {
     _wantedState = 'pursuit';
     _searchDur = _wantedSearchDuration(lv);
     _searchTimer = _searchDur;
+    if (typeof tkEncounterNoteCombat === 'function') tkEncounterNoteCombat(1);
     // Alert nearby troops around the crime location so squad response feels cohesive
     if (typeof enemies !== 'undefined' && Array.isArray(enemies) && _lastKnownPos) {
       for (let i = 0; i < enemies.length; i++) {
@@ -142,6 +143,7 @@ function wantedReportCrime(amount, reason, pos) {
     if (lv > _prevWantedLv && (_simT - _wantedToastT > 1.5 || prevLv === 0)) {
       _prevWantedLv = lv;
       _wantedToastT = _simT;
+      if (typeof audioStealthCue === 'function') audioStealthCue('spotted');
       const sub = reason === 'vehicle_destroyed' ? 'enforcer unit destroyed — heavy response'
         : reason === 'vehicle_attacked' ? 'enforcer cruiser under attack'
         : reason && String(reason).indexOf('tk_') === 0 ? 'telekinetic activity witnessed — units pursuing'
@@ -149,6 +151,7 @@ function wantedReportCrime(amount, reason, pos) {
       if (typeof uiToast === 'function') uiToast('WANTED LEVEL ' + lv, sub);
     } else if (lv > _prevWantedLv) {
       _prevWantedLv = lv;
+      if (typeof audioStealthCue === 'function') audioStealthCue('spotted');
     }
   }
   return lv;
@@ -441,24 +444,335 @@ function unitCanSeePoint(ox, oy, oz, yaw, tx, ty, tz, maxRange, halfFovRad) {
   return !losBlocked(ox, oy, oz, tx, ty, tz);
 }
 
+// ============================================================
+// STEALTH PASS 1 — Light/Shadow Visibility, Dual-LOS TK
+// Detection, and Prop-Impact Sound Distractions
+// ============================================================
+
+const STEALTH_STATE = {
+  visibility: 0.85,        // 0..1 scalar (drives HUD & enemy sight range)
+  label: 'LIT',            // 'HIDDEN' | 'DIM' | 'LIT' | 'SUSPICIOUS' | 'SPOTTED'
+  ambient: 0.72,
+  lampBoost: 0,
+  coverShadow: 0,
+  crouched: false,
+  suspiciousCount: 0,
+  lastNoiseT: -99,
+  lastNoiseR: 0,
+  lastNoisePos: null,
+};
+
+const _tkTrackedObjs = [];     // recent/active TK-manipulated objects for dual-LOS polling
+const _STEALTH_MAX_TRACKED = 6;
+let _stealthVisT = -99;
+let _stealthPollT = -99;
+const _noiseBodyCooldown = new WeakMap();
+
+function _stealthCfg() {
+  return (typeof STEALTH !== 'undefined' && STEALTH) ? STEALTH : {
+    tkActiveWindow: 4.0,
+    witnessPollInterval: 0.22,
+    investigateWalkMax: 11.0,
+    investigateScanTime: 4.5,
+    investigateArriveDist: 2.4,
+    investigateSpeedMult: 0.68,
+    investigateSpotCloseRange: 13.5,
+    investigateObjNearPlayer: 6.5,
+    noiseMinSpeed: 2.8,
+    noiseCooldownPerBody: 0.45,
+    noiseSmallMassMax: 2.5,
+    noiseSmallRadiusMin: 12,
+    noiseSmallRadiusMax: 18,
+    noiseMedMassMax: 25,
+    noiseMedRadiusMin: 18,
+    noiseMedRadiusMax: 26,
+    noiseHeavyRadiusMin: 26,
+    noiseHeavyRadiusMax: 38,
+    noiseAlertMaxGuards: 4,
+    visMin: 0.16,
+    visMax: 1.0,
+    ambientDayBase: 0.72,
+    ambientNightBase: 0.22,
+    lampPoolMaxBoost: 0.58,
+    floodlightBoost: 0.72,
+    crouchVisMult: 0.66,
+    sprintVisBoost: 0.12,
+    hoverVisBoost: 0.18,
+    foliageShadowMax: 0.34,
+    wallCoverShadow: 0.18,
+    detectRangeMinScale: 0.44,
+    hiddenThreshold: 0.34,
+    dimThreshold: 0.66,
+  };
+}
+
+// Cheap wall/cover proximity check (returns 0..1 if player is tucked close to solid architecture)
+function _stealthWallShadow(px, py, pz) {
+  const pad = 2.15;
+  let near = false;
+  if (typeof forEachCollisionBox === 'function') {
+    forEachCollisionBox(px - pad, px + pad, pz - pad, pz + pad, (b) => {
+      if (!b || b.y1 < py + 0.85 || b.y0 > py + 2.0) return true;
+      const cx = Math.max(b.minX, Math.min(px, b.maxX));
+      const cz = Math.max(b.minZ, Math.min(pz, b.maxZ));
+      const d2 = (px - cx) * (px - cx) + (pz - cz) * (pz - cz);
+      if (d2 <= pad * pad) { near = true; return false; }
+      return true;
+    });
+    if (near) return 1.0;
+  }
+  if (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER && MASTER_PLANNER.executed &&
+      MASTER_PLANNER.spatial && typeof MASTER_PLANNER.spatial.queryPoint === 'function') {
+    const hits = MASTER_PLANNER.spatial.queryPoint(px, pz, ['building'], pad);
+    for (let i = 0; i < hits.length; i++) {
+      const rec = hits[i];
+      const o = rec && rec.obb;
+      if (!o || (rec.data && rec.data.collapsed)) continue;
+      if (o.y1 < py + 0.85 || o.y0 > py + 2.0) continue;
+      return 1.0;
+    }
+  }
+  return 0;
+}
+
+// Compute scalar player visibility (0..1) from daylight/night, lamp/floodlight pools,
+// foliage/building shadow cover, and crouch/sprint/hover stance.
+function stealthComputeVisibility(px, py, pz) {
+  const cfg = _stealthCfg();
+  const hasPlayer = (typeof player !== 'undefined' && player && player.pos);
+  const x = px !== undefined ? px : (hasPlayer ? player.pos.x : 0);
+  const y = py !== undefined ? py : (hasPlayer ? player.pos.y : 0);
+  const z = pz !== undefined ? pz : (hasPlayer ? player.pos.z : 0);
+
+  let ambient = 1.0;
+  let lampBoost = 0;
+  if (typeof getLightingStealthInfo === 'function') {
+    const li = getLightingStealthInfo(x, y, z);
+    ambient = li.ambient;
+    lampBoost = li.lampBoost;
+  }
+
+  const foliage = (typeof natureConceal === 'function') ? Math.max(0, Math.min(1, natureConceal(x, z))) : 0;
+  const wallNear = _stealthWallShadow(x, y, z);
+  const crouched = !!(hasPlayer && (player.crouched || (player.crouchFrac || 0) > 0.5));
+  const hovering = !!(hasPlayer && player.hover);
+  const hSpd = (hasPlayer && player.vel) ? Math.hypot(player.vel.x || 0, player.vel.z || 0) : 0;
+  const sprinting = !crouched && !hovering && hSpd > ((typeof WALK_SPEED !== 'undefined' ? WALK_SPEED : 7.0) * 1.15);
+
+  // Foliage + building shade reduce ambient sunlight/moonlight, while direct lamps override shadow
+  const coverShadow = foliage * cfg.foliageShadowMax + wallNear * (crouched ? cfg.wallCoverShadow : cfg.wallCoverShadow * 0.55);
+  let vis = Math.max(0.08, ambient - coverShadow) + lampBoost;
+
+  if (crouched) vis *= cfg.crouchVisMult;
+  if (sprinting) vis += cfg.sprintVisBoost;
+  if (hovering) vis += cfg.hoverVisBoost;
+
+  vis = Math.max(cfg.visMin, Math.min(cfg.visMax, vis));
+
+  STEALTH_STATE.visibility = vis;
+  STEALTH_STATE.ambient = ambient;
+  STEALTH_STATE.lampBoost = lampBoost;
+  STEALTH_STATE.coverShadow = coverShadow;
+  STEALTH_STATE.crouched = crouched;
+  STEALTH_STATE.label = stealthStateLabel();
+  return vis;
+}
+
+function stealthVisibility() {
+  return STEALTH_STATE.visibility;
+}
+
+function stealthDetectRangeMult() {
+  const cfg = _stealthCfg();
+  const minS = cfg.detectRangeMinScale;
+  return minS + (1 - minS) * Math.max(0, Math.min(1, STEALTH_STATE.visibility));
+}
+
+function stealthCountSuspicious() {
+  let n = 0;
+  if (typeof enemies !== 'undefined' && Array.isArray(enemies)) {
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (!e || e.dead || e.asleep) continue;
+      if (e.aiState === 'investigate') n++;
+    }
+  }
+  STEALTH_STATE.suspiciousCount = n;
+  return n;
+}
+
+function stealthStateLabel() {
+  const wl = wantedLevel();
+  if (wl > 0 && _wantedState === 'pursuit') return 'SPOTTED';
+  if (wl > 0 && _wantedState === 'searching') return 'SUSPICIOUS';
+  if (STEALTH_STATE.suspiciousCount > 0) return 'SUSPICIOUS';
+  const cfg = _stealthCfg();
+  const v = STEALTH_STATE.visibility;
+  if (v < cfg.hiddenThreshold) return 'HIDDEN';
+  if (v < cfg.dimThreshold) return 'DIM';
+  return 'LIT';
+}
+
+function stealthGetState() {
+  if (typeof player !== 'undefined' && player) {
+    STEALTH_STATE.crouched = !!(player.crouched || (player.crouchFrac || 0) > 0.5);
+  }
+  STEALTH_STATE.label = stealthStateLabel();
+  return STEALTH_STATE;
+}
+
+// Track grabbed or recently launched TK objects for dual-LOS checks
+function stealthTrackTkObject(body, kind, pos, mass) {
+  const p = pos || (body && body.position);
+  if (!p || !Number.isFinite(p.x + p.y + p.z)) return;
+  for (let i = 0; i < _tkTrackedObjs.length; i++) {
+    const rec = _tkTrackedObjs[i];
+    if (body && rec.body === body) {
+      rec.x = p.x; rec.y = p.y; rec.z = p.z;
+      rec.t = _simT;
+      rec.kind = kind || rec.kind;
+      if (mass > 0) rec.mass = mass;
+      return;
+    }
+  }
+  if (_tkTrackedObjs.length >= _STEALTH_MAX_TRACKED) _tkTrackedObjs.shift();
+  _tkTrackedObjs.push({
+    body: body || null,
+    x: p.x, y: p.y, z: p.z,
+    t: _simT,
+    kind: kind || 'grab',
+    mass: mass || (body && body.mass) || 5,
+  });
+}
+
+// Transition an unalerted Combine enforcer into suspicious/investigate state (amber)
+function stealthAlertInvestigate(e, pos, reason) {
+  if (!e || e.dead || e.held || e.pinned || e.asleep || e.boss || !e.body) return false;
+  if (e.faction !== 'combine') return false;
+  if (e.aiState === 'chase' || e.aiState === 'attack' || e.aiState === 'routed' ||
+      e.aiState === 'tk' || e.aiState === 'recover') return false;
+  if (!pos || !Number.isFinite(pos.x + pos.z)) return false;
+
+  const cfg = _stealthCfg();
+  const py = Number.isFinite(pos.y) ? pos.y : (typeof heightAt === 'function' ? heightAt(pos.x, pos.z) : 0);
+  e.investigatePos = { x: pos.x, y: py, z: pos.z };
+  e.investigateT = cfg.investigateWalkMax;
+  e.investigateScanT = cfg.investigateScanTime;
+  e.investigateScanning = false;
+  e.investigateBlockedT = 0;
+  const wasInvestigating = e.aiState === 'investigate';
+  e.investigateReason = reason || 'tk_object';
+  e.aiState = 'investigate';
+  if (!wasInvestigating && typeof audioStealthCue === 'function') {
+    audioStealthCue('suspicious');
+  }
+
+  // Snap attention yaw toward the disturbance immediately
+  const dx = pos.x - e.body.position.x;
+  const dz = pos.z - e.body.position.z;
+  if (dx * dx + dz * dz > 0.04) e.facingYaw = Math.atan2(dx, dz);
+  return true;
+}
+
+// Emit a sound distraction from a TK-thrown/dropped prop impact.
+// Alerts unalerted Combine enforcers within mass/speed-scaled radius even through walls.
+function stealthEmitNoise(x, y, z, impactSpeed, mass, opts) {
+  if (!Number.isFinite(x + y + z) || !Number.isFinite(impactSpeed)) return { radius: 0, alerted: 0 };
+  const cfg = _stealthCfg();
+  if (impactSpeed < cfg.noiseMinSpeed) return { radius: 0, alerted: 0 };
+
+  const body = opts && opts.body;
+  if (body) {
+    const prevT = _noiseBodyCooldown.get(body);
+    if (prevT !== undefined && (_simT - prevT) < cfg.noiseCooldownPerBody) {
+      return { radius: 0, alerted: 0 };
+    }
+    _noiseBodyCooldown.set(body, _simT);
+  }
+
+  const m = Math.max(0.1, Number.isFinite(mass) ? mass : (body && body.mass) || 1.0);
+  const spdFrac = Math.max(0, Math.min(1, (impactSpeed - cfg.noiseMinSpeed) / 14.0));
+  let radius;
+  if (m <= cfg.noiseSmallMassMax) {
+    radius = cfg.noiseSmallRadiusMin + (cfg.noiseSmallRadiusMax - cfg.noiseSmallRadiusMin) * spdFrac;
+  } else if (m <= cfg.noiseMedMassMax) {
+    radius = cfg.noiseMedRadiusMin + (cfg.noiseMedRadiusMax - cfg.noiseMedRadiusMin) * spdFrac;
+  } else {
+    radius = cfg.noiseHeavyRadiusMin + (cfg.noiseHeavyRadiusMax - cfg.noiseHeavyRadiusMin) * spdFrac;
+  }
+  if (opts && Number.isFinite(opts.radiusOverride)) radius = opts.radiusOverride;
+
+  STEALTH_STATE.lastNoiseT = _simT;
+  STEALTH_STATE.lastNoiseR = radius;
+  STEALTH_STATE.lastNoisePos = { x, y, z };
+
+  // Subtle visual feedback cues: brief ground ring + amber radar blip
+  if (typeof fxSoundRing === 'function') fxSoundRing(x, y, z, radius);
+  addRadarBlip(x, z, 3.6, '#ffbe44');
+
+  // Gather unalerted Combine guards inside sound radius (ignores LOS — sound passes walls/cover)
+  let alerted = 0;
+  if (typeof enemies !== 'undefined' && Array.isArray(enemies) && wantedLevel() === 0) {
+    const cands = [];
+    const r2 = radius * radius;
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (!e || e.dead || e.held || e.pinned || e.asleep || e.boss || !e.body) continue;
+      if (e.faction !== 'combine') continue;
+      if (e.aiState !== 'patrol' && e.aiState !== 'investigate') continue;
+      const ep = e.body.position;
+      const dx = ep.x - x, dz = ep.z - z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 <= r2) cands.push({ e, d2 });
+    }
+    cands.sort((a, b) => a.d2 - b.d2);
+    const maxN = cfg.noiseAlertMaxGuards || 4;
+    const spot = { x, y, z };
+    for (let i = 0; i < cands.length && alerted < maxN; i++) {
+      if (stealthAlertInvestigate(cands[i].e, spot, 'sound')) alerted++;
+    }
+    if (alerted > 0) {
+      stealthCountSuspicious();
+      if (typeof awardTkBonusXp === 'function') {
+        awardTkBonusXp('DISTRACTION', undefined, 'sound lure');
+      }
+    }
+  }
+  return { radius, alerted };
+}
+
 function unitCanSeePlayer(ox, oy, oz, yaw, maxRange, halfFovRad) {
   if (typeof player === 'undefined' || !player || player.dead || !player.pos) return false;
   const pp = player.pos;
-  const pConceal = typeof natureConceal === 'function' ? natureConceal(pp.x, pp.z) : 0;
-  const effRange = (maxRange || 34) * (1 - 0.5 * pConceal);
-  return unitCanSeePoint(ox, oy, oz, yaw, pp.x, pp.y + 1.25, pp.z, effRange, halfFovRad);
+  // Refresh visibility lazily if stale (>0.12s) so sight checks always reflect current stance/light
+  if (_simT - _stealthVisT > 0.12 || _stealthVisT < 0) {
+    _stealthVisT = _simT;
+    stealthComputeVisibility(pp.x, pp.y, pp.z);
+  }
+  const effRange = (maxRange || 34) * stealthDetectRangeMult();
+  // Lower target point when crouched so low barriers/cover genuinely break LOS
+  const targetY = pp.y + (player.crouched ? 0.92 : 1.25);
+  return unitCanSeePoint(ox, oy, oz, yaw, pp.x, targetY, pp.z, effRange, halfFovRad);
 }
 
 // Called whenever the player uses ANY telekinesis ability
 // ('grab' | 'push' | 'throw' | 'heavy_grab' | 'heavy_throw').
-// Only triggers/escalates wanted level if a living troop, enforcer vehicle,
-// or sentry has an unobstructed sight-cone view of the player or the TK target.
-function wantedWitnessTelekinesis(kind, targetPos) {
+// Dual Line-of-Sight rule (Stealth Pass 1):
+//   • Confirmed TK alert (full wanted/pursuit) ONLY if an observer has LOS to BOTH
+//     the player AND the manipulated object (or to the player directly when no distinct
+//     target point is supplied).
+//   • If an enforcer sees ONLY the TK-moved/launched object (player is occluded/unseen),
+//     they enter suspicious 'investigate' (amber) toward the object without raising
+//     the red wanted level.
+function wantedWitnessTelekinesis(kind, targetPos, body) {
   if (typeof player === 'undefined' || !player || player.dead || !player.pos) {
-    return { witnessed: false, witnessKind: null };
+    return { witnessed: false, witnessKind: null, suspicious: 0 };
   }
   const pp = player.pos;
   const hasTgt = !!(targetPos && Number.isFinite(targetPos.x + targetPos.y + targetPos.z));
+  if (hasTgt || body) {
+    stealthTrackTkObject(body || null, kind, hasTgt ? targetPos : null);
+  }
   const troopRange = (WANTED && WANTED.troopSightRange) || 34;
   const troopFov = (WANTED && WANTED.troopSightHalfFov) || 1.08;
   const vehRange = (WANTED && WANTED.vehicleSightRange) || 44;
@@ -466,6 +780,7 @@ function wantedWitnessTelekinesis(kind, targetPos) {
 
   let witnessKind = null;
   let witnessPos = null;
+  let suspiciousCount = 0;
 
   // 1. Living ground troops (Combine & patrol units)
   if (typeof enemies !== 'undefined' && Array.isArray(enemies)) {
@@ -475,13 +790,20 @@ function wantedWitnessTelekinesis(kind, targetPos) {
       const ep = e.body.position;
       const ey = ep.y + 0.55;
       const yaw = Number.isFinite(e.facingYaw) ? e.facingYaw : (e.mesh ? e.mesh.rotation.y : 0);
-      if (unitCanSeePlayer(ep.x, ey, ep.z, yaw, troopRange, troopFov) ||
-          (hasTgt && unitCanSeePoint(ep.x, ey, ep.z, yaw, targetPos.x, targetPos.y + 0.4, targetPos.z, troopRange, troopFov))) {
+      const seesPlayer = unitCanSeePlayer(ep.x, ey, ep.z, yaw, troopRange, troopFov);
+      const seesObj = hasTgt
+        ? unitCanSeePoint(ep.x, ey, ep.z, yaw, targetPos.x, targetPos.y + 0.4, targetPos.z, troopRange, troopFov)
+        : false;
+
+      if ((hasTgt && seesPlayer && seesObj) || (!hasTgt && seesPlayer)) {
         witnessKind = 'troop';
         witnessPos = pp;
         e.provoked = true;
         e.provokedT = _simT;
         break;
+      } else if (hasTgt && seesObj && !seesPlayer) {
+        // Saw ONLY the floating/thrown object — suspicious investigate (amber), no red wanted spike
+        if (stealthAlertInvestigate(e, targetPos, 'tk_object')) suspiciousCount++;
       }
     }
   }
@@ -494,8 +816,11 @@ function wantedWitnessTelekinesis(kind, targetPos) {
       const cp = c.body.position;
       const cy = cp.y + 0.95;
       const yaw = Number.isFinite(c.yaw) ? c.yaw : 0;
-      if (unitCanSeePlayer(cp.x, cy, cp.z, yaw, vehRange, vehFov) ||
-          (hasTgt && unitCanSeePoint(cp.x, cy, cp.z, yaw, targetPos.x, targetPos.y + 0.4, targetPos.z, vehRange, vehFov))) {
+      const seesPlayer = unitCanSeePlayer(cp.x, cy, cp.z, yaw, vehRange, vehFov);
+      const seesObj = hasTgt
+        ? unitCanSeePoint(cp.x, cy, cp.z, yaw, targetPos.x, targetPos.y + 0.4, targetPos.z, vehRange, vehFov)
+        : false;
+      if ((hasTgt && seesPlayer && seesObj) || (!hasTgt && seesPlayer)) {
         witnessKind = 'vehicle';
         witnessPos = pp;
         break;
@@ -505,13 +830,13 @@ function wantedWitnessTelekinesis(kind, targetPos) {
 
   // 3. Surveillance sentry drones
   if (!witnessKind && typeof sentries !== 'undefined' && Array.isArray(sentries)) {
-    const pConceal = typeof natureConceal === 'function' ? natureConceal(pp.x, pp.z) : 0;
-    const pVis = 1 - 0.55 * pConceal;
+    const pVis = stealthDetectRangeMult();
     for (let i = 0; i < sentries.length; i++) {
       const s = sentries[i];
       if (!s || s.held || !s.body) continue;
-      if (sentryCanSee(s, pp.x, pp.y + 1.25, pp.z, pVis) ||
-          (hasTgt && sentryCanSee(s, targetPos.x, targetPos.y + 0.4, targetPos.z, 1))) {
+      const seesPlayer = sentryCanSee(s, pp.x, pp.y + (player.crouched ? 0.92 : 1.25), pp.z, pVis);
+      const seesObj = hasTgt ? sentryCanSee(s, targetPos.x, targetPos.y + 0.4, targetPos.z, 1) : false;
+      if ((hasTgt && seesPlayer && seesObj) || (!hasTgt && seesPlayer)) {
         witnessKind = 'sentry';
         witnessPos = pp;
         break;
@@ -519,13 +844,22 @@ function wantedWitnessTelekinesis(kind, targetPos) {
     }
   }
 
-  if (!witnessKind) return { witnessed: false, witnessKind: null };
+  if (!witnessKind) {
+    if (suspiciousCount > 0 && hasTgt) {
+      addRadarBlip(targetPos.x, targetPos.z, 4.0, '#ffbe44');
+      stealthCountSuspicious();
+      if (wantedLevel() === 0 && typeof awardTkBonusXp === 'function') {
+        awardTkBonusXp('DISTRACTION', undefined, 'unseen tk lure');
+      }
+    }
+    return { witnessed: false, witnessKind: null, suspicious: suspiciousCount };
+  }
 
   // Avoid double-counting the exact same ability frame while letting distinct TK verbs escalate
   const kName = String(kind || 'grab');
   if (_simT - _lastTkWitnessT < 0.35 && _lastTkWitnessKind === kName && wantedLevel() > 0) {
     wantedOnSighting(witnessPos || pp);
-    return { witnessed: true, witnessKind };
+    return { witnessed: true, witnessKind, suspicious: 0 };
   }
   _lastTkWitnessT = _simT;
   _lastTkWitnessKind = kName;
@@ -535,7 +869,122 @@ function wantedWitnessTelekinesis(kind, targetPos) {
     ? ((WANTED && WANTED.heavyTkWitnessHeat) || 40)
     : ((WANTED && WANTED.tkWitnessHeat) || 26);
   wantedReportCrime(heatAdd, 'tk_' + kName, witnessPos || pp);
-  return { witnessed: true, witnessKind };
+  return { witnessed: true, witnessKind, suspicious: 0 };
+}
+
+// Throttled (~4.5 Hz) live stealth perception pass:
+//  1. Evaluates dual-LOS against actively held or recently launched TK objects so
+//     guards walking into view of a floating/flying object react cleanly.
+//  2. Lets investigating (amber) guards escalate if they spot an exposed player at
+//     close range or actively using TK.
+function _updateStealthPerception() {
+  if (typeof player === 'undefined' || !player || player.dead || !player.pos) return;
+  const cfg = _stealthCfg();
+  const pp = player.pos;
+
+  // Prune expired tracked TK objects and sync live body positions
+  for (let i = _tkTrackedObjs.length - 1; i >= 0; i--) {
+    const rec = _tkTrackedObjs[i];
+    if (_simT - rec.t > cfg.tkActiveWindow) {
+      _tkTrackedObjs.splice(i, 1);
+      continue;
+    }
+    if (rec.body && rec.body.position && Number.isFinite(rec.body.position.x)) {
+      rec.x = rec.body.position.x;
+      rec.y = rec.body.position.y;
+      rec.z = rec.body.position.z;
+    }
+  }
+
+  const heldObj = (typeof tk !== 'undefined' && tk && tk.held && tk.held.body && tk.held.body.position)
+    ? tk.held : null;
+  if (heldObj) {
+    stealthTrackTkObject(heldObj.body, heldObj.heavyPull ? 'heavy_grab' : 'grab', heldObj.body.position, heldObj.mass);
+  }
+
+  if (wantedLevel() > 0 || typeof enemies === 'undefined' || !Array.isArray(enemies)) {
+    stealthCountSuspicious();
+    return;
+  }
+
+  const troopRange = (WANTED && WANTED.troopSightRange) || 34;
+  const troopFov = (WANTED && WANTED.troopSightHalfFov) || 1.08;
+  const visScale = stealthDetectRangeMult();
+  const closeSpotR = cfg.investigateSpotCloseRange * visScale;
+
+  let suspCount = 0;
+  for (let i = 0; i < enemies.length; i++) {
+    const e = enemies[i];
+    if (!e || e.dead || e.asleep || e.held || e.pinned || e.boss || !e.body) continue;
+    if (e.faction !== 'combine') continue;
+    if (e.aiState === 'investigate') suspCount++;
+
+    const ep = e.body.position;
+    const dxP = pp.x - ep.x, dzP = pp.z - ep.z;
+    const dPlayer = Math.hypot(dxP, dzP);
+    // Cheap far-cull: skip guards too far from both player and tracked objects
+    if (dPlayer > troopRange + 28 && _tkTrackedObjs.length === 0) continue;
+
+    const ey = ep.y + 0.55;
+    const yaw = Number.isFinite(e.facingYaw) ? e.facingYaw : (e.mesh ? e.mesh.rotation.y : 0);
+
+    // 1. Live dual-LOS check against actively held or recently flying TK objects
+    if (_tkTrackedObjs.length > 0 && (e.aiState === 'patrol' || e.aiState === 'investigate')) {
+      let seesPlayerCached = null;
+      for (let j = 0; j < _tkTrackedObjs.length; j++) {
+        const obj = _tkTrackedObjs[j];
+        const odx = obj.x - ep.x, odz = obj.z - ep.z;
+        if (odx * odx + odz * odz > troopRange * troopRange) continue;
+        // Skip stationary objects that have already come to rest unless currently held
+        const isHeld = !!(heldObj && heldObj.body === obj.body);
+        if (!isHeld && obj.body && obj.body.velocity) {
+          const v2 = obj.body.velocity.x * obj.body.velocity.x +
+                     obj.body.velocity.y * obj.body.velocity.y +
+                     obj.body.velocity.z * obj.body.velocity.z;
+          if (v2 < 1.2 && (_simT - obj.t) > 0.65) continue;
+        }
+        if (!unitCanSeePoint(ep.x, ey, ep.z, yaw, obj.x, obj.y + 0.35, obj.z, troopRange, troopFov)) continue;
+        if (seesPlayerCached === null) {
+          seesPlayerCached = unitCanSeePlayer(ep.x, ey, ep.z, yaw, troopRange, troopFov);
+        }
+        if (seesPlayerCached) {
+          // Confirmed dual-LOS: guard sees BOTH player and active TK object!
+          e.provoked = true;
+          e.provokedT = _simT;
+          wantedReportCrime((WANTED && WANTED.tkWitnessHeat) || 26, 'tk_dual_los', pp);
+          return;
+        } else {
+          // Sees ONLY the TK-moved object -> suspicious investigate toward its spot
+          if (e.aiState !== 'investigate') {
+            if (stealthAlertInvestigate(e, obj, 'tk_object')) suspCount++;
+            addRadarBlip(obj.x, obj.z, 3.6, '#ffbe44');
+          } else if (e.investigatePos) {
+            e.investigatePos.x = obj.x;
+            e.investigatePos.y = obj.y;
+            e.investigatePos.z = obj.z;
+            e.investigateT = Math.max(e.investigateT || 0, cfg.investigateWalkMax * 0.6);
+          }
+        }
+      }
+    }
+
+    // 2. Investigating (suspicious) guard spotting an exposed player directly
+    if (e.aiState === 'investigate' && dPlayer <= troopRange * visScale) {
+      if (unitCanSeePlayer(ep.x, ey, ep.z, yaw, troopRange, troopFov)) {
+        const nearDisturbance = e.investigatePos
+          ? (Math.hypot(pp.x - e.investigatePos.x, pp.z - e.investigatePos.z) <= cfg.investigateObjNearPlayer)
+          : false;
+        const exposed = dPlayer <= closeSpotR || (nearDisturbance && STEALTH_STATE.visibility >= cfg.hiddenThreshold) || !!heldObj;
+        if (exposed) {
+          e.provoked = true;
+          e.provokedT = _simT;
+          wantedReportCrime((WANTED && WANTED.tkWitnessHeat) || 26, 'spotted_investigating', pp);
+          return;
+        }
+      }
+    }
+  }
+  STEALTH_STATE.suspiciousCount = suspCount;
 }
 
 function sentryCanSee(s, tx, ty, tz, rangeMul) {
@@ -606,6 +1055,19 @@ function updateSentries(dt, time) {
   _simT += stepDt;
   _now = _simT;
 
+  // ---- Stealth Pass 1: throttled visibility meter & live dual-LOS perception ----
+  if (typeof player !== 'undefined' && player && !player.dead && player.pos) {
+    if (_simT - _stealthVisT >= 0.10 || _stealthVisT < 0) {
+      _stealthVisT = _simT;
+      stealthComputeVisibility(player.pos.x, player.pos.y, player.pos.z);
+    }
+    const pollInt = _stealthCfg().witnessPollInterval || 0.22;
+    if (_simT - _stealthPollT >= pollInt || _stealthPollT < 0) {
+      _stealthPollT = _simT;
+      _updateStealthPerception();
+    }
+  }
+
   // ---- unified GTA-style wanted state machine: peaceful -> pursuit -> searching -> peaceful ----
   const wl = wantedLevel();
   if (wl > 0 && typeof player !== 'undefined' && player && !player.dead && player.pos) {
@@ -640,6 +1102,7 @@ function updateSentries(dt, time) {
             }
           }
           if (typeof occupationResetAlert === 'function') occupationResetAlert();
+          if (typeof tkEncounterResolve === 'function') tkEncounterResolve('evaded');
           if (typeof uiToast === 'function') uiToast('WANTED CLEARED', 'Combine units returning to patrol');
         }
       }
@@ -825,12 +1288,18 @@ function sentryStandDown() {
   _heat = 0; _lastCrimeT = -99; _responseCd = 0; _spottedUntil = -99;
   _wantedState = 'peaceful'; _lastSightT = -99; _searchTimer = 0;
   _lastKnownPos = null; _prevWantedLv = 0; _lastTkWitnessT = -99; _lastTkWitnessKind = '';
+  _tkTrackedObjs.length = 0;
+  STEALTH_STATE.suspiciousCount = 0;
   for (const s of sentries) { s.reported = false; s.state = 'patrol'; s.target = null; s.trackT = 0; s.loseT = 0; }
   if (typeof enemies !== 'undefined' && Array.isArray(enemies)) {
     for (const e of enemies) {
       if (!e || e.dead) continue;
       e.provoked = false;
-      if (e.aiState === 'search' || e.aiState === 'chase' || e.aiState === 'attack') e.aiState = 'patrol';
+      e.investigatePos = null;
+      e.investigateT = 0;
+      e.investigateScanT = 0;
+      e.investigateScanning = false;
+      if (e.aiState === 'search' || e.aiState === 'chase' || e.aiState === 'attack' || e.aiState === 'investigate') e.aiState = 'patrol';
     }
   }
 }

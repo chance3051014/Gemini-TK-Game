@@ -262,9 +262,406 @@ function addLamp(parent, x, y, z, opts = {}) {
   return virtual;
 }
 
+const LIGHTING_STATE = {
+  dayF: 0.85,
+  nightF: 0.15,
+  over: 0,
+  rainF: 0,
+};
+let _stealthFixtureLights = null;
+let _stealthFixtureScanCount = 0;
+const _stealthFixtureMat = new THREE.Matrix4();
+const _stealthFixturePos = new THREE.Vector3();
+const _stealthLightOut = {
+  ambient: 0.72,
+  lampBoost: 0,
+  dayF: 0.85,
+  nightF: 0.15,
+  over: 0,
+  rainF: 0,
+};
+
+const _brokenLampHideMat = new THREE.Matrix4().makeScale(0, 0, 0);
+const _bulbLocalVec = new THREE.Vector3();
+
+function _restoreBrokenFixtureVisuals() {
+  if (!_stealthFixtureLights) return;
+  for (let i = 0; i < _stealthFixtureLights.length; i++) {
+    const f = _stealthFixtureLights[i];
+    if (!f || !f.broken) continue;
+    f.broken = false;
+    if (f.instMesh && f.origMatrix && f.instIndex >= 0) {
+      f.instMesh.setMatrixAt(f.instIndex, f.origMatrix);
+      f.instMesh.instanceMatrix.needsUpdate = true;
+    }
+    if (f.lensMeshes) {
+      for (let j = 0; j < f.lensMeshes.length; j++) {
+        if (f.lensMeshes[j]) f.lensMeshes[j].visible = true;
+      }
+    }
+  }
+}
+
 function clearLamps() {
   for (let i = LAMPS.length - 1; i >= 0; i--)
     if (!LAMPS[i].persistent) LAMPS.splice(i, 1);
+  _restoreBrokenFixtureVisuals();
+  _stealthFixtureLights = null;
+  _stealthFixtureScanCount = 0;
+}
+
+// Lazily gather world coordinates & emissive head references of static streetlamp poles
+// & harsh floodlights already placed in the scene (read-only until shattered).
+function _ensureStealthFixtureLights() {
+  if (_stealthFixtureLights && _stealthFixtureScanCount >= 2) return _stealthFixtureLights;
+  if (typeof scene === 'undefined' || !scene || typeof scene.traverse !== 'function') return [];
+  let mpLuminaireIM = null;
+  let townLensIM = null;
+  const mpPoleMeshes = [];
+  const townPoleMeshes = [];
+  const floodPoles = [];
+  scene.traverse((obj) => {
+    if (!obj || !obj.name) return;
+    if (obj.name === 'EXT_MP_LAMP_LUMINAIRES' && obj.isInstancedMesh) mpLuminaireIM = obj;
+    else if (obj.name === 'TOWN_STREET_LAMP_LENSES' && obj.isInstancedMesh) townLensIM = obj;
+    else if (obj.name === 'EXT_MP_LAMP_POLES' && obj.isInstancedMesh && obj.count > 0) mpPoleMeshes.push(obj);
+    else if (obj.name === 'TOWN_STREET_LAMP_POLES' && obj.isInstancedMesh && obj.count > 0) townPoleMeshes.push(obj);
+    else if (obj.name === 'THRESHOLD_FLOODLIGHT_POLE') floodPoles.push(obj);
+  });
+
+  const list = [];
+  let nextId = 1;
+
+  for (let m = 0; m < mpPoleMeshes.length; m++) {
+    const obj = mpPoleMeshes[m];
+    const rad = 15.0;
+    const hasLum = !!(mpLuminaireIM && mpLuminaireIM.count === obj.count);
+    for (let i = 0; i < obj.count; i++) {
+      let origMatrix = null;
+      if (hasLum) {
+        mpLuminaireIM.getMatrixAt(i, _stealthFixtureMat);
+        origMatrix = _stealthFixtureMat.clone();
+        _stealthFixturePos.setFromMatrixPosition(_stealthFixtureMat);
+        if (mpLuminaireIM.parent) _stealthFixturePos.applyMatrix4(mpLuminaireIM.matrixWorld);
+      } else {
+        obj.getMatrixAt(i, _stealthFixtureMat);
+        _stealthFixturePos.setFromMatrixPosition(_stealthFixtureMat);
+        if (obj.parent) _stealthFixturePos.applyMatrix4(obj.matrixWorld);
+        _stealthFixturePos.y += 4.8;
+      }
+      list.push({
+        id: nextId++,
+        kind: 'mp_lamp',
+        x: _stealthFixturePos.x,
+        y: _stealthFixturePos.y,
+        z: _stealthFixturePos.z,
+        pos: _stealthFixturePos.clone(),
+        r: rad,
+        r2: rad * rad,
+        hitR: 0.90,
+        dims: [0.75, 0.50, 0.75],
+        flood: false,
+        broken: false,
+        instMesh: hasLum ? mpLuminaireIM : null,
+        instIndex: hasLum ? i : -1,
+        origMatrix,
+        lensMeshes: null,
+      });
+    }
+  }
+
+  for (let m = 0; m < townPoleMeshes.length; m++) {
+    const obj = townPoleMeshes[m];
+    const rad = 13.5;
+    const hasLens = !!(townLensIM && townLensIM.count === obj.count);
+    for (let i = 0; i < obj.count; i++) {
+      let origMatrix = null;
+      if (hasLens) {
+        townLensIM.getMatrixAt(i, _stealthFixtureMat);
+        origMatrix = _stealthFixtureMat.clone();
+        // Town lamp lens geometry is offset to local (0, 5.18, 1.24)
+        _bulbLocalVec.set(0, 5.18, 1.24).applyMatrix4(_stealthFixtureMat);
+        if (townLensIM.parent) _bulbLocalVec.applyMatrix4(townLensIM.matrixWorld);
+        _stealthFixturePos.copy(_bulbLocalVec);
+      } else {
+        obj.getMatrixAt(i, _stealthFixtureMat);
+        _stealthFixturePos.setFromMatrixPosition(_stealthFixtureMat);
+        if (obj.parent) _stealthFixturePos.applyMatrix4(obj.matrixWorld);
+        _stealthFixturePos.y += 5.18;
+      }
+      list.push({
+        id: nextId++,
+        kind: 'town_lamp',
+        x: _stealthFixturePos.x,
+        y: _stealthFixturePos.y,
+        z: _stealthFixturePos.z,
+        pos: _stealthFixturePos.clone(),
+        r: rad,
+        r2: rad * rad,
+        hitR: 0.88,
+        dims: [0.68, 0.48, 0.68],
+        flood: false,
+        broken: false,
+        instMesh: hasLens ? townLensIM : null,
+        instIndex: hasLens ? i : -1,
+        origMatrix,
+        lensMeshes: null,
+      });
+    }
+  }
+
+  for (let m = 0; m < floodPoles.length; m++) {
+    const obj = floodPoles[m];
+    if (typeof obj.updateMatrixWorld === 'function') obj.updateMatrixWorld(true);
+    const lensMeshes = [];
+    let lx = 0, ly = 0, lz = 0;
+    if (typeof obj.traverse === 'function') {
+      obj.traverse((ch) => {
+        if (!ch || !ch.isMesh) return;
+        const mat = ch.material;
+        const isLens = (mat && mat.emissive && (mat.emissiveIntensity > 0.2 || mat.emissive.getHex() !== 0)) ||
+          (ch.geometry && ch.geometry.type === 'PlaneGeometry');
+        if (isLens) {
+          lensMeshes.push(ch);
+          ch.getWorldPosition(_bulbLocalVec);
+          lx += _bulbLocalVec.x; ly += _bulbLocalVec.y; lz += _bulbLocalVec.z;
+        }
+      });
+    }
+    if (lensMeshes.length > 0) {
+      _stealthFixturePos.set(lx / lensMeshes.length, ly / lensMeshes.length, lz / lensMeshes.length);
+    } else {
+      obj.getWorldPosition(_stealthFixturePos);
+      _stealthFixturePos.y += 6.4;
+    }
+    const rad = 18.0;
+    list.push({
+      id: nextId++,
+      kind: 'floodlight',
+      x: _stealthFixturePos.x,
+      y: _stealthFixturePos.y,
+      z: _stealthFixturePos.z,
+      pos: _stealthFixturePos.clone(),
+      r: rad,
+      r2: rad * rad,
+      hitR: 1.25,
+      dims: [1.15, 0.65, 1.15],
+      flood: true,
+      broken: false,
+      instMesh: null,
+      instIndex: -1,
+      origMatrix: null,
+      lensMeshes,
+    });
+  }
+
+  _stealthFixtureLights = list;
+  // Once scene fixtures are populated, lock cache until clearLamps() / resetWorld()
+  if (list.length > 0) _stealthFixtureScanCount = 2;
+  else _stealthFixtureScanCount++;
+  return list;
+}
+
+// Shatter / disable a streetlamp or floodlight bulb head (static scene fixture OR dynamic tkLamp).
+// Immediately turns off its emissive head, excludes it from getLightingStealthInfo(),
+// spawns spark/glass burst, and emits a small stealth distraction noise pulse.
+function shatterLampBulb(target, opts) {
+  if (!target || target.broken) return false;
+  target.broken = true;
+  let bx = target.x, by = target.y, bz = target.z;
+
+  if (target.light) {
+    // Dynamic tkLamp entry (js/settlement.js)
+    target.light.visible = false;
+    target.light.intensity = 0;
+    if (target.emberMat) target.emberMat.emissiveIntensity = 0.0;
+    if (target.body && target.body.position) {
+      bx = target.body.position.x;
+      by = target.body.position.y + 1.5;
+      bz = target.body.position.z;
+    }
+  } else {
+    // Static streetlamp / floodlight fixture entry
+    if (target.instMesh && target.instIndex >= 0) {
+      target.instMesh.setMatrixAt(target.instIndex, _brokenLampHideMat);
+      if (typeof markInstanceRange === 'function') markInstanceRange(target.instMesh, target.instIndex);
+      else target.instMesh.instanceMatrix.needsUpdate = true;
+    }
+    if (target.lensMeshes) {
+      for (let i = 0; i < target.lensMeshes.length; i++) {
+        if (target.lensMeshes[i]) target.lensMeshes[i].visible = false;
+      }
+    }
+  }
+
+  if (Number.isFinite(bx + by + bz)) {
+    if (typeof fxSparks === 'function') fxSparks(bx, by, bz, target.flood ? 10 : 7);
+    if (typeof fxDebris === 'function') fxDebris(bx, by, bz, 0xbfe6ff);
+    if (typeof audioBreak === 'function') audioBreak();
+    if ((!opts || opts.emitNoise !== false) && typeof stealthEmitNoise === 'function') {
+      stealthEmitNoise(bx, by, bz, 6.2, 0.25, {
+        body: target,
+        radiusOverride: target.flood ? 15.0 : 12.5,
+      });
+    }
+  }
+  if (typeof awardTkXp === 'function') awardTkXp(2.5);
+  if (typeof uiHitMarker === 'function') uiHitMarker();
+  return true;
+}
+
+// Fast sphere raycast against all unbroken streetlamp / floodlight bulb heads (<0.01 ms)
+function lampBulbRaycast(origin, dir, maxDist) {
+  if (!origin || !dir || !Number.isFinite(origin.x + origin.y + origin.z + dir.x + dir.y + dir.z + maxDist) || maxDist <= 0) {
+    return null;
+  }
+  const fixtures = _ensureStealthFixtureLights();
+  if (!fixtures || !fixtures.length) return null;
+  let best = null;
+  let bestDist = maxDist;
+  for (let i = 0; i < fixtures.length; i++) {
+    const f = fixtures[i];
+    if (!f || f.broken) continue;
+    const tx = f.x - origin.x, ty = f.y - origin.y, tz = f.z - origin.z;
+    const proj = tx * dir.x + ty * dir.y + tz * dir.z;
+    const hr = f.hitR || 0.90;
+    if (proj + hr < 0 || proj - hr > bestDist) continue;
+    const rx = origin.x + dir.x * proj - f.x;
+    const ry = origin.y + dir.y * proj - f.y;
+    const rz = origin.z + dir.z * proj - f.z;
+    const perp2 = rx * rx + ry * ry + rz * rz;
+    if (perp2 > hr * hr) continue;
+    const d = Math.max(0.1, proj - Math.sqrt(Math.max(0, hr * hr - perp2)));
+    if (d <= bestDist) {
+      bestDist = d;
+      best = f;
+    }
+  }
+  if (!best) return null;
+  const pt = new THREE.Vector3(
+    origin.x + dir.x * bestDist,
+    origin.y + dir.y * bestDist,
+    origin.z + dir.z * bestDist
+  );
+  // Nudge LOS check point slightly toward camera so the lamp's own pole collider never blocks sight
+  const losDist = Math.max(0.05, bestDist - 0.65);
+  const losPoint = new THREE.Vector3(
+    origin.x + dir.x * losDist,
+    origin.y + dir.y * losDist,
+    origin.z + dir.z * losDist
+  );
+  return {
+    kind: 'lamp_bulb',
+    rec: best,
+    drone: null,
+    prop: null,
+    body: null,
+    dist: bestDist,
+    point: pt,
+    losPoint,
+  };
+}
+
+// Fast proximity check for thrown props / micro-props flying through streetlamp or floodlight heads
+function checkPropHitLampBulbs(px, py, pz, radius, speed) {
+  if (!Number.isFinite(px + py + pz) || speed < 2.8) return false;
+  const pr = Math.max(0.25, radius || 0.35);
+  let hitAny = false;
+  const fixtures = _ensureStealthFixtureLights();
+  for (let i = 0; i < fixtures.length; i++) {
+    const f = fixtures[i];
+    if (!f || f.broken) continue;
+    const dy = py - f.y;
+    const rr = (f.hitR || 0.90) + pr;
+    if (Math.abs(dy) > rr) continue;
+    const dx = px - f.x, dz = pz - f.z;
+    if (dx * dx + dy * dy + dz * dz <= rr * rr) {
+      if (shatterLampBulb(f, { emitNoise: true })) hitAny = true;
+    }
+  }
+  if (typeof tkLamps !== 'undefined' && Array.isArray(tkLamps)) {
+    for (let i = 0; i < tkLamps.length; i++) {
+      const l = tkLamps[i];
+      if (!l || l.broken || !l.body || !l.light || !l.light.visible) continue;
+      const lp = l.body.position;
+      const headY = lp.y + 1.5;
+      const rr = 0.85 + pr;
+      const dx = px - lp.x, dy = py - headY, dz = pz - lp.z;
+      if (dx * dx + dy * dy + dz * dz <= rr * rr) {
+        if (shatterLampBulb(l, { emitNoise: true })) hitAny = true;
+      }
+    }
+  }
+  return hitAny;
+}
+
+// Lightweight scalar light exposure query for stealth visibility (0 allocs, <0.01 ms).
+function getLightingStealthInfo(px, py, pz) {
+  const cfg = (typeof STEALTH !== 'undefined') ? STEALTH : null;
+  const dayBase = cfg ? cfg.ambientDayBase : 0.72;
+  const nightBase = cfg ? cfg.ambientNightBase : 0.22;
+  const lampMax = cfg ? cfg.lampPoolMaxBoost : 0.58;
+  const floodMax = cfg ? cfg.floodlightBoost : 0.72;
+
+  const dayF = LIGHTING_STATE.dayF;
+  const nightF = LIGHTING_STATE.nightF;
+  const over = LIGHTING_STATE.over;
+  const rainF = LIGHTING_STATE.rainF;
+
+  // Ambient daylight factor dimmed gently by overcast/rain
+  const skyDim = 1 - over * 0.16 - rainF * 0.14;
+  const ambient = (nightBase + (dayBase - nightBase) * dayF) * skyDim;
+
+  // Lamp & floodlight pool boost — scan active virtual LAMPS + cached scene fixtures
+  let lampBoost = 0;
+  for (let i = 0; i < LAMPS.length; i++) {
+    const e = LAMPS[i];
+    const v = e.light;
+    if (!v || v.visible === false || v.intensity <= 0.08) continue;
+    const p = v.parent;
+    if (p && p !== scene && !p.parent) continue;
+    let wx, wy, wz;
+    if (!p || p === scene) {
+      wx = v.lx; wy = v.ly; wz = v.lz;
+    } else {
+      _lampPos.set(v.lx, v.ly, v.lz).applyMatrix4(p.matrixWorld);
+      wx = _lampPos.x; wy = _lampPos.y; wz = _lampPos.z;
+    }
+    const rad = Math.max(8, (v.distance || 12) * 1.1);
+    const dx = wx - px, dz = wz - pz;
+    const d2 = dx * dx + dz * dz;
+    if (d2 >= rad * rad) continue;
+    const dy = wy - py;
+    if (Math.abs(dy) > rad * 1.15) continue;
+    const falloff = 1 - Math.sqrt(d2) / rad;
+    const strength = Math.min(1, v.intensity / 2.0);
+    const contrib = falloff * falloff * strength * lampMax;
+    if (contrib > lampBoost) lampBoost = contrib;
+  }
+
+  const fixtures = _ensureStealthFixtureLights();
+  // Streetlamps illuminate primarily at dusk/night (always slight glow at dusk);
+  // security floodlights at checkpoints burn bright 24/7.
+  const streetLampOn = Math.max(0.18, nightF * 0.95 + over * 0.22);
+  for (let i = 0; i < fixtures.length; i++) {
+    const f = fixtures[i];
+    if (!f || f.broken) continue;
+    const dx = f.x - px, dz = f.z - pz;
+    const d2 = dx * dx + dz * dz;
+    if (d2 >= f.r2) continue;
+    if (Math.abs(f.y - py) > 14) continue;
+    const falloff = 1 - Math.sqrt(d2) / f.r;
+    const contrib = falloff * falloff * (f.flood ? floodMax : (lampMax * streetLampOn));
+    if (contrib > lampBoost) lampBoost = contrib;
+  }
+
+  _stealthLightOut.ambient = ambient;
+  _stealthLightOut.lampBoost = lampBoost;
+  _stealthLightOut.dayF = dayF;
+  _stealthLightOut.nightF = nightF;
+  _stealthLightOut.over = over;
+  _stealthLightOut.rainF = rainF;
+  return _stealthLightOut;
 }
 
 function updateLighting(dt, time, px, py, pz) {
@@ -275,6 +672,10 @@ function updateLighting(dt, time, px, py, pz) {
   const dayF = Math.min(1, Math.max(0, (el + 0.06) / 0.3));
   const nightF = 1 - dayF;
   const duskF = Math.max(0, 1 - Math.abs(el) * 5) * (el > -0.15 ? 1 : 0);
+  LIGHTING_STATE.dayF = dayF;
+  LIGHTING_STATE.nightF = nightF;
+  LIGHTING_STATE.over = weather.over;
+  LIGHTING_STATE.rainF = weather.rainF;
 
   // ---- weather state machine — picks a mode every ~1-2 min and eases
   // the overcast/rain blends so transitions never pop

@@ -168,6 +168,12 @@ function applyShockwave(w, radius, dt) {
   if (typeof microPropApplyRadialForce === 'function') {
     microPropApplyRadialForce(ox, oy, oz, radius, w.maxR, 'shockwave', 0, w);
   }
+  if (typeof toppleClusterApplyRadialForce === 'function') {
+    toppleClusterApplyRadialForce(ox, oy, oz, radius, w.maxR, 'shockwave', 0, w);
+  }
+  if (typeof fragileFixtureApplyRadialForce === 'function') {
+    fragileFixtureApplyRadialForce(ox, oy, oz, radius, w.maxR, 'shockwave', 0, w);
+  }
 
   // nature — shockwaves can uproot parked trees/rocks/bushes too
   for (const rec of natureRecords) {
@@ -267,11 +273,13 @@ function applyShockwave(w, radius, dt) {
     }
   }
 
-  // building blocks — shockwaves can pop wall panels loose
+  // building blocks — glass breaks from Lv 1; structural masonry unlocks at TK Lv 21+
+  const structOpen = (typeof tkStructuralUnlocked !== 'function') || tkStructuralUnlocked();
   for (const rec of buildingRecords) {
     if (rec.dead) continue;
     for (const block of rec.blocks) {
       if (block.state !== 'static' || w.affected.has(block)) continue;
+      if (!structOpen && block.mat !== 'glass') continue;
       const p = block.body ? block.body.position : block.pos;
       if (!inBand(p.y)) continue;
       const dx = p.x - ox, dz = p.z - oz;
@@ -289,7 +297,7 @@ function applyShockwave(w, radius, dt) {
   if (typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES &&
       STRUCTURAL_ASSEMBLIES.getAssemblies && STRUCTURAL_ASSEMBLIES.getAssemblies().length > 0) {
     STRUCTURAL_ASSEMBLIES.applyRadialForce(ox, oy, oz, radius, w.maxR, 'shockwave', stepDt, w);
-  } else if (typeof VORONOI_FRACTURE !== 'undefined' && VORONOI_FRACTURE && VORONOI_FRACTURE.applyRadialForce) {
+  } else if (structOpen && typeof VORONOI_FRACTURE !== 'undefined' && VORONOI_FRACTURE && VORONOI_FRACTURE.applyRadialForce) {
     VORONOI_FRACTURE.applyRadialForce(ox, oy, oz, radius, w.maxR, 'shockwave', stepDt, w);
   }
 }
@@ -374,6 +382,12 @@ function applyTractor(w, dt) {
   // instanced world-dressing micro-props — activate & drag into gravity well on demand
   if (typeof microPropApplyRadialForce === 'function') {
     microPropApplyRadialForce(w.ox, w.oy, w.oz, w.maxR, w.maxR, 'tractor', dt, w);
+  }
+  if (typeof toppleClusterApplyRadialForce === 'function') {
+    toppleClusterApplyRadialForce(w.ox, w.oy, w.oz, w.maxR, w.maxR, 'tractor', dt, w);
+  }
+  if (typeof fragileFixtureApplyRadialForce === 'function') {
+    fragileFixtureApplyRadialForce(w.ox, w.oy, w.oz, w.maxR, w.maxR, 'tractor', dt, w);
   }
 
   // nature — parked trees/rocks/bushes get plowed loose toward the point

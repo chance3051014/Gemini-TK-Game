@@ -514,12 +514,25 @@ function onPropCollide(rec, e) {
   const rawImpact = contact.getImpactVelocityAlongNormal();
   if (typeof rawImpact !== 'number' || !Number.isFinite(rawImpact)) return;
   const impact = Math.abs(rawImpact);
-  if (impact < 6) return;
-  rec.lastImpact = impact;
   const p = rec.body.position;
   if (typeof p.x !== 'number' || !Number.isFinite(p.x + p.y + p.z)) return;
-  fxImpact(p.x, p.y, p.z, impact);
+  const minNoiseSpd = (typeof STEALTH !== 'undefined' && STEALTH) ? STEALTH.noiseMinSpeed : 2.8;
   const other = contact.bi === rec.body ? contact.bj : contact.bi;
+  if (impact >= 2.0 && rec.body && (!other || !other.__enemy)) {
+    rec.body.__homingHitGeom = true;
+  }
+  if (impact >= minNoiseSpd && rec.body.__tkThrowT &&
+      (performance.now() / 1000 - rec.body.__tkThrowT) < 8.0 &&
+      typeof stealthEmitNoise === 'function') {
+    stealthEmitNoise(p.x, p.y, p.z, impact, rec.mass, { body: rec.body });
+  }
+  if (impact >= 3.8 && typeof audioImpact === 'function') {
+    const pd = typeof distToPlayer === 'function' ? distToPlayer(p.x, p.y, p.z) : 8;
+    audioImpact(impact, rec.mass, pd);
+  }
+  if (impact < 6) return;
+  rec.lastImpact = impact;
+  fxImpact(p.x, p.y, p.z, impact);
   const hitBlock = typeof buildingBlockFromContact === 'function'
     ? buildingBlockFromContact(other, e) : (other && other.__buildingBlock);
   if (hitBlock && typeof hitBuildingBlock === 'function') {
@@ -617,6 +630,10 @@ function updatePropPhysics(dt) {
     const groundH = typeof surfaceHeightAt === 'function' ? surfaceHeightAt(p.x, p.z) : heightAt(p.x, p.z);
 
     const dyn = b.type === CANNON.Body.DYNAMIC;
+    if (dyn && p.y > 2.0 && typeof checkPropHitLampBulbs === 'function') {
+      const v2 = b.velocity.x * b.velocity.x + b.velocity.y * b.velocity.y + b.velocity.z * b.velocity.z;
+      if (v2 > 9) checkPropHitLampBulbs(p.x, p.y, p.z, rec.radius || 0.35, Math.sqrt(v2));
+    }
     // water buoyancy — floating barrels are great TK targets
     if (dyn && groundH < WATER_Y - 0.3 && p.y - rec.support < WATER_Y + 0.4) {
       const sub = Math.min(1, (WATER_Y - (p.y - rec.support)) / 1.2 + 0.4);
@@ -634,6 +651,12 @@ function updatePropPhysics(dt) {
         farSleep = (dx * dx + dz * dz > 110 * 110);
       }
       const gRes = settleDynamicBodyOnGround(b, groundH, dt, { farSleep });
+      const minNoiseSpd = (typeof STEALTH !== 'undefined' && STEALTH) ? STEALTH.noiseMinSpeed : 2.8;
+      if (gRes && gRes.impact >= minNoiseSpd && b.__tkThrowT &&
+          (now / 1000 - b.__tkThrowT) < 8.0 &&
+          typeof stealthEmitNoise === 'function') {
+        stealthEmitNoise(p.x, groundH + 0.08, p.z, gRes.impact, rec.mass, { body: b });
+      }
       if (gRes.impact > 14 && (now - (rec.spawnT || 0) > 2000) && typeof damageTerrain === 'function') {
         damageTerrain(p.x, p.z, 1.4 + rec.mass * 0.015, 0.12 + rec.mass * 0.004);
       }

@@ -726,6 +726,10 @@
     pool.instanceMatrix.needsUpdate = true;
 
     if (comp.glazeIdx >= 0 && _pools.glazing) {
+      if (comp.glazingShattered) {
+        _scale.set(0, 0, 0);
+        _m4.compose(comp.pos, comp.quat, _scale);
+      }
       _pools.glazing.setMatrixAt(comp.glazeIdx, _m4);
       _pools.glazing.instanceMatrix.needsUpdate = true;
     }
@@ -1870,6 +1874,25 @@
     return null;
   }
 
+  // Shatter only the fragile recessed glass pane of a wall panel (available from Lv 1!)
+  function shatterComponentGlazing(comp, hitPoint) {
+    if (!comp || comp.state === 'broken' || comp.glazeIdx < 0 || comp.glazingShattered) return false;
+    comp.glazingShattered = true;
+    if (_pools && _pools.glazing) {
+      _scale.set(0, 0, 0);
+      _m4.compose(comp.pos, comp.quat, _scale);
+      _pools.glazing.setMatrixAt(comp.glazeIdx, _m4);
+      _pools.glazing.instanceMatrix.needsUpdate = true;
+    }
+    const pt = hitPoint || comp.pos;
+    if (pt) {
+      if (typeof fxDebris === 'function') fxDebris(pt.x, pt.y, pt.z, 0x9ec8dc, 12);
+      if (typeof fxSparks === 'function') fxSparks(pt.x, pt.y, pt.z);
+    }
+    if (typeof audioBreak === 'function') audioBreak();
+    return true;
+  }
+
   // Called by LMB TK Grab when player seizes an individual column, wall panel, or slab!
   function ripComponent(comp, hitPoint, hitNormal) {
     if (!comp || comp.state === 'broken') return null;
@@ -1883,6 +1906,7 @@
       if (hitPoint && typeof fxDebris === 'function') fxDebris(hitPoint.x, hitPoint.y, hitPoint.z, 0x6f6a64, 12);
       if (hitPoint && typeof fxSparks === 'function') fxSparks(hitPoint.x, hitPoint.y, hitPoint.z);
       if (typeof audioBreak === 'function') audioBreak();
+      if (typeof tkEncounterNoteCollateral === 'function') tkEncounterNoteCollateral(2);
       evaluateAssemblyStability(comp.assembly);
     }
     return comp;
@@ -2216,6 +2240,17 @@
           if (hitSet && hitSet.has(comp.id)) continue;
           if (hitSet) hitSet.add(comp.id);
 
+          // Attached structural concrete/brick blocks are locked behind TK Lv 21+.
+          // Below Lv 21, radial waves shatter recessed glazing panes cleanly while masonry holds!
+          const structOpen = (typeof tkStructuralUnlocked !== 'function') || tkStructuralUnlocked();
+          if (!structOpen) {
+            if (comp.glazeIdx >= 0 && !comp.glazingShattered) {
+              shatterComponentGlazing(comp, comp.pos);
+              if (typeof awardTkStrainXp === 'function') awardTkStrainXp(4, comp, 2.5);
+            }
+            continue;
+          }
+
           // Shockwave & tractor pull apply structural blast damage directly to columns, walls & slabs!
           const dmg = (isPull ? 36 : 58) * fall;
           const speed = (isPull ? -7.5 : 8.5) * fall;
@@ -2237,6 +2272,7 @@
               (_hash(comp.instIdx * 9) - 0.5) * 3.0,
               (_hash(comp.instIdx * 13) - 0.5) * 4.0
             ));
+            if (typeof tkEncounterNoteCollateral === 'function') tkEncounterNoteCollateral(2);
           }
           affectedAssemblies.add(asm);
         } else if (comp.state === 'dynamic' && comp.body && comp.body.type === CANNON.Body.DYNAMIC) {
@@ -3023,6 +3059,7 @@
           }
           c.state = 'supported';
           c.shattered = false;
+          c.glazingShattered = false;
           c.fadingOut = false;
           c.fadeT = 0;
           c.fadeScale = 1.0;
@@ -3073,6 +3110,7 @@
     evaluateAssemblyStability,
     damageComponent,
     shatterComponent,
+    shatterComponentGlazing,
     applyImpactToComponent,
     checkHeldImpact,
     ripComponent,

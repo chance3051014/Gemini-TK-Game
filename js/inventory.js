@@ -1,22 +1,27 @@
 // ============================================================
 // inventory.js — 5-slot hotbar, parallel to TK (off-hand).
-// E collects small world props into a slot; 1–5 selects the
-// active slot whose item is held in the off-hand; F throws it
-// back into the world as a real physics prop.
+//   [1] Gravel Pouch (always available; 4/4 -> 6/6 at Lv 12)
+//   [2] Debris Shield (unlocks naturally at TK Lv 7)
+//   [3] & [5] World pickups (E collects, F throws)
+//   [4] Reserved for future Mass Pin Ultimate
 // ============================================================
 
 const INV_SIZE = 5;
 const INV_REACH = 3.6;
 const INV_THROW_SPEED = 17;
+const INV_PICKUP_SLOTS = [2, 4]; // Hotbar [3] and [5] hold world pickups
+
 // hand-held sized things only — big masonry stays TK-only.
 // knives aren't world loot but ARE re-collectable after being thrown.
 const INV_TYPES = { stone: 1, leaf: 1, plank: 1, branch: 1, crate: 1,
   knife_wood: 1, knife_stone: 1, knife_iron: 1 };
 
 const inv = {
-  slots: [],        // { type, scale, count } | null
+  slots: [],             // index 0 Gravel, index 1 Debris Shield, index 3 reserved Mass Pin; 2 & 4 = { type, scale, count } | null
   active: 0,
-  heldProp: null,   // live prop rec currently in the off-hand
+  gravelEquipped: false, // true when Slot [1] Gravel Pouch is actively equipped
+  shieldEquipped: false, // true when Slot [2] Debris Shield is actively equipped
+  heldProp: null,        // live prop rec currently in the off-hand
   bobT: 0,
 };
 const invSlotEls = [];
@@ -27,35 +32,110 @@ const _invP = new THREE.Vector3();
 const _invQ = new THREE.Quaternion();
 const _invE = new THREE.Euler();
 
+function invIsGravelEquipped() {
+  return !!inv.gravelEquipped;
+}
+
+function invUnequipGravel() {
+  if (!inv.gravelEquipped) return;
+  inv.gravelEquipped = false;
+  uiRefreshHotbar();
+}
+
+function invIsShieldEquipped() {
+  return !!inv.shieldEquipped;
+}
+
+function invUnequipShield() {
+  if (!inv.shieldEquipped) return;
+  inv.shieldEquipped = false;
+  if (typeof setDebrisShieldEquipped === 'function') setDebrisShieldEquipped(false);
+  uiRefreshHotbar();
+}
+
+function _buildGravelPipsHtml(maxCount) {
+  let out = '';
+  for (let i = 0; i < maxCount; i++) out += '<i class="gp filled"></i>';
+  return out;
+}
+
 function initInventory() {
   inv.slots = new Array(INV_SIZE).fill(null);
   inv.active = 0;
+  inv.gravelEquipped = false;
+  inv.shieldEquipped = false;
   inv.heldProp = null;
 
   const bar = document.getElementById('hotbar');
+  if (bar) bar.innerHTML = '';
+  invSlotEls.length = 0;
+  const maxC = typeof tkGravelMaxCharges === 'function' ? tkGravelMaxCharges() : 4;
   for (let i = 0; i < INV_SIZE; i++) {
     const el = document.createElement('div');
-    el.className = 'inv-slot';
-    el.innerHTML = '<span class="inv-key">' + (i + 1) + '</span>' +
-      '<span class="inv-name"></span>' +
-      '<span class="inv-count"></span>';
-    bar.appendChild(el);
+    if (i === 0) {
+      el.className = 'inv-slot gravel-slot';
+      el.innerHTML = '<span class="inv-key">1</span>' +
+        '<span class="inv-count">' + maxC + '/' + maxC + '</span>' +
+        '<span class="gravel-pips">' + _buildGravelPipsHtml(maxC) + '</span>' +
+        '<span class="gravel-reload-bar"><i class="gravel-reload-fill"></i></span>' +
+        '<span class="inv-name">GRAVEL</span>';
+    } else if (i === 1) {
+      el.className = 'inv-slot shield-slot';
+      el.innerHTML = '<span class="inv-key">2</span>' +
+        '<span class="inv-count">LV 7</span>' +
+        '<span class="shield-bar"><i class="shield-fill"></i></span>' +
+        '<span class="inv-name">SHIELD</span>';
+    } else if (i === 3) {
+      el.className = 'inv-slot reserved-slot empty';
+      el.innerHTML = '<span class="inv-key">4</span>' +
+        '<span class="inv-count">SOON</span>' +
+        '<span class="inv-name">MASS PIN</span>';
+    } else {
+      el.className = 'inv-slot';
+      el.innerHTML = '<span class="inv-key">' + (i + 1) + '</span>' +
+        '<span class="inv-name"></span>' +
+        '<span class="inv-count"></span>';
+    }
+    if (bar) bar.appendChild(el);
     invSlotEls.push(el);
   }
 
   document.addEventListener('keydown', (e) => {
     if (document.pointerLockElement !== renderer.domElement || player.dead) return;
+    if (typeof playerControlActive === 'function' && !playerControlActive()) return;
     if (e.repeat) return;
     const m = /^Digit([1-5])$/.exec(e.code);
-    if (m) { invSelect(parseInt(m[1], 10) - 1); audioUi(); return; }
-    if (e.code === 'KeyF') { invThrow(); }
+    if (m) {
+      const idx = parseInt(m[1], 10) - 1;
+      if (idx === 0) {
+        invSelect(0, true);
+        audioUi();
+      } else if (idx === 1) {
+        invSelect(1, true);
+      } else if (idx === 3) {
+        if (typeof denySkill === 'function') denySkill('massPin');
+        else audioDenied();
+      } else {
+        invSelect(idx, false);
+        audioUi();
+      }
+      return;
+    }
+    if (e.code === 'KeyF') {
+      if (inv.gravelEquipped || (inv.active === 0 && !inv.heldProp && !inv.shieldEquipped)) {
+        if (typeof fireGravelShot === 'function') fireGravelShot();
+      } else if (inv.shieldEquipped) {
+        invUnequipShield();
+        audioUi();
+      } else {
+        invThrow();
+      }
+    }
   });
   uiRefreshHotbar();
 }
 
 // ---------- collect (E) ----------
-// Returns true when something was picked up — settlement.js calls
-// this BEFORE its door/NPC check so loot wins the keypress.
 function tryInventoryCollect() {
   if (player.dead || !propHitMeshes) return false;
   camera.getWorldPosition(_invO);
@@ -67,8 +147,8 @@ function tryInventoryCollect() {
     if (h.distance > INV_REACH) continue;
     const rec = propFromHit(h.object, h.instanceId);
     if (!rec || rec.dead || !INV_TYPES[rec.type]) continue;
-    if (rec === inv.heldProp) continue;                          // already in hand
-    if (tk.held && tk.held.kind === 'prop' && tk.held.rec === rec) continue; // TK-held
+    if (rec === inv.heldProp) continue;
+    if (tk.held && tk.held.kind === 'prop' && tk.held.rec === rec) continue;
     addToInventory(rec.type, rec.scale || 1, rec.mass);
     removeProp(rec);
     uiToast('COLLECTED', PROP_TYPES[rec.type].name);
@@ -81,35 +161,91 @@ function tryInventoryCollect() {
 function stackMaxFor(type) {
   return (PROP_TYPES[type] && PROP_TYPES[type].stackMax) || Infinity;
 }
-// can this type go into the hotbar right now? (shop checks before charging)
+
+// Can this type go into the pickup hotbar slots ([3] and [5])?
 function inventoryHasRoom(type) {
   const max = stackMaxFor(type);
-  if (inv.slots.some(s => !s)) return true;
-  return inv.slots.some(s => s && s.type === type && s.count < max);
+  for (let k = 0; k < INV_PICKUP_SLOTS.length; k++) {
+    const s = inv.slots[INV_PICKUP_SLOTS[k]];
+    if (!s || (s.type === type && s.count < max)) return true;
+  }
+  return false;
 }
 
 function addToInventory(type, scale, mass) {
   const max = stackMaxFor(type);
-  let i = inv.active;
-  const cur = inv.slots[i];
+  let i = INV_PICKUP_SLOTS.indexOf(inv.active) >= 0 ? inv.active : -1;
+  const cur = i >= 0 ? inv.slots[i] : null;
   if (cur && cur.type === type && cur.count < max) cur.count++;
   else {
-    i = inv.slots.findIndex(s => !s);
-    if (i < 0) { // full — merge into any stack of this type with room
-      i = inv.slots.findIndex(s => s && s.type === type && s.count < max);
-      if (i < 0) { uiToast('INVENTORY FULL', ''); audioDenied(); return false; }
+    i = -1;
+    // Prefer merging into an existing partial stack first, else take an empty pickup slot
+    for (let k = 0; k < INV_PICKUP_SLOTS.length; k++) {
+      const idx = INV_PICKUP_SLOTS[k];
+      if (inv.slots[idx] && inv.slots[idx].type === type && inv.slots[idx].count < max) { i = idx; break; }
+    }
+    if (i >= 0) {
       inv.slots[i].count++;
     } else {
+      for (let k = 0; k < INV_PICKUP_SLOTS.length; k++) {
+        const idx = INV_PICKUP_SLOTS[k];
+        if (!inv.slots[idx]) { i = idx; break; }
+      }
+      if (i < 0) { uiToast('INVENTORY FULL', ''); audioDenied(); return false; }
       inv.slots[i] = { type, scale: scale || 1, mass: mass || PROP_TYPES[type].mass, count: 1 };
     }
   }
-  invSelect(i); // immediately hold what you picked up
+  invSelect(i);
   return true;
 }
 
 // ---------- slots / held prop ----------
-function invSelect(i) {
+function invSelect(i, toggleAbility) {
   if (i < 0 || i >= INV_SIZE) return;
+  if (i === 3) {
+    if (typeof denySkill === 'function') denySkill('massPin');
+    return;
+  }
+  if (i === 0) {
+    inv.active = 0;
+    clearHeldProp();
+    if (inv.shieldEquipped) {
+      inv.shieldEquipped = false;
+      if (typeof setDebrisShieldEquipped === 'function') setDebrisShieldEquipped(false);
+    }
+    const nextEquip = toggleAbility ? !inv.gravelEquipped : true;
+    inv.gravelEquipped = nextEquip;
+    if (inv.gravelEquipped && typeof fpEquipWeapon === 'function') {
+      fpEquipWeapon('none');
+    }
+    uiRefreshHotbar();
+    return;
+  }
+  if (i === 1) {
+    const unlocked = typeof skillUnlocked === 'function' ? skillUnlocked('shield') : (typeof prog !== 'undefined' && prog.level >= 7);
+    if (!unlocked) {
+      if (typeof denySkill === 'function') denySkill('shield');
+      else if (typeof audioDenied === 'function') audioDenied();
+      return;
+    }
+    inv.active = 1;
+    clearHeldProp();
+    inv.gravelEquipped = false;
+    const nextShield = toggleAbility ? !inv.shieldEquipped : true;
+    inv.shieldEquipped = nextShield;
+    if (inv.shieldEquipped && typeof fpEquipWeapon === 'function') {
+      fpEquipWeapon('none');
+    }
+    if (typeof setDebrisShieldEquipped === 'function') setDebrisShieldEquipped(inv.shieldEquipped);
+    if (typeof audioUi === 'function') audioUi();
+    uiRefreshHotbar();
+    return;
+  }
+  inv.gravelEquipped = false;
+  if (inv.shieldEquipped) {
+    inv.shieldEquipped = false;
+    if (typeof setDebrisShieldEquipped === 'function') setDebrisShieldEquipped(false);
+  }
   inv.active = i;
   clearHeldProp();
   const s = inv.slots[i];
@@ -136,7 +272,7 @@ function spawnHeldProp(s) {
   const b = rec.body;
   b.type = CANNON.Body.KINEMATIC;
   rec.__mask = b.collisionFilterMask;
-  b.collisionFilterMask = 0;   // ghost in hand — doesn't shove the world
+  b.collisionFilterMask = 0;
   b.allowSleep = false;
   b.velocity.set(0, 0, 0);
   b.angularVelocity.set(0, 0, 0);
@@ -144,7 +280,6 @@ function spawnHeldProp(s) {
   inv.heldProp = rec;
 }
 
-// TK must never grab the item sitting in your off-hand
 function invIsHeldProp(rec) { return !!(inv.heldProp && inv.heldProp === rec); }
 
 // ---------- throw (F) ----------
@@ -160,22 +295,25 @@ function invThrow() {
   b.wakeUp();
   camera.getWorldPosition(_invO);
   camera.getWorldDirection(_invD);
-  // per-type speed — blades outrun the 17 m/s rock toss; release point is
-  // nudged along the throw line so the prop clears the player capsule even
-  // when aiming steeply down into your own feet
-  const sp = (PROP_TYPES[s.type] && PROP_TYPES[s.type].throwSpeed) || INV_THROW_SPEED;
+  const baseSp = (PROP_TYPES[s.type] && PROP_TYPES[s.type].throwSpeed) || INV_THROW_SPEED;
+  const scaledSp = typeof tkSmallPropLaunchSpeed === 'function'
+    ? Math.max(baseSp, tkSmallPropLaunchSpeed(rec.mass || 1))
+    : baseSp;
   b.position.set(
     b.position.x + _invD.x * 0.45,
     b.position.y + _invD.y * 0.45 + 0.18,
     b.position.z + _invD.z * 0.45);
-  b.velocity.set(_invD.x * sp, _invD.y * sp + 2.4, _invD.z * sp);
+  b.velocity.set(_invD.x * scaledSp, _invD.y * scaledSp + 2.0, _invD.z * scaledSp);
   b.__tkThrowT = typeof nowSec === 'function' ? nowSec() : performance.now() / 1000;
   b.angularVelocity.set(
     (Math.random() - 0.5) * 9, (Math.random() - 0.5) * 9, (Math.random() - 0.5) * 9);
-  audioThrow(sp);
+  if (typeof registerTkHomingProjectile === 'function') {
+    registerTkHomingProjectile(b, rec, rec.mass || 1, _invO, _invD);
+  }
+  audioThrow(scaledSp);
   inv.heldProp = null;
   if (s.count <= 0) inv.slots[inv.active] = null;
-  else spawnHeldProp(s); // next one from the stack jumps into your hand
+  else spawnHeldProp(s);
   uiRefreshHotbar();
 }
 
@@ -185,7 +323,6 @@ function updateInventory(dt) {
   if (!rec) return;
   if (rec.dead) { inv.heldProp = null; uiRefreshHotbar(); return; }
   inv.bobT += dt;
-  // hold point: lower-right of view, gentle bob
   camera.getWorldPosition(_invO);
   _invP.set(0.38, -0.34, -0.85).applyMatrix4(camera.matrixWorld);
   _invP.y += Math.sin(inv.bobT * 2.1) * 0.015;
@@ -203,12 +340,66 @@ function updateInventory(dt) {
 
 // ---------- ui ----------
 function uiRefreshHotbar() {
+  const gs = typeof getGravelPouchState === 'function'
+    ? getGravelPouchState()
+    : { charges: 4, maxCharges: (typeof tkGravelMaxCharges === 'function' ? tkGravelMaxCharges() : 4), reloading: false, reloadFrac: 0 };
+  const gravelMod = typeof tkActiveMod === 'function' ? tkActiveMod('gravel') : 'scatter';
+  const shieldMod = typeof tkActiveMod === 'function' ? tkActiveMod('shield') : 'wide';
+  const shieldUnlocked = typeof skillUnlocked === 'function' ? skillUnlocked('shield') : (typeof prog !== 'undefined' && prog.level >= 7);
+  const sh = typeof getDebrisShieldState === 'function'
+    ? getDebrisShieldState()
+    : { active: false, energyFrac: 1, broken: false };
+
   for (let i = 0; i < INV_SIZE; i++) {
-    const el = invSlotEls[i], s = inv.slots[i];
-    el.classList.toggle('active', i === inv.active && !!s);
+    const el = invSlotEls[i];
+    if (!el) continue;
+    if (i === 0) {
+      el.classList.toggle('active', !!inv.gravelEquipped);
+      el.classList.toggle('reloading', !!gs.reloading);
+      el.classList.remove('empty');
+      const cntEl = el.querySelector ? el.querySelector('.inv-count') : null;
+      if (cntEl) cntEl.textContent = gs.reloading ? 'GATHER' : (gs.charges + '/' + gs.maxCharges);
+      const nameEl = el.querySelector ? el.querySelector('.inv-name') : null;
+      if (nameEl) nameEl.textContent = gravelMod === 'slug' ? 'GRVL·SLUG' : 'GRVL·SCAT';
+      const pipsWrap = el.querySelector ? el.querySelector('.gravel-pips') : null;
+      if (pipsWrap && pipsWrap.children && pipsWrap.children.length !== gs.maxCharges && typeof document !== 'undefined') {
+        pipsWrap.innerHTML = _buildGravelPipsHtml(gs.maxCharges);
+      }
+      if (pipsWrap) pipsWrap.classList.toggle('six-pips', gs.maxCharges > 4);
+      const pips = el.querySelectorAll ? el.querySelectorAll('.gravel-pips .gp') : [];
+      for (let p = 0; p < pips.length; p++) {
+        pips[p].classList.toggle('filled', !gs.reloading && p < gs.charges);
+        pips[p].classList.toggle('reloading', !!gs.reloading);
+      }
+      const fillEl = el.querySelector ? el.querySelector('.gravel-reload-fill') : null;
+      if (fillEl) fillEl.style.width = gs.reloading ? (Math.round(gs.reloadFrac * 100) + '%') : '0%';
+      continue;
+    }
+    if (i === 1) {
+      el.classList.toggle('active', !!inv.shieldEquipped && shieldUnlocked);
+      el.classList.toggle('locked', !shieldUnlocked);
+      el.classList.toggle('empty', !shieldUnlocked);
+      el.classList.toggle('broken', !!sh.broken);
+      const cntEl = el.querySelector ? el.querySelector('.inv-count') : null;
+      if (cntEl) cntEl.textContent = !shieldUnlocked ? 'LV 7' : (sh.broken ? 'COOL' : (shieldMod === 'deflect' ? 'DFLT' : 'WIDE'));
+      const nameEl = el.querySelector ? el.querySelector('.inv-name') : null;
+      if (nameEl) nameEl.textContent = 'SHIELD';
+      const fillEl = el.querySelector ? el.querySelector('.shield-fill') : null;
+      if (fillEl) fillEl.style.width = shieldUnlocked ? (Math.round(Math.max(0, Math.min(1, sh.energyFrac)) * 100) + '%') : '0%';
+      continue;
+    }
+    if (i === 3) {
+      el.classList.remove('active');
+      el.classList.add('empty');
+      continue;
+    }
+    const s = inv.slots[i];
+    el.classList.toggle('active', !inv.gravelEquipped && !inv.shieldEquipped && i === inv.active && !!s);
     el.classList.toggle('empty', !s);
-    el.querySelector('.inv-name').textContent = s ? PROP_TYPES[s.type].name : '';
-    el.querySelector('.inv-count').textContent = s && s.count > 1 ? '×' + s.count : '';
+    const nameEl = el.querySelector ? el.querySelector('.inv-name') : null;
+    const countEl = el.querySelector ? el.querySelector('.inv-count') : null;
+    if (nameEl) nameEl.textContent = s ? PROP_TYPES[s.type].name : '';
+    if (countEl) countEl.textContent = s && s.count > 1 ? '×' + s.count : '';
   }
 }
 
@@ -216,5 +407,9 @@ function inventoryReset() {
   clearHeldProp();
   inv.slots.fill(null);
   inv.active = 0;
+  inv.gravelEquipped = false;
+  inv.shieldEquipped = false;
+  if (typeof resetGravelPouch === 'function') resetGravelPouch();
+  if (typeof resetDebrisShield === 'function') resetDebrisShield();
   uiRefreshHotbar();
 }
