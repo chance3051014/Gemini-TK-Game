@@ -14,7 +14,7 @@ const prog = {
   points: 0,        // unspent upgrade points — +1 per level, +1 per boss kill
   skills: {},       // legacy map kept for backward save compatibility
   stats: { maxHp: 0, tkMax: 0, tkRegen: 0 }, // core stat upgrade ranks (TAB menu)
-  mods: { gravel: 'scatter', shield: 'wide' }, // freely swappable A/B ability specializations
+  mods: { gravel: 'scatter', shield: 'wide', debrisBall: 'burst' }, // freely swappable A/B ability specializations
   seen: {},        // milestone level -> true (each message shows once ever)
   ascensions: 0,   // completed ascensions — each grants permanent ×4 XP
   story: null,     // Combine arc state — owned by story.js, see freshStory()
@@ -22,13 +22,14 @@ const prog = {
 };
 
 // One-time milestone messages, keyed by level reached
-const TK_MILESTONES = [2, 4, 5, 7, 12, 21, 30];
+const TK_MILESTONES = [2, 4, 5, 7, 12, 18, 21, 30];
 const MILESTONE_TEXT = {
   2:  'Shove [RMB] unlocked — fire a kinetic shockwave pulse.',
   4:  'Pin [MMB] unlocked — freeze objects or enemies mid-air.',
   5:  'Pull [Ctrl+RMB] unlocked — yank distant targets and loose cover toward you.',
   7:  'Slot [2] Debris Shield unlocked — raise an orbiting shard barrier to block gunfire.',
   12: 'Gravel Pouch evolved — 6/6 charges and tighter, faster orbiting chips.',
+  18: 'Slot [3] Debris Ball unlocked — hold LMB to gather a rotating rubble sphere, release to hurl.',
   21: 'Structural masonry unlocked — concrete walls, columns, and slabs now yield to your TK.',
   30: 'You are the storm the world bends around.',
 };
@@ -107,7 +108,71 @@ function tkActiveMod(slotKey) {
   const m = prog.mods || {};
   if (slotKey === 'gravel') return m.gravel === 'slug' ? 'slug' : 'scatter';
   if (slotKey === 'shield') return m.shield === 'deflect' ? 'deflect' : 'wide';
+  if (slotKey === 'debrisBall') return m.debrisBall === 'heavy' ? 'heavy' : 'burst';
   return null;
+}
+function _tkDebrisBallCfg() {
+  return (typeof TK_FEEL !== 'undefined' && TK_FEEL && TK_FEEL.debrisBall) ? TK_FEEL.debrisBall : {
+    unlockLevel: 18, massDensityK: 62.5, diamLv18: 3.45, diamLv20: 4.0, diamLv50: 12.0, diamCeiling: 14.0,
+    chargeSecLv18: 11.5, chargeSecLv50: 18.0, chargeSecCap: 20.0,
+    burst: { radiusMult: 1.12, massMult: 1.0 },
+    heavy: { radiusMult: 0.88, massMult: 1.25 },
+  };
+}
+function tkDebrisBallBaseMaxDiam(levelOverride) {
+  const cfg = _tkDebrisBallCfg();
+  const L = Math.max(1, Math.min(LEVEL_CAP, levelOverride !== undefined ? levelOverride : prog.level));
+  const d18 = cfg.diamLv18 || 3.45;
+  const d20 = cfg.diamLv20 || 4.00;
+  const d50 = cfg.diamLv50 || 12.00;
+  const dCap = cfg.diamCeiling || 14.00;
+  if (L <= 20) {
+    const u = Math.max(0, Math.min(1, (L - 18) / 2));
+    return d18 + (d20 - d18) * u;
+  }
+  if (L <= 50) {
+    const u = (L - 20) / 30;
+    return d20 + (d50 - d20) * Math.pow(u, 0.92);
+  }
+  return d50 + (dCap - d50) * (1 - Math.exp(-(L - 50) / 35));
+}
+function tkDebrisBallMaxDiameter(levelOverride, modOverride) {
+  const cfg = _tkDebrisBallCfg();
+  const mod = modOverride || tkActiveMod('debrisBall');
+  const mSpec = mod === 'heavy' ? cfg.heavy : cfg.burst;
+  return tkDebrisBallBaseMaxDiam(levelOverride) * ((mSpec && mSpec.radiusMult) || 1.0);
+}
+function tkDebrisBallMaxMass(levelOverride, modOverride) {
+  const cfg = _tkDebrisBallCfg();
+  const mod = modOverride || tkActiveMod('debrisBall');
+  const mSpec = mod === 'heavy' ? cfg.heavy : cfg.burst;
+  const baseD = tkDebrisBallBaseMaxDiam(levelOverride);
+  const k = cfg.massDensityK || 62.5;
+  return Math.round(k * baseD * baseD * baseD * ((mSpec && mSpec.massMult) || 1.0));
+}
+function tkDebrisBallChargeDuration(levelOverride) {
+  const cfg = _tkDebrisBallCfg();
+  const L = Math.max(1, Math.min(LEVEL_CAP, levelOverride !== undefined ? levelOverride : prog.level));
+  const t18 = cfg.chargeSecLv18 || 11.5;
+  const t50 = cfg.chargeSecLv50 || 18.0;
+  const tCap = cfg.chargeSecCap || 20.0;
+  if (L <= 50) {
+    const u = Math.max(0, Math.min(1, (L - 18) / 32));
+    return t18 + (t50 - t18) * u;
+  }
+  const hi = Math.max(0, Math.min(1, (L - 50) / Math.max(1, LEVEL_CAP - 50)));
+  return t50 + (tCap - t50) * hi;
+}
+function tkDebrisBallDrainRate(chargeFrac, levelOverride) {
+  // Natural TK energy drain curve calibrated to baseline level energy pool:
+  // at rank-0 TK Energy Max, a full 10-18s charge consumes ~100% of a full bar
+  // (upgrading TK Energy Max grants comfortable reserve; starting low caps size early).
+  const L = Math.max(1, Math.min(LEVEL_CAP, levelOverride !== undefined ? levelOverride : prog.level));
+  const p10 = L > 10 ? Math.pow(1.1, L - 10) : 1;
+  const basePool = (24 + 14 * (L - 1)) * p10;
+  const dur = Math.max(8, tkDebrisBallChargeDuration(L));
+  const f = Math.max(0, Math.min(1, chargeFrac || 0));
+  return (basePool / dur) * (0.48 + 1.04 * f);
 }
 function playerMaxHp() {
   const base = (typeof PLAYER !== 'undefined' && PLAYER && PLAYER.hpMax) ? PLAYER.hpMax : 100;
@@ -292,6 +357,7 @@ function loadProgress() {
       prog.mods = {
         gravel: (s.mods && s.mods.gravel === 'slug') ? 'slug' : 'scatter',
         shield: (s.mods && s.mods.shield === 'deflect') ? 'deflect' : 'wide',
+        debrisBall: (s.mods && s.mods.debrisBall === 'heavy') ? 'heavy' : 'burst',
       };
       if (s.points == null && s.skills == null) prog.points = s.level;
       else { prog.points = s.points || 0; prog.skills = s.skills || {}; }
@@ -315,7 +381,7 @@ function resetProgress() {
   prog.level = 1; prog.xp = 0; prog.gold = 0; prog.points = 0;
   prog.skills = {};
   prog.stats = { maxHp: 0, tkMax: 0, tkRegen: 0 };
-  prog.mods = { gravel: 'scatter', shield: 'wide' };
+  prog.mods = { gravel: 'scatter', shield: 'wide', debrisBall: 'burst' };
   prog.seen = {}; prog.ascensions = 0; prog.story = null; prog.lastSave = 0;
   tkResetXpTrackers();
   if (typeof syncGravelCapacity === 'function') syncGravelCapacity(true);

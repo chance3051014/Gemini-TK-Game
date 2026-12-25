@@ -1415,6 +1415,8 @@ function spawnEnemy(x, z, kind, g, variant) {
     loco: (typeof locoCreateState === 'function') ? locoCreateState(x, z, Math.random() * Math.PI * 2) : null,
     hp: stats.hp, maxHp: stats.hp,
     dead: false, respawnT: 0,
+    _spawnGraceUntil: _crushNowMs() + 1500,
+    _crushHits: {},
     hx: x, hz: z, phase: Math.random() * Math.PI * 2,
     patrolPts, patrolIdx: patrolPts.length > 1 ? 1 : 0, patrolPause: 0,
     aiState: 'patrol',
@@ -1427,6 +1429,16 @@ function spawnEnemy(x, z, kind, g, variant) {
     _investigateBaseYaw: 0,
     _alertSprite: null,
     _alertMode: '',
+    // Escalation & tactical role state
+    warnT: 0,
+    _warnedThisAlert: false,
+    _burstLeft: 0,
+    _burstShotT: 0,
+    _suppressFireCd: 0,
+    _coverPos: null,
+    _coverCheckT: 0,
+    _flankSign: (enemies.length % 2 === 0) ? 1 : -1,
+    _slotIdx: enemies.length,
     facingYaw: Math.random() * Math.PI * 2,
     searchAng: Math.random() * Math.PI * 2,
     // Telekinesis reaction & 3D physics tumble state
@@ -1596,6 +1608,8 @@ function resetEnemyTumble(e) {
 function respawnEnemy(e) {
   e.dead = false;
   e.hp = e.maxHp;
+  e._spawnGraceUntil = _crushNowMs() + 1500;
+  e._crushHits = {};
   e.provoked = false; // a fresh patrol doesn't remember the last fight
   e.attackCd = 0; e.kbx = 0; e.kbz = 0; e.kbT = 0; e.vy = 0; e.swingT = 0; e.spitN = 0;
   e.slamReady = true; e.ridingHut = null; e.pinned = false;
@@ -1609,6 +1623,9 @@ function respawnEnemy(e) {
   e.aiState = 'patrol';
   e.investigatePos = null; e.investigateT = 0; e.investigateScanT = 0;
   e.investigateScanning = false; e.investigateBlockedT = 0; e.investigateReason = '';
+  e.warnT = 0; e._warnedThisAlert = false;
+  e._burstLeft = 0; e._burstShotT = 0; e._suppressFireCd = 0;
+  e._coverPos = null; e._coverCheckT = 0;
   if (e._alertSprite) e._alertSprite.visible = false;
   e._alertMode = '';
   e.patrolPause = 0;
@@ -1633,7 +1650,7 @@ function respawnEnemy(e) {
   e.mesh.visible = !!e.vis;
 }
 
-function damageEnemy(e, dmg, point) {
+function damageEnemy(e, dmg, point, hitDir) {
   if (!e || e.dead || dmg <= 0) return;
   if (e.iceAegis) {
     // JOTUN's TK barrier — every damage source turns aside on the shield
@@ -1645,13 +1662,8 @@ function damageEnemy(e, dmg, point) {
   // morale — taking real damage rattles the unit; a near-lethal hit can
   // break it on the spot (rout hysteresis lives in updateEnemies)
   e.fear = Math.min(4, (e.fear || 0) + (dmg * (1 - (e.stats.armor || 0))) / Math.max(1, e.maxHp) * 2.2);
-  // Damaging any living unit escalates the wanted system and provokes nearby troops
   const q = point || e.body.position;
   if (typeof tkEncounterNoteCombat === 'function') tkEncounterNoteCombat(1);
-  if (!e.provoked) provokeCombine(e);
-  else if (typeof wantedReportCrime === 'function') {
-    wantedReportCrime(Math.min(18, Math.max(8, dmg * 0.45)), 'unit_damaged', q);
-  }
   fxImpact(q.x, q.y, q.z, Math.min(24, dmg));
   if (typeof spawnDamageNumber === 'function') {
     spawnDamageNumber(q.x, q.y + 0.7, q.z, dmg);
@@ -1662,7 +1674,24 @@ function damageEnemy(e, dmg, point) {
       charGLBTriggerOverlay(e.gltf, 'hit', 0.45);
     }
   }
-  if (e.hp <= 0) killEnemy(e);
+  if (e.hp <= 0) {
+    killEnemy(e, hitDir);
+    return;
+  }
+  // LOS-gated stealth alert: unseen damage NEVER reveals player.pos or triggers
+  // instant pursuit; instead victim & nearby squadmates investigate the hit origin.
+  if (e.faction === 'combine' && typeof stealthEvaluateCombatAlert === 'function') {
+    stealthEvaluateCombatAlert(e, q, hitDir, {
+      reason: 'unit_damaged',
+      heat: e.provoked ? Math.min(18, Math.max(8, dmg * 0.45)) : WANTED.crimeHeat,
+      violent: true,
+    });
+  } else {
+    if (!e.provoked) provokeCombine(e);
+    else if (typeof wantedReportCrime === 'function') {
+      wantedReportCrime(Math.min(18, Math.max(8, dmg * 0.45)), 'unit_damaged', q);
+    }
+  }
 }
 
 // Query closest colliding wall (both legacy collision boxes AND Master Planner rotated-OBB buildings)
@@ -1791,7 +1820,8 @@ function enemyWallHit(e) {
       const mult = e.tkState === 'heavy_throw' ? 2.4 : e.tkState === 'throw' ? 2.0 : e.tkState === 'push' ? 1.85 : 1.7;
       const dmg = (impact - (minImpact - 0.5)) * mult;
       const pt = { x: best.cx, y: p.y, z: best.cz };
-      damageEnemy(e, dmg, pt);
+      const wallHitDir = (best && isFinite(best.nx + best.nz)) ? { x: -best.nx, y: 0, z: -best.nz } : null;
+      damageEnemy(e, dmg, pt, wallHitDir);
       if (typeof fxSparks === 'function') fxSparks(pt.x, pt.y, pt.z);
       if (typeof fxDebris === 'function' && impact > 9) fxDebris(pt.x, pt.y, pt.z, 0xc8c0b4);
       if (!e.held) {
@@ -1815,53 +1845,331 @@ function enemyWallHit(e) {
   return best;
 }
 
+// ---------- unified momentum + mass-based crush damage ----------
+const CRUSH_TUNING = {
+  lightMaxMass: 40,          // cans, bottles, pebbles, light props stay speed-driven
+  heavyMassMin: 80,          // heavy debris / boulders / slabs / vehicles
+  structMassMin: 180,        // building tiles, concrete slabs, wall chunks, toppled structures
+  minLightSpeed: 5.0,        // gentle nudges (< 5 m/s) deal 0 damage for light props
+  minHeavySpeed: 0.6,        // slow toppling/falling heavy slabs still crush
+  momentumDmgScale: 0.14,    // kg*m/s -> dmg (250 kg @ 5 m/s = 175; 1200 kg @ 2 m/s = 336)
+  mediumMomentumScale: 0.04, // gentle momentum blend for 40-79 kg props
+  crushFloorBase: 220,       // lethal crush floor for falling/settling structural mass (even vs armored units)
+  crushFloorPerKg: 0.25,     // scales crush floor with mass
+  crushFloorCap: 2000,       // caps raw crush floor while staying guaranteed lethal
+  carMinSpeed: 1.0,          // slow toppled wall/slab resting on a car roof
+  carMomentumScale: 0.22,    // kg*m/s -> car damage (default car hp = 260)
+  carCrushFloorBase: 140,    // heavy structural slab crush floor on vehicles
+  carCrushFloorPerKg: 0.30,  // >= ~870 kg slab destroys a 260 HP car instantly on slow topple
+  carCrushFloorCap: 3000,
+  sweepCooldownMs: 260,      // prevents per-frame spam from the same overlapping slab
+};
+
+function _crushNowMs() {
+  return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+}
+
+function getImpactBodyMass(body, opts) {
+  if (opts && Number.isFinite(opts.mass) && opts.mass > 0) return opts.mass;
+  if (!body) return 1;
+  if (Number.isFinite(body.mass) && body.mass > 0) return body.mass;
+  if (body.__buildingBlock && Number.isFinite(body.__buildingBlock.mass) && body.__buildingBlock.mass > 0) {
+    return body.__buildingBlock.mass;
+  }
+  const ud = body.userData;
+  if (ud) {
+    if (ud.structComp && Number.isFinite(ud.structComp.mass) && ud.structComp.mass > 0) return ud.structComp.mass;
+    if (ud.structRoot && Array.isArray(ud.structRoot.heldMembers)) {
+      let sum = 0;
+      for (let i = 0; i < ud.structRoot.heldMembers.length; i++) {
+        const c = ud.structRoot.heldMembers[i] && ud.structRoot.heldMembers[i].comp;
+        if (c && Number.isFinite(c.mass) && c.mass > 0) sum += c.mass;
+      }
+      if (sum > 0) return sum;
+    }
+    if (ud.voronoiShard && Number.isFinite(ud.voronoiShard.mass) && ud.voronoiShard.mass > 0) return ud.voronoiShard.mass;
+  }
+  if (body.__car && Number.isFinite(body.__car.mass) && body.__car.mass > 0) return body.__car.mass;
+  if (body.__compoundRec) return 1200;
+  return 1;
+}
+
+function isStructuralCrushBody(body, opts) {
+  if (opts && opts.isStruct) return true;
+  if (!body) return false;
+  if (body.__buildingBlock || body.__compoundRec || body.__car) return true;
+  const ud = body.userData;
+  if (ud && (ud.structComp || ud.structRoot)) return true;
+  const mass = getImpactBodyMass(body, opts);
+  return mass >= CRUSH_TUNING.structMassMin;
+}
+
+function isHeavyImpactBody(body, opts) {
+  if (opts && opts.isHeavy) return true;
+  if (isStructuralCrushBody(body, opts)) return true;
+  return getImpactBodyMass(body, opts) >= CRUSH_TUNING.heavyMassMin;
+}
+
+function computeImpactDamage(body, impactSpeed, opts) {
+  const spd = (Number.isFinite(impactSpeed) && impactSpeed > 0) ? impactSpeed : 0;
+  const mass = getImpactBodyMass(body, opts);
+  const isStruct = isStructuralCrushBody(body, opts);
+  const isHeavy = isStruct || mass >= CRUSH_TUNING.heavyMassMin;
+  const falling = !!(opts && opts.falling);
+  const overhead = !!(opts && opts.overhead);
+  const nowSec = _crushNowMs() / 1000;
+  const isRecentTkThrow = (opts && opts.isRecentTkThrow !== undefined)
+    ? !!opts.isRecentTkThrow
+    : !!(body && body.__tkThrowT && (nowSec - body.__tkThrowT) < 3.5);
+  const pwr = (isRecentTkThrow && typeof tkPowerMult === 'function') ? tkPowerMult() : 1;
+
+  if (!isHeavy) {
+    if (spd < CRUSH_TUNING.minLightSpeed) {
+      return { dmg: 0, isHeavy: false, isStruct: false, mass, momentum: mass * spd, crushFloor: 0, isRecentTkThrow };
+    }
+    let base;
+    if (body && body.__prop && typeof PROP_TYPES !== 'undefined') base = (PROP_TYPES[body.__prop.type] || {}).dmg || 6;
+    else if (body && body.__drone) base = 5;
+    else base = 3 + Math.min(15, mass * 0.12);
+    const lightMax = (typeof TK_FEEL !== 'undefined' && TK_FEEL && TK_FEEL.smallProp) ? TK_FEEL.smallProp.lightMassMax : 12;
+    const minSmallBase = (typeof TK_FEEL !== 'undefined' && TK_FEEL && TK_FEEL.smallProp) ? TK_FEEL.smallProp.minBaseDmg : 6;
+    if (isRecentTkThrow && mass <= lightMax && base < minSmallBase) base = minSmallBase;
+    const kinBonus = isRecentTkThrow ? (1 + Math.max(0, (spd - 20) / 30) * 0.65) : 1;
+    let dmg = base * (spd / 20) * kinBonus * pwr;
+    if (mass >= CRUSH_TUNING.lightMaxMass) {
+      dmg += mass * spd * CRUSH_TUNING.mediumMomentumScale;
+    }
+    return { dmg, isHeavy: false, isStruct: false, mass, momentum: mass * spd, crushFloor: 0, isRecentTkThrow };
+  }
+
+  // Heavy / structural objects: momentum + crush floor even on slow topples/drops
+  if (spd < CRUSH_TUNING.minHeavySpeed && !falling && !overhead) {
+    return { dmg: 0, isHeavy: true, isStruct, mass, momentum: mass * spd, crushFloor: 0, isRecentTkThrow };
+  }
+  const momentum = mass * spd;
+  const momDmg = momentum * CRUSH_TUNING.momentumDmgScale;
+  let crushFloor = 0;
+  if ((isStruct || mass >= CRUSH_TUNING.structMassMin) && (spd >= 0.8 || falling || overhead)) {
+    crushFloor = Math.min(
+      CRUSH_TUNING.crushFloorCap,
+      Math.max(CRUSH_TUNING.crushFloorBase, mass * CRUSH_TUNING.crushFloorPerKg)
+    );
+  }
+  // TK power bonus only boosts thrown strikes; raw falling/toppling slabs stay naturally lethal
+  const dmg = Math.max(momDmg, crushFloor) * (isRecentTkThrow ? Math.max(1, pwr) : 1);
+  return { dmg, isHeavy: true, isStruct, mass, momentum, crushFloor, isRecentTkThrow };
+}
+
+function _canCrushHit(target, bodyId, nowMs) {
+  if (!target._crushHits) target._crushHits = {};
+  const last = target._crushHits[bodyId];
+  if (last !== undefined && nowMs - last < CRUSH_TUNING.sweepCooldownMs) return false;
+  target._crushHits[bodyId] = nowMs;
+  return true;
+}
+
+function _suppressHeavyBodyBounce(body) {
+  if (!body || !body.velocity) return;
+  if (typeof CANNON !== 'undefined' && body.type !== CANNON.Body.DYNAMIC) return;
+  if (body.velocity.y > 0) body.velocity.y *= 0.12;
+}
+
+function applyCrushToEnemy(e, body, mass, impactSpeed, hitPt, hitDir, opts) {
+  if (!e || e.dead || e.held) return 0;
+  if (body && body.__crushDisabled) return 0;
+  const nowMs = _crushNowMs();
+  if (e._spawnGraceUntil && nowMs < e._spawnGraceUntil) return 0;
+  const bid = (body && body.id !== undefined) ? body.id : -1;
+  if (bid >= 0 && (!opts || !opts.skipCooldown) && !_canCrushHit(e, bid, nowMs)) return 0;
+
+  const info = computeImpactDamage(body, impactSpeed, Object.assign({}, opts, { mass }));
+  if (info.dmg <= 0) return 0;
+
+  const pt = hitPt || (e.body && e.body.position) || { x: 0, y: 0, z: 0 };
+  damageEnemy(e, info.dmg, pt, hitDir || null);
+
+  if (info.isHeavy) {
+    // Suppress upward bounce on BOTH the flattened NPC and the heavy slab itself
+    e.vy = Math.min(0, e.vy || 0);
+    _suppressHeavyBodyBounce(body);
+
+    // Clean horizontal crush shove away from slab center (no upward pop)
+    let hx = 0, hz = 0;
+    if (hitDir && Number.isFinite(hitDir.x) && Number.isFinite(hitDir.z)) {
+      hx = hitDir.x; hz = hitDir.z;
+    } else if (body && body.position && e.body && e.body.position) {
+      hx = e.body.position.x - body.position.x;
+      hz = e.body.position.z - body.position.z;
+    }
+    const hl = Math.hypot(hx, hz);
+    if (hl > 0.01) { hx /= hl; hz /= hl; }
+    else { hx = 1; hz = 0; }
+    const kbs = typeof enemyKbScale === 'function' ? enemyKbScale(e) : 1;
+    const kb = Math.min(7.5, (1.8 + impactSpeed * 0.45) * kbs);
+    e.kbx = hx * kb;
+    e.kbz = hz * kb;
+    e.kbT = Math.max(e.kbT || 0, 0.75);
+    if (typeof ragdollStart === 'function') {
+      ragdollStart(e, e.kbx, e.kbz, !e.dead);
+    }
+  }
+  return info.dmg;
+}
+
+// Lightweight rotated-AABB world extents for falling/tilted concrete slabs
+function _worldBoxHalfExtents(body, hx, hy, hz) {
+  const q = body && body.quaternion;
+  if (!q || !Number.isFinite(q.x + q.y + q.z + q.w)) return { x: hx, y: hy, z: hz };
+  const xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+  const xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+  const wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+  const m00 = 1 - 2 * (yy + zz), m01 = 2 * (xy - wz), m02 = 2 * (xz + wy);
+  const m10 = 2 * (xy + wz), m11 = 1 - 2 * (xx + zz), m12 = 2 * (yz - wx);
+  const m20 = 2 * (xz - wy), m21 = 2 * (yz + wx), m22 = 1 - 2 * (xx + yy);
+  return {
+    x: Math.abs(m00) * hx + Math.abs(m01) * hy + Math.abs(m02) * hz,
+    y: Math.abs(m10) * hx + Math.abs(m11) * hy + Math.abs(m12) * hz,
+    z: Math.abs(m20) * hx + Math.abs(m21) * hy + Math.abs(m22) * hz,
+  };
+}
+
+// Active crush sweep for dynamic/falling/toppling heavy slabs vs kinematic NPCs & vehicles
+function sweepHeavyCrush(body, hx, hy, hz, opts) {
+  if (!body || body.__crushDisabled || !body.position) return 0;
+  const p = body.position;
+  if (!Number.isFinite(p.x + p.y + p.z)) return 0;
+  // Require strict finite positive numeric half-extents (reject objects/NaN/runaway radii)
+  if (typeof hx !== 'number' || typeof hy !== 'number' || typeof hz !== 'number') return 0;
+  if (!Number.isFinite(hx) || !Number.isFinite(hy) || !Number.isFinite(hz)) return 0;
+  if (hx <= 0 || hy <= 0 || hz <= 0 || Math.max(hx, hy, hz) > 60) return 0;
+
+  const v = body.velocity || { x: 0, y: 0, z: 0 };
+  const vx = Number.isFinite(v.x) ? v.x : 0;
+  const vy = Number.isFinite(v.y) ? v.y : 0;
+  const vz = Number.isFinite(v.z) ? v.z : 0;
+  const spd = Math.sqrt(vx * vx + vy * vy + vz * vz);
+  const mass = getImpactBodyMass(body, opts);
+  const isStruct = isStructuralCrushBody(body, opts);
+  const isHeavy = isStruct || mass >= CRUSH_TUNING.heavyMassMin;
+  if (!isHeavy) return 0;
+
+  const falling = !!(opts && opts.falling) || vy < -0.5;
+  const activeCollapse = !!(opts && opts.activeCollapse);
+  const overhead = !!(opts && opts.overhead) && (falling || activeCollapse || spd >= 0.45);
+  if (spd < CRUSH_TUNING.minHeavySpeed && !falling && !overhead) return 0;
+
+  const he = _worldBoxHalfExtents(body, Math.max(0.15, hx), Math.max(0.15, hy), Math.max(0.15, hz));
+  if (!Number.isFinite(he.x + he.y + he.z)) return 0;
+  const minX = p.x - he.x, maxX = p.x + he.x;
+  const minY = p.y - he.y, maxY = p.y + he.y;
+  const minZ = p.z - he.z, maxZ = p.z + he.z;
+  if (!Number.isFinite(minX + maxX + minY + maxY + minZ + maxZ)) return 0;
+
+  const nowMs = _crushNowMs();
+  const hitDir = spd > 0.2 ? { x: vx / spd, y: vy / spd, z: vz / spd } : { x: 0, y: -1, z: 0 };
+  const sweepOpts = Object.assign({}, opts, { mass, isHeavy, isStruct, falling, overhead });
+  let hits = 0;
+
+  // Kinematic enemies (Cannon.js may skip or bounce dynamic-vs-kinematic contacts)
+  if (typeof enemies !== 'undefined' && Array.isArray(enemies)) {
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (!e || e.dead || e.held || !e.body || !e.body.position) continue;
+      if (e._spawnGraceUntil && nowMs < e._spawnGraceUntil) continue;
+      const ep = e.body.position;
+      if (!Number.isFinite(ep.x + ep.y + ep.z)) continue;
+      const esh = e.body.shapes && e.body.shapes[0] && e.body.shapes[0].halfExtents;
+      const ex = esh ? esh.x : 0.45;
+      const ey = esh ? esh.y : (e.lift || 0.9);
+      const ez = esh ? esh.z : 0.45;
+      if (ep.x + ex < minX || ep.x - ex > maxX) continue;
+      if (ep.z + ez < minZ || ep.z - ez > maxZ) continue;
+      if (ep.y + ey < minY - 0.15 || ep.y - ey > maxY + 0.15) continue;
+      // Overhead/descending slab deals crush even at low speed
+      const isOverhead = minY >= ep.y - ey * 0.2 || vy < -0.35;
+      const dmg = applyCrushToEnemy(
+        e, body, mass, spd, ep, hitDir,
+        isOverhead ? Object.assign({}, sweepOpts, { overhead: true }) : sweepOpts
+      );
+      if (dmg > 0) hits++;
+    }
+  }
+
+  // Kinematic parked/patrolling vehicles (route into damageCar / explodeCar)
+  if (typeof cars !== 'undefined' && Array.isArray(cars) && typeof applyCrushToCar === 'function') {
+    for (let i = 0; i < cars.length; i++) {
+      const car = cars[i];
+      if (!car || car.dead || !car.body || car.body === body || !car.body.position) continue;
+      if (car._spawnGraceUntil && nowMs < car._spawnGraceUntil) continue;
+      const cp = car.body.position;
+      if (!Number.isFinite(cp.x + cp.y + cp.z)) continue;
+      const ch = (typeof CAR_TK !== 'undefined' && CAR_TK.half) ? CAR_TK.half : [0.95, 0.8, 2.25];
+      const che = _worldBoxHalfExtents(car.body, ch[0], ch[1], ch[2]);
+      if (cp.x + che.x < minX || cp.x - che.x > maxX) continue;
+      if (cp.z + che.z < minZ || cp.z - che.z > maxZ) continue;
+      if (cp.y + che.y < minY - 0.2 || cp.y - che.y > maxY + 0.2) continue;
+      const isOverhead = p.y >= cp.y || vy < -0.35;
+      const dmg = applyCrushToCar(
+        car, body, mass, spd, cp,
+        isOverhead ? Object.assign({}, sweepOpts, { overhead: true }) : sweepOpts
+      );
+      if (dmg > 0) hits++;
+    }
+  }
+  return hits;
+}
+
 function onEnemyCollide(e, ev) {
   if (!e || e.dead || e.held) return;
+  if (e._spawnGraceUntil && _crushNowMs() < e._spawnGraceUntil) return;
   const contact = ev.contact;
   if (!contact || !contact.getImpactVelocityAlongNormal) return;
   const impact = Math.abs(contact.getImpactVelocityAlongNormal());
-  if (impact < 5) return;
   const other = contact.bi === e.body ? contact.bj : contact.bi;
-  const mass = Math.max(1, other && other.mass ? other.mass : 1);
-  // damage = projectile class base × closing speed × TK mastery — but
-  // mastery only counts for TK-thrown objects (recent __tkThrowT mark);
-  // incidental hits (explosions, falls, bumps) stay at power 1
-  let base;
-  if (other && other.__prop) base = (PROP_TYPES[other.__prop.type] || {}).dmg || 6;
-  else if (other && (other.__buildingBlock || other.__compoundRec)) base = 14;
-  else if (other && other.__drone) base = 5;
-  else base = 3 + Math.min(15, mass * 0.12); // untagged debris — mass-lite fallback
-  const isRecentTkThrow = !!(other && other.__tkThrowT && (performance.now() / 1000 - other.__tkThrowT) < 3.5);
-  const pwr = isRecentTkThrow ? tkPowerMult() : 1;
-  const lightMax = (typeof TK_FEEL !== 'undefined' && TK_FEEL && TK_FEEL.smallProp) ? TK_FEEL.smallProp.lightMassMax : 12;
-  const minSmallBase = (typeof TK_FEEL !== 'undefined' && TK_FEEL && TK_FEEL.smallProp) ? TK_FEEL.smallProp.minBaseDmg : 6;
-  if (isRecentTkThrow && mass <= lightMax && base < minSmallBase) base = minSmallBase;
-  // Kinetic velocity scaling: light/slow throws stay non-lethal interruptions,
-  // while high-mastery 35-55 m/s launches hit with genuine lethal force
-  const kinBonus = isRecentTkThrow ? (1 + Math.max(0, (impact - 20) / 30) * 0.65) : 1;
-  damageEnemy(e, base * (impact / 20) * kinBonus * pwr, e.body.position);
-  // momentum-scaled knockback: pebbles bounce off harmlessly, but a fast
-  // boulder transfers real momentum — the warlord only stirs for those
+  if (other && other.__crushDisabled) return;
+  const mass = getImpactBodyMass(other);
+  const isHeavy = isHeavyImpactBody(other);
   const ov = other && other.velocity;
-  if (ov) {
-    const sp = Math.sqrt(ov.x * ov.x + ov.y * ov.y + ov.z * ov.z);
-    if (sp > 1.5) {
-      const eMass = (e.stats && e.stats.mass) || 70;
-      const kb = Math.min(16, impact * 1.6 * (mass / (mass + eMass)));
-      if (kb > 0.15) {
-        e.kbx = (e.kbx || 0) + ov.x / sp * kb;
-        e.kbz = (e.kbz || 0) + ov.z / sp * kb;
-        e.vy = Math.max(e.vy || 0, ov.y / sp * kb * 0.5);
-        e.kbT = Math.max(e.kbT || 0, 0.7);
-      }
+  let ovSpd = 0;
+  let colHitDir = null;
+  if (ov && Number.isFinite(ov.x + ov.y + ov.z)) {
+    ovSpd = Math.sqrt(ov.x * ov.x + ov.y * ov.y + ov.z * ov.z);
+    if (ovSpd > 0.35) colHitDir = { x: ov.x / ovSpd, y: ov.y / ovSpd, z: ov.z / ovSpd };
+  }
+  const effSpd = isHeavy ? Math.max(impact, ovSpd) : impact;
+  const falling = !!(isHeavy && ov && ov.y < -0.5);
+  const overhead = !!(isHeavy && other && other.position && e.body && e.body.position && other.position.y > e.body.position.y + 0.15);
+
+  if (!isHeavy && impact < CRUSH_TUNING.minLightSpeed) return;
+  if (isHeavy && effSpd < CRUSH_TUNING.minHeavySpeed && !falling && !overhead) return;
+
+  if (isHeavy) {
+    applyCrushToEnemy(e, other, mass, effSpd, e.body.position, colHitDir, { falling, overhead });
+    return;
+  }
+
+  // Light props (cans, bottles, pebbles) keep pure speed-driven impact + normal bounce
+  const info = computeImpactDamage(other, impact, { mass });
+  if (info.dmg > 0) {
+    damageEnemy(e, info.dmg, e.body.position, colHitDir);
+  }
+  if (ov && ovSpd > 1.5) {
+    const eMass = (e.stats && e.stats.mass) || 70;
+    const kb = Math.min(16, impact * 1.6 * (mass / (mass + eMass)));
+    if (kb > 0.15) {
+      e.kbx = (e.kbx || 0) + ov.x / ovSpd * kb;
+      e.kbz = (e.kbz || 0) + ov.z / ovSpd * kb;
+      e.vy = Math.max(e.vy || 0, ov.y / ovSpd * kb * 0.5);
+      e.kbT = Math.max(e.kbT || 0, 0.7);
     }
   }
 }
 
-function killEnemy(e) {
+function killEnemy(e, hitDir) {
   if (e.dead) return;
   e.dead = true;
   e.investigatePos = null; e.investigateT = 0; e.investigateScanT = 0; e.investigateScanning = false;
+  e.warnT = 0; e._burstLeft = 0; e._burstShotT = 0; e._coverPos = null;
   if (e._alertSprite) e._alertSprite.visible = false;
   e._alertMode = '';
   if (e.held) { e.held = false; e.pinned = false; }
@@ -1927,9 +2235,19 @@ function killEnemy(e) {
   if (_wasUnseen && !e.boss && typeof awardTkBonusXp === 'function') {
     awardTkBonusXp('STEALTH', undefined, 'unseen takedown');
   }
-  // killing a unit escalates wanted heat
-  if (typeof wantedReportCrime === 'function') wantedReportCrime(WANTED.killHeat, 'unit_killed', p);
-  else if (e.faction === 'combine' && typeof sentryCrime === 'function') sentryCrime(WANTED.killHeat);
+  // killing a unit escalates wanted heat ONLY if witnessed (LOS); unseen kills alert nearby squadmates to investigate
+  if (e.faction === 'combine' && typeof stealthEvaluateCombatAlert === 'function') {
+    stealthEvaluateCombatAlert(e, p, hitDir, {
+      reason: 'unit_killed',
+      heat: WANTED.killHeat,
+      violent: true,
+      kill: true,
+    });
+  } else if (typeof wantedReportCrime === 'function') {
+    wantedReportCrime(WANTED.killHeat, 'unit_killed', p);
+  } else if (e.faction === 'combine' && typeof sentryCrime === 'function') {
+    sentryCrime(WANTED.killHeat);
+  }
   awardTkXp(14);
   if (typeof tkEncounterNoteEnemyDown === 'function') tkEncounterNoteEnemyDown();
   if (e.boss && typeof addSkillPoint === 'function') addSkillPoint('boss down'); // GORM / JOTUN pay in points
@@ -1996,6 +2314,19 @@ function enemyHitMeshes() {
 // TK State 1 & 4: grab / heavy_grab — suspend troop with dangling struggle & flail
 function enemyGrab(e, isHeavy) {
   if (!e || e.dead || e.held) return false;
+  // Evaluate LOS alert BEFORE setting e.held = true so grabbing a guard right in front of
+  // their eyes registers as seen, while snatching from behind cover stays unseen!
+  if (e.faction === 'combine' && typeof stealthEvaluateCombatAlert === 'function') {
+    stealthEvaluateCombatAlert(e, e.body.position, null, {
+      reason: isHeavy ? 'tk_heavy_grab' : 'tk_grab',
+      heat: isHeavy ? WANTED.heavyTkWitnessHeat : WANTED.tkWitnessHeat,
+      violent: true,
+    });
+  } else if (!e.provoked) {
+    provokeCombine(e);
+  } else if (typeof wantedReportCrime === 'function') {
+    wantedReportCrime(isHeavy ? WANTED.heavyTkWitnessHeat : WANTED.tkWitnessHeat, isHeavy ? 'tk_heavy_grab' : 'tk_grab', e.body.position);
+  }
   e.held = true; e.pinned = false; e.body.allowSleep = false; e.kbT = 0; e.swingT = 0;
   e.tkState = isHeavy ? 'heavy_grab' : 'grab';
   e.tkStateT = 0;
@@ -2007,10 +2338,6 @@ function enemyGrab(e, isHeavy) {
   e.tumbleVx = (Math.random() - 0.5) * 3.2 * amp;
   e.tumbleVz = (Math.random() - 0.5) * 3.6 * amp;
   e.tumbleVy = (isHeavy ? 1.8 : 0.7) * (Math.random() < 0.5 ? -1 : 1);
-  if (!e.provoked) provokeCombine(e);
-  else if (typeof wantedReportCrime === 'function') {
-    wantedReportCrime(isHeavy ? WANTED.heavyTkWitnessHeat : WANTED.tkWitnessHeat, isHeavy ? 'tk_heavy_grab' : 'tk_grab', e.body.position);
-  }
   e.legL.rotation.x = e.legR.rotation.x = 0;
   e.armL.rotation.x = 0; e.armR.rotation.x = 0.1;
   if (e.loco && typeof locoResetState === 'function' && e.body) {
@@ -2043,11 +2370,21 @@ function enemyPush(e, vx, vy, vz, dmg, point) {
   e.tumbleVx = nz * spin;
   e.tumbleVz = -nx * spin + (Math.random() - 0.5) * 3.0;
   e.tumbleVy = (Math.random() - 0.5) * 5.2;
-  if (!e.provoked) provokeCombine(e);
-  else if (typeof wantedReportCrime === 'function') {
-    wantedReportCrime(WANTED.tkWitnessHeat, 'tk_push', point || e.body.position);
+  const pushDir = spd > 0.01 ? { x: nx, y: 0, z: nz } : null;
+  if (dmg && dmg > 0) {
+    damageEnemy(e, dmg, point || e.body.position, pushDir);
+  } else if (e.faction === 'combine' && typeof stealthEvaluateCombatAlert === 'function') {
+    stealthEvaluateCombatAlert(e, point || e.body.position, pushDir, {
+      reason: 'tk_push',
+      heat: WANTED.tkWitnessHeat,
+      violent: true,
+    });
+  } else {
+    if (!e.provoked) provokeCombine(e);
+    else if (typeof wantedReportCrime === 'function') {
+      wantedReportCrime(WANTED.tkWitnessHeat, 'tk_push', point || e.body.position);
+    }
   }
-  if (dmg && dmg > 0) damageEnemy(e, dmg, point || e.body.position);
   if (!e.dead) ragdollStart(e, e.kbx, e.kbz, true);
   return true;
 }
@@ -2171,6 +2508,9 @@ function enemySendHome(e) {
   e.aiState = 'patrol';
   e.investigatePos = null; e.investigateT = 0; e.investigateScanT = 0;
   e.investigateScanning = false; e.investigateBlockedT = 0; e.investigateReason = '';
+  e.warnT = 0; e._warnedThisAlert = false;
+  e._burstLeft = 0; e._burstShotT = 0; e._suppressFireCd = 0;
+  e._coverPos = null; e._coverCheckT = 0;
   if (e._alertSprite) e._alertSprite.visible = false;
   e._alertMode = '';
   const b = e.body;
@@ -2235,6 +2575,7 @@ function spiderSpit(e, playerPos) {
 function updateSpits(dt, playerPos) {
   for (let i = spits.length - 1; i >= 0; i--) {
     const s = spits[i];
+    if (s.massPinned) continue;
     s.t += dt;
     s.vy -= GRAVITY * dt * 0.4; // floaty arc — slightly less than full gravity
     s.x += s.vx * dt; s.y += s.vy * dt; s.z += s.vz * dt;
@@ -2315,17 +2656,19 @@ const _shotMatRif = new THREE.MeshBasicMaterial({ color: 0xffc477, transparent: 
 const _shotMatDeflect = new THREE.MeshBasicMaterial({ color: 0xdffaff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
 const _gw = new THREE.Vector3(); // muzzle world position scratch
 
-function gunShot(e, playerPos) {
+function gunShot(e, targetPos, opts) {
   const p = e.body.position;
   let sx, sy, sz;
-  if (e.axe && e.axe.detached) { sx = p.x; sy = p.y + 1.2; sz = p.z; }
+  if (!e.weapon || (e.axe && e.axe.detached)) { sx = p.x; sy = p.y + 0.55; sz = p.z; }
   else { e.weapon.getWorldPosition(_gw); sx = _gw.x; sy = _gw.y; sz = _gw.z; }
   const g = e.stats.gun;
-  const dx = playerPos.x - sx, dy = (playerPos.y + 1.0) - sy, dz = playerPos.z - sz;
+  const aimYOff = (opts && opts.aimYOffset !== undefined) ? opts.aimYOffset : 1.0;
+  const dx = targetPos.x - sx, dy = (targetPos.y + aimYOff) - sy, dz = targetPos.z - sz;
   const dist = Math.hypot(dx, dy, dz) || 1;
   // moving enemies shoot worse — a strafing rifleman can't hose like a
   // planted one; _realSpd is measured displacement from updateEnemies
-  const spread = g.spread * (1 + Math.min(1.2, (e._realSpd || 0) * 0.22));
+  const spreadMult = (opts && opts.spreadMult) ? opts.spreadMult : 1.0;
+  const spread = g.spread * (1 + Math.min(1.2, (e._realSpd || 0) * 0.22)) * spreadMult;
   const jx = (Math.random() - 0.5) * 2 * spread;
   const jy = (Math.random() - 0.5) * 2 * spread;
   const jz = (Math.random() - 0.5) * 2 * spread;
@@ -2338,7 +2681,7 @@ function gunShot(e, playerPos) {
   shots.push({
     mesh, x: sx, y: sy, z: sz, vx, vy, vz,
     dmg: g.dmg, life: g.range / g.speed + 0.25, ox: sx, oz: sz,
-    shooter: e, reflected: false,
+    shooter: e, reflected: false, suppressive: !!(opts && opts.suppressive),
   });
   e._gunRecoil = 1.0;
   if (e.gltf && typeof charGLBTriggerOverlay === 'function') {
@@ -2356,6 +2699,7 @@ function updateShots(dt, playerPos) {
   const soak = 1 - 0.5 * pConceal;
   for (let i = shots.length - 1; i >= 0; i--) {
     const s = shots[i];
+    if (s.massPinned) continue;
     s.life -= dt;
     // substep so fast bolts can't tunnel through thin geometry
     const stepLen = Math.hypot(s.vx, s.vy, s.vz) * dt;
@@ -2424,6 +2768,127 @@ function updateShots(dt, playerPos) {
     s.mesh.position.set(s.x, s.y, s.z);
     s.mesh.lookAt(s.x + s.vx * 0.02, s.y + s.vy * 0.02, s.z + s.vz * 0.02);
   }
+}
+
+// ---------- Escalation & Enemy Tactics helpers ----------
+// Find a nearby cover corner (building / solid box) within maxR for riflemen.
+// Throttled per enemy (~1.1s cache) so zero measurable frame cost.
+function _findEnemyCoverSpot(e, threatPos, maxR) {
+  if (!e || !e.body || !threatPos) return null;
+  if ((e._coverCheckT || 0) > 0 && e._coverPos) return e._coverPos;
+  e._coverCheckT = 1.1;
+  const p = e.body.position;
+  const r = maxR || 15;
+  let best = null;
+  let bestScore = Infinity;
+
+  const evalCorner = (cx, cz, obsX, obsZ) => {
+    const de = Math.hypot(cx - p.x, cz - p.z);
+    if (de > r) return;
+    const dt = Math.hypot(cx - threatPos.x, cz - threatPos.z);
+    if (dt < 8.5 || dt > 27.5) return;
+    if (typeof enemyInsideBuilding === 'function' && enemyInsideBuilding(cx, cz, 0.45, p.y)) return;
+    // Avoid stacking on another rifleman's claimed corner
+    for (let i = 0; i < enemies.length; i++) {
+      const o = enemies[i];
+      if (o === e || o.dead || !o._coverPos) continue;
+      if (Math.hypot(o._coverPos.x - cx, o._coverPos.z - cz) < 2.4) return;
+    }
+    // Prefer corners slightly off the direct line behind the obstacle edge, near ideal 16m range
+    const toTx = threatPos.x - cx, toTz = threatPos.z - cz;
+    const toOx = obsX - cx, toOz = obsZ - cz;
+    const tl = Math.hypot(toTx, toTz) || 1;
+    const ol = Math.hypot(toOx, toOz) || 1;
+    const shieldDot = (toTx * toOx + toTz * toOz) / (tl * ol); // >0 means obstacle sits toward threat
+    const score = de * 0.9 + Math.abs(dt - 16.5) * 0.65 - shieldDot * 4.5;
+    if (score < bestScore) {
+      bestScore = score;
+      best = { x: cx, z: cz };
+    }
+  };
+
+  if (typeof forEachCollisionBox === 'function') {
+    forEachCollisionBox(p.x - r, p.x + r, p.z - r, p.z + r, (b) => {
+      if (!isFinite(b.minX + b.maxX + b.minZ + b.maxZ + b.y1)) return true;
+      if (b.y1 < p.y + 0.85 || b.y0 > p.y + 1.5) return true;
+      const bw = b.maxX - b.minX, bd = b.maxZ - b.minZ;
+      if (bw < 0.8 && bd < 0.8) return true;
+      const ocx = (b.minX + b.maxX) * 0.5, ocz = (b.minZ + b.maxZ) * 0.5;
+      const pad = 1.05;
+      evalCorner(b.minX - pad, b.minZ - pad, ocx, ocz);
+      evalCorner(b.maxX + pad, b.minZ - pad, ocx, ocz);
+      evalCorner(b.minX - pad, b.maxZ + pad, ocx, ocz);
+      evalCorner(b.maxX + pad, b.maxZ + pad, ocx, ocz);
+      return true;
+    });
+  }
+  if (typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER && MASTER_PLANNER.executed &&
+      MASTER_PLANNER.spatial && typeof MASTER_PLANNER.spatial.queryPoint === 'function') {
+    const hits = MASTER_PLANNER.spatial.queryPoint(p.x, p.z, ['building'], r);
+    for (let i = 0; i < hits.length; i++) {
+      const rec = hits[i];
+      const o = rec && rec.obb;
+      if (!o || (rec.data && rec.data.collapsed)) continue;
+      if (o.y1 < p.y + 0.85 || o.y0 > p.y + 1.5) continue;
+      const padX = o.hx + 1.1, padZ = o.hz + 1.1;
+      const corners = [[-padX, -padZ], [padX, -padZ], [-padX, padZ], [padX, padZ]];
+      for (let k = 0; k < 4; k++) {
+        const lx = corners[k][0], lz = corners[k][1];
+        const wx = o.x + lx * o.cos + lz * o.sin;
+        const wz = o.z - lx * o.sin + lz * o.cos;
+        evalCorner(wx, wz, o.x, o.z);
+      }
+    }
+  }
+  e._coverPos = best;
+  return best;
+}
+
+// True when another living Combine unit is actively engaging or holding attention near threatPos
+function _hasAllyHoldingAttention(e, threatPos) {
+  if (!e || !threatPos) return false;
+  for (let i = 0; i < enemies.length; i++) {
+    const o = enemies[i];
+    if (o === e || o.dead || o.held || o.faction !== 'combine') continue;
+    if (o.aiState !== 'chase' && o.aiState !== 'attack' && o.aiState !== 'search') continue;
+    const op = o.body && o.body.position;
+    if (!op) continue;
+    const d = Math.hypot(op.x - threatPos.x, op.z - threatPos.z);
+    if (d < 30) return true;
+  }
+  return false;
+}
+
+// Anti-swarm spacing: smooth lateral separation from nearby living enemies.
+// Returns { x: 0, z: 0, count: 0 } when investigating/moving alone so solo guards stay exact.
+function _computeAntiSwarmSeparation(e, mode) {
+  let sx = 0, sz = 0, count = 0;
+  if (!e || !e.body || !e.body.position) return { x: 0, z: 0, count: 0 };
+  const p = e.body.position;
+  const sepR = mode === 'chase' ? 2.6 : 2.85;
+  const sepR2 = sepR * sepR;
+  for (let i = 0; i < enemies.length; i++) {
+    const o = enemies[i];
+    if (o === e || o.dead || o.held || o.asleep || !o.body || !o.body.position) continue;
+    const op = o.body.position;
+    const dx = p.x - op.x, dz = p.z - op.z;
+    const d2 = dx * dx + dz * dz;
+    if (d2 >= sepR2) continue;
+    count++;
+    if (d2 < 0.0025) {
+      const ang = ((e._slotIdx || i) * 2.39996);
+      sx += Math.cos(ang);
+      sz += Math.sin(ang);
+    } else {
+      const d = Math.sqrt(d2);
+      const w = (sepR - d) / sepR;
+      sx += (dx / d) * w;
+      sz += (dz / d) * w;
+    }
+  }
+  const len = Math.hypot(sx, sz);
+  if (len > 1.0) { sx /= len; sz /= len; }
+  return { x: sx, z: sz, count };
 }
 
 let _enemySimT = 0;
@@ -2700,6 +3165,8 @@ function updateEnemies(dt, time, playerPos) {
       continue;
     }
     e.tkSlowT = Math.max(0, (e.tkSlowT || 0) - dt);
+    e._suppressFireCd = Math.max(0, (e._suppressFireCd || 0) - dt);
+    e._coverCheckT = Math.max(0, (e._coverCheckT || 0) - dt);
     // morale tick — fear decays, suppression wears off, rout hysteresis.
     // Monsters and bosses don't break.
     e.fear = Math.max(0, (e.fear || 0) - dt * 0.22);
@@ -2851,6 +3318,8 @@ function updateEnemies(dt, time, playerPos) {
     } else if (!e.routed && (isWantedPursuit || (wl > 0 && e.provoked && wState !== 'searching')) && dist < pursuitRange) {
       e.aiState = 'chase';
       let aimingAtPlayer = false;
+      const flankSign = e._flankSign || 1;
+      const lkp = (typeof wantedLastKnownPos === 'function') ? wantedLastKnownPos() : null;
       const hutIn = typeof campHutAt === 'function' ? campHutAt(p.x, p.y - e.lift, p.z) : null;
       if (hutIn) {
         const ddx = hutIn.doorX - p.x, ddz = hutIn.doorZ - p.z;
@@ -2861,55 +3330,175 @@ function updateEnemies(dt, time, playerPos) {
         const gunLos = canGun && (typeof losBlocked !== 'function' || !losBlocked(p.x, p.y + 0.55, p.z, playerPos.x, playerPos.y + 1.15, playerPos.z));
         if (gunLos) {
           aimingAtPlayer = true;
-          e.attackCd -= dt;
-          if (e.attackCd <= 0) {
-            if (!e._fireWindup) {
-              // Brief pre-fire telegraph glint so the player can dodge or TK-interrupt
-              e._fireWindup = 0.24;
-              if (e.weapon && typeof fxMuzzle === 'function') {
-                e.weapon.getWorldPosition(_gw);
-                fxMuzzle(_gw.x, _gw.y, _gw.z, e.kind === 'rifleman' ? 0xffd080 : 0x77ddff);
+          const isCopWarn = e.kind === 'cop' && (e.warnT || 0) > 0;
+          if (isCopWarn) {
+            // Police stand-down warning on non-violent visible TK: hold fire briefly, skip if player turns violent
+            if (typeof wantedIsViolent === 'function' && wantedIsViolent()) {
+              e.warnT = 0;
+            } else {
+              e.warnT = Math.max(0, e.warnT - dt);
+              e._fireWindup = 0;
+              const radial = dist < 8.5 ? -0.45 : dist > 13.5 ? 0.55 : 0.0;
+              mx = -dz / dist * 0.28 * flankSign + dx / dist * radial;
+              mz = dx / dist * 0.28 * flankSign + dz / dist * radial;
+            }
+          }
+          if (!(e.kind === 'cop' && (e.warnT || 0) > 0)) {
+            if (e.kind === 'rifleman') {
+              // Rifleman: controlled 3-round bursts + cover corner preference
+              if ((e._burstLeft || 0) > 0) {
+                e._burstShotT = (e._burstShotT || 0) - dt;
+                if (e._burstShotT <= 0) {
+                  e._burstLeft--;
+                  e._burstShotT = 0.16;
+                  e.swingT = SWING_TIME;
+                  gunShot(e, playerPos, { spreadMult: 0.85 });
+                  if (e._burstLeft <= 0) e.attackCd = 1.65;
+                }
+              } else {
+                e.attackCd -= dt;
+                if (e.attackCd <= 0) {
+                  if (!e._fireWindup) {
+                    e._fireWindup = 0.22;
+                    if (e.weapon && typeof fxMuzzle === 'function') {
+                      e.weapon.getWorldPosition(_gw);
+                      fxMuzzle(_gw.x, _gw.y, _gw.z, 0xffd080);
+                    }
+                  } else {
+                    e._fireWindup -= dt;
+                    if (e._fireWindup <= 0) {
+                      e._fireWindup = 0;
+                      e._burstLeft = 3;
+                      e._burstShotT = 0;
+                    }
+                  }
+                }
+              }
+              const cov = _findEnemyCoverSpot(e, playerPos, 15);
+              if (cov) {
+                const cdx = cov.x - p.x, cdz = cov.z - p.z;
+                const cd = Math.hypot(cdx, cdz);
+                if (cd > 1.35) {
+                  mx = (cdx / cd) * 0.82;
+                  mz = (cdz / cd) * 0.82;
+                } else {
+                  // Hold corner with minimal peek sway
+                  mx = -dz / dist * 0.18 * flankSign;
+                  mz = dx / dist * 0.18 * flankSign;
+                }
+              } else {
+                const radial = dist < 13.0 ? -0.50 : dist > 23.0 ? 0.65 : 0.0;
+                mx = -dz / dist * 0.42 * flankSign + dx / dist * radial;
+                mz = dx / dist * 0.42 * flankSign + dz / dist * radial;
               }
             } else {
-              e._fireWindup -= dt;
-              if (e._fireWindup <= 0) {
-                e._fireWindup = 0;
-                e.attackCd = e.stats.gun.rate;
-                e.swingT = SWING_TIME;
-                gunShot(e, playerPos);
+              // Cop / other gun units: telegraphed single shots + lateral strafe
+              e.attackCd -= dt;
+              if (e.attackCd <= 0) {
+                if (!e._fireWindup) {
+                  e._fireWindup = 0.24;
+                  if (e.weapon && typeof fxMuzzle === 'function') {
+                    e.weapon.getWorldPosition(_gw);
+                    fxMuzzle(_gw.x, _gw.y, _gw.z, e.kind === 'rifleman' ? 0xffd080 : 0x77ddff);
+                  }
+                } else {
+                  e._fireWindup -= dt;
+                  if (e._fireWindup <= 0) {
+                    e._fireWindup = 0;
+                    e.attackCd = e.stats.gun.rate;
+                    e.swingT = SWING_TIME;
+                    gunShot(e, playerPos);
+                  }
+                }
+              }
+              const rangeMid = e.stats.gun.range * 0.55;
+              const radial = dist < rangeMid * 0.7 ? -0.55 : dist > rangeMid * 1.3 ? 0.85 : 0.20;
+              mx = -dz / dist * 0.45 * flankSign + dx / dist * radial;
+              mz = dx / dist * 0.45 * flankSign + dz / dist * radial;
+            }
+          }
+        } else {
+          e._fireWindup = 0;
+          e._burstLeft = 0;
+          if (e.kind === 'spider') {
+            e.attackCd -= dt;
+            if (e.attackCd <= 0 && dist <= SPIDER_SPIT.range) {
+              e.attackCd = e.stats.attackCd;
+              e.spitN = (e.spitN || 0) + 1;
+              e.swingT = SWING_TIME;
+              if (e.spitN >= SPIDER_SPIT.every) {
+                e.spitN = 0;
+                spiderSpit(e, playerPos);
               }
             }
           }
-          const rangeMid = e.stats.gun.range * 0.55;
-          const radial = dist < rangeMid * 0.7 ? -0.55 : dist > rangeMid * 1.3 ? 0.85 : 0.20;
-          mx = -dz / dist * 0.45 + dx / dist * radial;
-          mz = dx / dist * 0.45 + dz / dist * radial;
-        } else {
-        e._fireWindup = 0;
-        if (e.kind === 'spider') {
-          e.attackCd -= dt;
-          if (e.attackCd <= 0 && dist <= SPIDER_SPIT.range) {
-            e.attackCd = e.stats.attackCd;
-            e.spitN = (e.spitN || 0) + 1;
-            e.swingT = SWING_TIME;
-            if (e.spitN >= SPIDER_SPIT.every) {
-              e.spitN = 0;
-              spiderSpit(e, playerPos);
+          if (e.thrower && dist <= 14) {
+            aimingAtPlayer = true;
+            e.attackCd -= dt;
+            if (e.attackCd <= 0) {
+              e.attackCd = e.stats.attackCd * 1.5;
+              e.swingT = SWING_TIME;
+              barbarianThrow(e, playerPos);
             }
+            mx = -dz / dist * 0.4; mz = dx / dist * 0.4;
+          } else if (e.kind === 'rifleman' && e.stats.gun && !(e.axe && e.axe.detached)) {
+            // Rifleman without direct LOS: hold cover/overwatch and suppress last-known position instead of charging blindly
+            const holdTarget = lkp || playerPos;
+            const ldx = holdTarget.x - p.x, ldz = holdTarget.z - p.z;
+            const ld = Math.hypot(ldx, ldz) || 1;
+            const canSupLkp = !!(lkp && ld <= e.stats.gun.range && ld >= 4.5 &&
+              (typeof losBlocked !== 'function' || !losBlocked(p.x, p.y + 0.55, p.z, lkp.x, lkp.y + 1.0, lkp.z)));
+            if (canSupLkp && e._suppressFireCd <= 0) {
+              e._suppressFireCd = 2.1;
+              e.swingT = SWING_TIME;
+              gunShot(e, lkp, { spreadMult: 1.45, aimYOffset: 1.15, suppressive: true });
+            }
+            const cov = _findEnemyCoverSpot(e, holdTarget, 15);
+            if (cov && Math.hypot(cov.x - p.x, cov.z - p.z) > 1.4) {
+              const cdx = cov.x - p.x, cdz = cov.z - p.z, cd = Math.hypot(cdx, cdz) || 1;
+              mx = (cdx / cd) * 0.85;
+              mz = (cdz / cd) * 0.85;
+            } else if (ld > 20.0) {
+              mx = (ldx / ld) * 0.78 + (-ldz / ld) * 0.22 * flankSign;
+              mz = (ldz / ld) * 0.78 + (ldx / ld) * 0.22 * flankSign;
+            } else if (ld < 10.5) {
+              mx = (-ldx / ld) * 0.35 + (-ldz / ld) * 0.45 * flankSign;
+              mz = (-ldz / ld) * 0.35 + (ldx / ld) * 0.45 * flankSign;
+            } else {
+              mx = (-ldz / ld) * 0.35 * flankSign;
+              mz = (ldx / ld) * 0.35 * flankSign;
+            }
+            if (canSupLkp) face = Math.atan2(ldx, ldz);
+          } else if (e.kind === 'enforcer') {
+            // Enforcer: frontline pressure — flanks laterally when another unit holds attention,
+            // maintaining full sprint speed to flush the player out of cover
+            if (_hasAllyHoldingAttention(e, playerPos) && dist > 5.5) {
+              const flankW = dist > 14 ? 0.58 : 0.45;
+              mx = dx / dist + (-dz / dist) * flankSign * flankW;
+              mz = dz / dist + (dx / dist) * flankSign * flankW;
+              const ml = Math.hypot(mx, mz) || 1;
+              mx /= ml; mz /= ml;
+            } else {
+              mx = dx / dist; mz = dz / dist;
+            }
+          } else {
+            // Cops / standard pursuers: slight lane offset so squads don't single-file
+            const laneOff = (e.faction === 'combine' && dist > 5.0) ? 0.18 * flankSign : 0;
+            mx = dx / dist + (-dz / dist) * laneOff;
+            mz = dz / dist + (dx / dist) * laneOff;
+            const ml = Math.hypot(mx, mz) || 1;
+            if (ml > 1.0) { mx /= ml; mz /= ml; }
           }
         }
-        if (e.thrower && dist <= 14) {
-          aimingAtPlayer = true;
-          e.attackCd -= dt;
-          if (e.attackCd <= 0) {
-            e.attackCd = e.stats.attackCd * 1.5;
-            e.swingT = SWING_TIME;
-            barbarianThrow(e, playerPos);
+        // Anti-swarm spacing during pursuit so enemies fan out instead of clumping
+        if (e.aiState === 'chase' && dist > e.stats.attackRange + 0.6) {
+          const sep = _computeAntiSwarmSeparation(e, 'chase');
+          if (sep.count > 0) {
+            mx += sep.x * 0.85;
+            mz += sep.z * 0.85;
+            const ml = Math.hypot(mx, mz);
+            if (ml > 1.0) { mx /= ml; mz /= ml; }
           }
-          mx = -dz / dist * 0.4; mz = dx / dist * 0.4;
-        } else {
-          mx = dx / dist; mz = dz / dist;
-        }
         }
       } else {
         e.aiState = 'attack';
@@ -2956,19 +3545,71 @@ function updateEnemies(dt, time, playerPos) {
       }
     } else if (isWantedSearch && (typeof wantedLastKnownPos === 'function') && wantedLastKnownPos()) {
       // Searching cooldown state: sweep toward and around the player's last known position
+      // with role-based standoff/flanks and anti-swarm spacing
       const lkp = wantedLastKnownPos();
       const ldx = lkp.x - p.x, ldz = lkp.z - p.z;
       const ld = Math.hypot(ldx, ldz);
       if (ld < 58) {
         e.aiState = 'search';
-        if (ld > 5.5) {
-          mx = ldx / ld; mz = ldz / ld;
-          face = Math.atan2(mx, mz);
+        const flankSign = e._flankSign || 1;
+        const sep = _computeAntiSwarmSeparation(e, 'search');
+        if (e.kind === 'rifleman' && e.stats.gun && !(e.axe && e.axe.detached)) {
+          // Rifleman holds perimeter overwatch on LKP and fires occasional suppressive bursts early in search
+          const sFrac = (typeof wantedSearchFrac === 'function') ? wantedSearchFrac() : 0;
+          const canSup = sFrac > 0.55 && ld <= e.stats.gun.range && ld >= 5.0 &&
+            (typeof losBlocked !== 'function' || !losBlocked(p.x, p.y + 0.55, p.z, lkp.x, lkp.y + 1.0, lkp.z));
+          if (canSup && e._suppressFireCd <= 0) {
+            e._suppressFireCd = 2.4;
+            e.swingT = SWING_TIME;
+            gunShot(e, lkp, { spreadMult: 1.5, aimYOffset: 1.15, suppressive: true });
+          }
+          if (ld > 18.0) {
+            mx = (ldx / (ld || 1)) * 0.78;
+            mz = (ldz / (ld || 1)) * 0.78;
+          } else if (ld < 10.0) {
+            mx = (-ldx / (ld || 1)) * 0.4 + (-ldz / (ld || 1)) * 0.45 * flankSign;
+            mz = (-ldz / (ld || 1)) * 0.4 + (ldx / (ld || 1)) * 0.45 * flankSign;
+          } else {
+            e.searchAng = (e.searchAng || 0) + dt * 0.55 * flankSign;
+            mx = (-ldz / (ld || 1)) * 0.35 * flankSign;
+            mz = (ldx / (ld || 1)) * 0.35 * flankSign;
+          }
+          face = Math.atan2(ldx, ldz);
+        } else if (e.kind === 'enforcer') {
+          // Enforcer sweeps flanked cover offset around LKP
+          const fx = lkp.x + (-ldz / (ld || 1)) * flankSign * 4.2;
+          const fz = lkp.z + (ldx / (ld || 1)) * flankSign * 4.2;
+          const fdx = fx - p.x, fdz = fz - p.z, fd = Math.hypot(fdx, fdz);
+          if (fd > 4.2) {
+            mx = fdx / fd; mz = fdz / fd;
+            face = Math.atan2(mx, mz);
+          } else {
+            e.searchAng = (e.searchAng || 0) + dt * 1.1 * flankSign;
+            mx = Math.cos(e.searchAng) * 0.7;
+            mz = Math.sin(e.searchAng) * 0.7;
+            face = Math.atan2(mx, mz);
+          }
         } else {
-          e.searchAng = (e.searchAng || 0) + dt * 1.15;
-          mx = Math.cos(e.searchAng) * 0.65;
-          mz = Math.sin(e.searchAng) * 0.65;
-          face = Math.atan2(mx, mz);
+          if (ld > 5.5) {
+            const slotAngle = ((e._slotIdx || 0) * 1.45);
+            const sxOff = sep.count > 0 ? Math.cos(slotAngle) * 2.2 : 0;
+            const szOff = sep.count > 0 ? Math.sin(slotAngle) * 2.2 : 0;
+            const tdx = (lkp.x + sxOff) - p.x, tdz = (lkp.z + szOff) - p.z;
+            const td = Math.hypot(tdx, tdz) || 1;
+            mx = tdx / td; mz = tdz / td;
+            face = Math.atan2(mx, mz);
+          } else {
+            e.searchAng = (e.searchAng || 0) + dt * 1.15 * flankSign;
+            mx = Math.cos(e.searchAng) * 0.65;
+            mz = Math.sin(e.searchAng) * 0.65;
+            face = Math.atan2(mx, mz);
+          }
+        }
+        if (sep.count > 0) {
+          mx += sep.x * 0.85;
+          mz += sep.z * 0.85;
+          const ml = Math.hypot(mx, mz);
+          if (ml > 1.0) { mx /= ml; mz /= ml; }
         }
         if (wallHit && (mx * wallHit.nx + mz * wallHit.nz) < 0) {
           const dot = mx * wallHit.nx + mz * wallHit.nz;
@@ -2993,6 +3634,7 @@ function updateEnemies(dt, time, playerPos) {
       const idx = ip.x - p.x, idz = ip.z - p.z;
       const idist = Math.hypot(idx, idz);
       e.aiState = 'investigate';
+      const sep = _computeAntiSwarmSeparation(e, 'investigate');
       if (!e.investigateScanning) {
         e.investigateT -= dt;
         if (idist <= arriveD || (e.investigateBlockedT || 0) >= 1.8) {
@@ -3002,10 +3644,17 @@ function updateEnemies(dt, time, playerPos) {
         } else if (e.investigateT <= 0) {
           e.investigatePos = null;
           e.investigateScanning = false;
+          e.investigateReason = '';
           e.aiState = 'patrol';
         } else {
           mx = idx / (idist || 1);
           mz = idz / (idist || 1);
+          if (sep.count > 0) {
+            mx += sep.x * 0.85;
+            mz += sep.z * 0.85;
+            const ml = Math.hypot(mx, mz);
+            if (ml > 1.0) { mx /= ml; mz /= ml; }
+          }
           if (wallHit && (mx * wallHit.nx + mz * wallHit.nz) < 0) {
             e.investigateBlockedT = (e.investigateBlockedT || 0) + dt;
             const dot = mx * wallHit.nx + mz * wallHit.nz;
@@ -3028,6 +3677,10 @@ function updateEnemies(dt, time, playerPos) {
           e.investigateReason = '';
           e.aiState = 'patrol';
         } else {
+          if (sep.count > 0) {
+            mx = sep.x * 0.3;
+            mz = sep.z * 0.3;
+          }
           const u = 1 - (e.investigateScanT / Math.max(0.1, scanDur));
           face = (e._investigateBaseYaw || 0) + Math.sin(u * Math.PI * 2.0) * 0.95;
         }
@@ -3287,6 +3940,7 @@ function updateEnemies(dt, time, playerPos) {
 // amber '?' when suspicious/investigating or searching, red '!' during hostile pursuit.
 // Zero draw calls while patrolling (sprite stays hidden until alerted).
 let _alertMatAmber = null;
+let _alertMatWarn = null;
 let _alertMatRed = null;
 function _makeAlertSpriteMat(symbol, bgHex, fgHex) {
   if (typeof document === 'undefined' || !document.createElement) return null;
@@ -3317,6 +3971,7 @@ function _updateEnemyAlertIcon(e, time) {
   let want = '';
   if (!e.dead && e.vis && !e.asleep) {
     if (e.aiState === 'investigate' || e.aiState === 'search') want = 'amber';
+    else if (e.kind === 'cop' && (e.warnT || 0) > 0 && (e.aiState === 'chase' || e.aiState === 'attack')) want = 'warn';
     else if (e.aiState === 'chase' || e.aiState === 'attack') want = 'red';
   }
   if (!want) {
@@ -3326,11 +3981,13 @@ function _updateEnemyAlertIcon(e, time) {
   }
   if (!_alertMatAmber) {
     _alertMatAmber = _makeAlertSpriteMat('?', 'rgba(26,18,6,0.86)', '#ffbe44');
+    _alertMatWarn = _makeAlertSpriteMat('!', 'rgba(36,24,6,0.90)', '#ffbe44');
     _alertMatRed = _makeAlertSpriteMat('!', 'rgba(34,8,8,0.88)', '#ff5544');
   }
-  if (!_alertMatAmber || !_alertMatRed) return;
+  if (!_alertMatAmber || !_alertMatRed || !_alertMatWarn) return;
+  const mat = want === 'red' ? _alertMatRed : (want === 'warn' ? _alertMatWarn : _alertMatAmber);
   if (!e._alertSprite) {
-    const sp = new THREE.Sprite(want === 'red' ? _alertMatRed : _alertMatAmber);
+    const sp = new THREE.Sprite(mat);
     sp.scale.set(0.46, 0.46, 1);
     sp.position.set(0, 2.38, 0);
     sp.renderOrder = 8;
@@ -3338,7 +3995,7 @@ function _updateEnemyAlertIcon(e, time) {
     e._alertSprite = sp;
     e._alertMode = want;
   } else if (e._alertMode !== want) {
-    e._alertSprite.material = want === 'red' ? _alertMatRed : _alertMatAmber;
+    e._alertSprite.material = mat;
     e._alertMode = want;
   }
   e._alertSprite.visible = true;

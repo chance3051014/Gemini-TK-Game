@@ -155,9 +155,9 @@ function initUI() {
       const cur = typeof gfxTierName === 'function' ? gfxTierName() : 'medium';
       applyGraphicsQuality(order[(order.indexOf(cur) + 1) % order.length]);
     }
-    if (e.code === 'KeyM' && !e.repeat) {
+    if (e.code === 'KeyN' && !e.repeat) {
       const m = audioMute();
-      refs.muteTag.textContent = m ? 'MUTED [M]' : '';
+      refs.muteTag.textContent = m ? 'MUTED [N]' : '';
     }
   });
   uiSetResources(envResources);
@@ -211,8 +211,10 @@ function uiSetLock(locked) {
     refs.confirm.style.display = 'none';
     if (player.dead) refs.death.style.display = 'none';
   } else {
-    // NPC trade dialog owns the screen while open — don't stack PAUSED on it
+    // NPC trade dialog or Mentor reveal choice owns the screen while open — don't stack PAUSED on it
     if (typeof uiModalOpen !== 'undefined' && uiModalOpen) return;
+    if (typeof isEastForestCutsceneActive === 'function' && isEastForestCutsceneActive()) return;
+    if (typeof isNorthLiaisonActive === 'function' && isNorthLiaisonActive()) return;
     if (player.dead) refs.death.style.display = 'flex';
     else refs.pause.style.display = 'flex';
   }
@@ -396,8 +398,18 @@ function uiUpdate(dt) {
     const seismic = typeof tk !== 'undefined' && tk.held && tk.held.cluster && tk.held.cluster.blocks.length > 1;
     const wpActive = (typeof fpWeapon !== 'undefined' && fpWeapon && fpWeapon.active !== 'none' && fpWeapon.equipW > 0.45 && fpWeapon.tkTuck < 0.45)
       ? fpWeapon.active : null;
-    if (seismic || heavy || smallMulti || tether || (typeof tk !== 'undefined' && tk.held)) {
+    if (typeof isDebrisBallCharging === 'function' && isDebrisBallCharging()) {
+      const dbs = typeof getDebrisBallState === 'function' ? getDebrisBallState() : null;
+      const dStr = dbs ? dbs.diameter.toFixed(1) + 'm' : '';
+      const mStr = dbs && dbs.mass >= 1000 ? (dbs.mass / 1000).toFixed(1) + 't' : (dbs ? Math.round(dbs.mass) + 'kg' : '');
+      refs.modeTag.textContent = `DEBRIS BALL · ${dStr} · ${mStr} [RELEASE]`;
+      refs.modeTag.className = 'pull';
+    } else if (seismic || heavy || smallMulti || tether || (typeof tk !== 'undefined' && tk.held)) {
       refs.modeTag.textContent = seismic ? 'TK SEISMIC' : smallMulti ? ('TK MULTI ×' + tk.held.members.length) : heavy ? 'TK HEAVY' : tether ? 'TK TETHER' : pull ? 'TK PULL' : 'TK HOLD';
+      refs.modeTag.className = 'pull';
+    } else if (typeof invIsDebrisBallEquipped === 'function' && invIsDebrisBallEquipped()) {
+      const bm = typeof tkActiveMod === 'function' ? tkActiveMod('debrisBall') : 'burst';
+      refs.modeTag.textContent = bm === 'heavy' ? 'BALL · HEAVY MASS [HOLD LMB]' : 'BALL · BURST [HOLD LMB]';
       refs.modeTag.className = 'pull';
     } else if (typeof invIsShieldEquipped === 'function' && invIsShieldEquipped()) {
       const sm = typeof tkActiveMod === 'function' ? tkActiveMod('shield') : 'wide';
@@ -414,7 +426,8 @@ function uiUpdate(dt) {
       refs.modeTag.textContent = 'WAR CLUB [7/X]';
       refs.modeTag.className = 'push';
     } else {
-      refs.modeTag.textContent = pull ? 'TK PULL' : 'TK PUSH · [1]GRVL [2]SHLD';
+      const bUnlocked = typeof skillUnlocked === 'function' && skillUnlocked('debrisBall');
+      refs.modeTag.textContent = pull ? 'TK PULL' : (bUnlocked ? 'TK PUSH · [1]GRVL [2]SHLD [3]BALL' : 'TK PUSH · [1]GRVL [2]SHLD');
       refs.modeTag.className = pull ? 'pull' : 'push';
     }
     // Compact stealth visibility HUD (HIDDEN / DIM / LIT / SUSPICIOUS / SPOTTED)

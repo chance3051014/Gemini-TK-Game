@@ -391,30 +391,43 @@ function updatePlayer(dt, time) {
 
 function _playerSurface(onSupport) {
   const px = player.pos.x, py = player.pos.y, pz = player.pos.z;
-  // 1) Arched south river bridge deck (z = 346..400, |x| <= 8.6)
-  if (pz >= 345.5 && pz <= 400.5 && Math.abs(px) <= 8.8 && py >= -0.25) {
+  const sCfg = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG) ? SOUTH_RIVER_CFG : null;
+  const bz0 = sCfg ? sCfg.bridgeZ0 : 696;
+  const bz1 = sCfg ? sCfg.bridgeZ1 : 750;
+  const apprZ0 = sCfg ? sCfg.bridgeApproachZ0 : 680;
+  const apprZ1 = sCfg ? sCfg.southApproachZ1 : 808;
+  const carveZ0 = sCfg ? sCfg.carveMinZ : 684;
+  // 1) Arched south river bridge deck (z = 696..750, |x| <= 8.6)
+  if (pz >= bz0 - 0.5 && pz <= bz1 + 0.5 && Math.abs(px) <= 8.8 && py >= -0.25) {
     return 'bridge';
   }
   // 2) Shallow water / river shoreline
-  if (py < WATER_Y + 0.3 || (pz >= 334 && py < -1.42)) return 'water';
+  if (py < WATER_Y + 0.3 || (pz >= carveZ0 && py < -1.42)) return 'water';
   if (onSupport) return 'sidewalk';
-  // 3) Paved roads & sidewalks (city streets, river-town Main St, connector, bridge approaches)
+  // 3) Paved roads & sidewalks (city streets, 4-band transition roads, river-town Main St, bridge approaches)
   if (typeof isRoad === 'function' && isRoad(px, pz)) return 'asphalt';
-  if (pz >= 210 && pz <= 458) {
+  if (pz >= 210 && pz <= apprZ1) {
     // River-town Main Street + sidewalks
     if (typeof townMainStreetZ === 'function' && Math.abs(px) <= 148) {
       const dMain = Math.abs(pz - townMainStreetZ(px));
       if (dMain <= 5.4) return 'asphalt';
       if (dMain <= 8.2) return 'sidewalk';
     }
-    // North connector from city spine (z=210) to Main Street (z=314) & bridge north/south approaches
-    if (typeof townConnectorX === 'function' && pz <= 346) {
+    // 4-band North-South connector from city spine (z=210) to Main Street & bridge approaches
+    if (typeof townConnectorX === 'function' && pz <= bz0) {
       const dxConn = Math.abs(px - townConnectorX(pz));
-      if (dxConn <= 6.2) return 'asphalt';
-      if (dxConn <= 9.2) return 'sidewalk';
+      if (dxConn <= 6.8) return 'asphalt';
+      if (dxConn <= 9.8) return 'sidewalk';
     }
-    if (pz >= 330 && pz <= 458 && Math.abs(px) <= 6.2) return 'asphalt';
-    if (pz >= 330 && pz <= 458 && Math.abs(px) <= 8.8) return 'sidewalk';
+    // Band 2–4 cross-roads (z = 264, 326, 424, 516) and side patrol loops (|x| = 84, z = 326..516)
+    if (Math.abs(px) <= 112 && (Math.abs(pz - 264) <= 5.0 || Math.abs(pz - 326) <= 4.8 || Math.abs(pz - 424) <= 4.8 || Math.abs(pz - 516) <= 4.8)) {
+      return 'asphalt';
+    }
+    if (pz >= 322 && pz <= 520 && Math.abs(Math.abs(px) - 84) <= 4.6) {
+      return 'asphalt';
+    }
+    if (pz >= apprZ0 && pz <= apprZ1 && Math.abs(px) <= 6.2) return 'asphalt';
+    if (pz >= apprZ0 && pz <= apprZ1 && Math.abs(px) <= 8.8) return 'sidewalk';
     return 'grass';
   }
   // 4) Brutalist city paved urban lots/plazas (z < 210)
@@ -2325,6 +2338,7 @@ const _FP_ACTION_DUR = {
   heavy_throw: 0.50,
   gravel_flick: 0.22,
   gravel_reload: 1.10,
+  debris_ball_release: 0.42,
 };
 
 // Trigger a responsive first-person rebel hand animation or physical impulse.
@@ -2380,6 +2394,9 @@ function fpTriggerImpulse(kind, strength) {
   } else if (actName === 'gravel_reload') {
     _fpSpr.dipV += 2.2 * s;
     _fpSpr.pitchV -= 1.8 * s;
+  } else if (actName === 'debris_ball_release') {
+    _fpSpr.kickV += 4.2 * s;
+    _fpSpr.pitchV -= 2.4 * s;
   }
 }
 
@@ -2393,6 +2410,7 @@ function fpEquipWeapon(kind) {
   const k = (kind === 'gun' || kind === 'club') ? kind : 'none';
   if (k !== 'none' && typeof invUnequipGravel === 'function') invUnequipGravel();
   if (k !== 'none' && typeof invUnequipShield === 'function') invUnequipShield();
+  if (k !== 'none' && typeof invUnequipDebrisBall === 'function') invUnequipDebrisBall();
   if (fpWeapon.desired === k && fpWeapon.active === k && fpWeapon.transition === 'idle') return false;
   fpWeapon.desired = k;
   if (k !== 'none') fpWeapon.lastEquipped = k;
@@ -2895,13 +2913,31 @@ function _fpEvalActionDelta(act, side) {
       d.py = -0.024 * gather * s;
       d.rx = -0.08 * gather * s;
     }
+  } else if (act.name === 'debris_ball_release') {
+    // Calm, deliberate forward pointing flick toward the reticle from the raised index-finger hold
+    const poise = u < 0.24 ? _fpBell(u / 0.24, 0.50) : 0;
+    const flick = _fpBell(u, 0.36);
+    const settle = _fpBell(u, 0.70);
+    if (isR) {
+      d.px = (-0.036 * flick - 0.012 * settle) * s;
+      d.py = (0.092 * poise + 0.028 * flick - 0.048 * settle) * s;
+      d.pz = (-0.045 * poise - 0.135 * flick - 0.030 * settle) * s;
+      d.rx = (0.28 * poise - 0.42 * flick - 0.16 * settle) * s;
+      d.ry = (0.14 * flick) * s;
+      d.rz = (-0.18 * flick) * s;
+      d.forearmRoll = (-0.14 * flick) * s;
+      d.wristX = (0.18 * poise - 0.56 * flick) * s;
+      d.wristZ = (-0.08 * flick) * s;
+    } else {
+      d.pz = 0.016 * flick * s;
+    }
   }
   return d;
 }
 
 // Commit validated procedural bone rotations onto the named Skeleton bones
 // (never writes NaN/Infinity/non-positive scale).
-function _fpApplyArmRig(arm, tremor, time) {
+function _fpApplyArmRig(arm, tremor, time, pointW) {
   const p = arm.pose;
   const s = arm.side;
   const t = Number.isFinite(time) ? time : 0;
@@ -2942,6 +2978,7 @@ function _fpApplyArmRig(arm, tremor, time) {
   const splay = Math.max(-0.12, Math.min(1.18, safe(p.splay, 0.14)));
   const wpGunW = (s > 0 && fpWeapon && fpWeapon.active === 'gun')
     ? Math.max(0, Math.min(1, fpWeapon.equipW * (1 - fpWeapon.tkTuck))) : 0;
+  const ptW = (s > 0 && Number.isFinite(pointW)) ? Math.max(0, Math.min(1, pointW)) : 0;
   for (let i = 0; i < arm.fingers.length; i++) {
     const f = arm.fingers[i];
     const sp = f.spec;
@@ -2954,9 +2991,14 @@ function _fpApplyArmRig(arm, tremor, time) {
       const trigCurl = 0.34 + (fpWeapon.triggerPull || 0) * 0.44;
       c = c * (1 - wpGunW) + trigCurl * wpGunW;
     }
+    // Single raised index finger pose for Slot [3] Debris Ball charge & calm pointing release
+    if (ptW > 0.005) {
+      const ptTarget = (i === 0) ? -0.14 : (1.06 + (i - 1) * 0.05);
+      c = c * (1 - ptW) + ptTarget * ptW;
+    }
     // Negative X rotation curls finger bones cleanly toward palm (-Y)
     f.mcp.rotation.x = -c * 0.88;
-    f.mcp.rotation.y = -s * (sp.splay * (0.62 + splay * 1.48));
+    f.mcp.rotation.y = -s * (sp.splay * (0.62 + splay * 1.48)) * (1 - ptW * 0.78);
     f.mcp.rotation.z = 0;
     f.pip.rotation.x = -Math.max(-0.14, c * 1.08);
     f.dip.rotation.x = -Math.max(-0.08, c * 0.76);
@@ -2964,8 +3006,12 @@ function _fpApplyArmRig(arm, tremor, time) {
 
   // Named opposable thumb bones (thumb_cmc, thumb_mcp, thumb_ip)
   // Apply opposition & spread relative to thumb_cmc's bind orientation
-  const tCurl = Math.max(-0.22, Math.min(1.12, safe(p.thumbCurl, 0.26)));
-  const tSpread = Math.max(0.05, Math.min(1.15, safe(p.thumbSpread, 0.34)));
+  let tCurl = Math.max(-0.22, Math.min(1.12, safe(p.thumbCurl, 0.26)));
+  let tSpread = Math.max(0.05, Math.min(1.15, safe(p.thumbSpread, 0.34)));
+  if (ptW > 0.005) {
+    tCurl = tCurl * (1 - ptW) + 0.74 * ptW;
+    tSpread = tSpread * (1 - ptW) + 0.22 * ptW;
+  }
   const tMicro = Math.sin(t * 1.65 + s * 1.4) * 0.022;
   const br = arm.thumb.cmc.userData.bindRot;
   arm.thumb.cmc.rotation.set(
@@ -3046,23 +3092,30 @@ function fpUpdateRebelHands(dt, swing, sprintK, idleSway, time) {
   ));
   const isTetherArmed = !!(hasTk && tk.tetherSrc && !held);
   const massTension = held ? Math.min(1, Math.log10(1 + Math.max(0, heldMass)) / 3.1) : 0;
+  const dbCharging = typeof isDebrisBallCharging === 'function' && isDebrisBallCharging();
+  const dbState = (dbCharging && typeof getDebrisBallState === 'function') ? getDebrisBallState() : null;
+  const dbFrac = dbState ? Math.max(0, Math.min(1, dbState.chargeFrac || 0)) : 0;
 
   // Smooth continuous blend weights
   bl.holdR = _fpDamp(bl.holdR, (held || isTetherArmed) ? 1 : 0, 15, h);
   bl.holdL = _fpDamp(bl.holdL, isHeavyHold ? 1 : (held && (pullMode || massTension > 0.42)) ? 0.55 : (isTetherArmed ? 0.25 : 0), 13, h);
   bl.heavyHold = _fpDamp(bl.heavyHold, isHeavyHold ? 1 : 0, 11, h);
   bl.heavyReady = _fpDamp(bl.heavyReady, (heavyMode && !held) ? 1 : 0, 11, h);
+  bl.debrisBall = _fpDamp(bl.debrisBall || 0, dbCharging ? 1 : 0, 14, h);
   bl.pullMode = _fpDamp(bl.pullMode, pullMode ? 1 : 0, 12, h);
-  bl.sprint = _fpDamp(bl.sprint, (held ? 0.25 : 1) * sprintK, 12, h);
+  bl.sprint = _fpDamp(bl.sprint, (held || dbCharging ? 0.25 : 1) * sprintK, 12, h);
   bl.hover = _fpDamp(bl.hover, player.hover ? 1 : 0, 8, h);
   bl.air = _fpDamp(bl.air, (!player.grounded && !player.hover) ? 1 : 0, 9, h);
   bl.glowPulse = Math.max(0, bl.glowPulse - h * 3.4);
 
-  // Subtle multi-harmonic exertion tremor proportional to held weight
+  // Subtle multi-harmonic exertion tremor proportional to held weight / ball charge
   const tSec = time || 0;
+  const dbTremor = bl.debrisBall > 0.02
+    ? (0.0010 + dbFrac * 0.0028) * (Math.sin(tSec * 27) + 0.45 * Math.sin(tSec * 43))
+    : 0;
   const tremorBase = isHeavyHold
     ? (0.0042 + massTension * 0.0030) * (Math.sin(tSec * 33) + 0.5 * Math.sin(tSec * 51))
-    : (held ? massTension * 0.0024 * Math.sin(tSec * 29) : 0);
+    : (held ? massTension * 0.0024 * Math.sin(tSec * 29) : dbTremor);
   const breath = Math.sin(tSec * 2.1) * 0.0034;
 
   // FOV-compensated camera attachment framing (keeps hands consistent during hover/fovKick)
@@ -3136,7 +3189,7 @@ function fpUpdateRebelHands(dt, swing, sprintK, idleSway, time) {
     }
 
     // 2) Automatic weapon tucking/holstering during any TK ability or sustained hold
-    const tkBusy = !!(act.active || held || isTetherArmed || heavyMode);
+    const tkBusy = !!(act.active || held || isTetherArmed || heavyMode || dbCharging);
     if (tkBusy && wp.desired !== 'none') {
       wp.tkTuckHoldT = Math.max(wp.tkTuckHoldT, 0.22);
     } else if (wp.tkTuckHoldT > 0) {
@@ -3425,7 +3478,29 @@ function fpUpdateRebelHands(dt, swing, sprintK, idleSway, time) {
       tThumbSpread += 0.12 * k;
     }
 
-    // Add one-shot action choreography (grab, push, pull, throw, heavy_grab, heavy_throw)
+    // Slot [3] Accumulating Debris Ball charge pose: calm raised right hand holding the ball aloft on one extended index finger
+    if (bl.debrisBall > 0.001) {
+      const k = bl.debrisBall;
+      if (isR) {
+        tx -= (0.044 + dbFrac * 0.012) * k;
+        ty += (0.118 + dbFrac * 0.026) * k;
+        tz -= (0.064 + dbFrac * 0.018) * k;
+        trx += (0.56 + dbFrac * 0.14) * k;
+        tryY += (0.12) * k;
+        trz -= (0.28) * k;
+        tForeRoll -= 0.16 * k;
+        twx += (0.24 + dbFrac * 0.10) * k;
+        twz -= 0.08 * k;
+      } else {
+        // Calm counter-poise on left hand
+        tx += 0.014 * k;
+        ty -= 0.018 * k;
+        tz += 0.012 * k;
+        tCurl += 0.18 * k;
+      }
+    }
+
+    // Add one-shot action choreography (grab, push, pull, throw, heavy_grab, heavy_throw, debris_ball_release)
     const ad = _fpEvalActionDelta(act, s);
     tx += ad.px; ty += ad.py; tz += ad.pz;
     trx += ad.rx; tryY += ad.ry; trz += ad.rz;
@@ -3434,11 +3509,12 @@ function fpUpdateRebelHands(dt, swing, sprintK, idleSway, time) {
     tCurl += ad.curl; tSplay += ad.splay;
     tThumbCurl += ad.thumbCurl; tThumbSpread += ad.thumbSpread;
 
-    // Add exertion tremor while gripping heavy weight
-    if (holdW > 0.05) {
-      tx += tremorBase * s * holdW;
-      ty += tremorBase * 0.7 * holdW;
-      trz += tremorBase * 5.0 * s * holdW;
+    // Add exertion tremor while gripping heavy weight or sustaining massive Debris Ball charge
+    const tremorW = Math.max(holdW, isR ? bl.debrisBall * (0.4 + dbFrac * 0.6) : 0);
+    if (tremorW > 0.05) {
+      tx += tremorBase * s * tremorW;
+      ty += tremorBase * 0.7 * tremorW;
+      trz += tremorBase * 5.0 * s * tremorW;
     }
 
     // Snappy frame-rate independent damping
@@ -3463,17 +3539,23 @@ function fpUpdateRebelHands(dt, swing, sprintK, idleSway, time) {
     p.thumbCurl = _fpDamp(p.thumbCurl, tThumbCurl, digRate, h);
     p.thumbSpread = _fpDamp(p.thumbSpread, tThumbSpread, digRate, h);
 
-    _fpApplyArmRig(arm, tremorBase * holdW, tSec);
+    const releasePtW = (isR && act.active && act.name === 'debris_ball_release')
+      ? Math.max(0, 1 - (act.t / Math.max(0.01, act.dur)) * 1.12)
+      : 0;
+    const pointW = isR ? Math.min(1, Math.max(bl.debrisBall, releasePtW)) : 0;
+    _fpApplyArmRig(arm, tremorBase * tremorW, tSec, pointW);
   }
 
   // Drive psionic palm-sigil & dorsal-vein emissive pulse directly on the SkinnedMesh material
   const mats = fpHands.mats;
-  const heavyGlow = Math.max(bl.heavyHold, bl.heavyReady * 0.55,
-    (act.active && (act.name === 'heavy_grab' || act.name === 'heavy_throw')) ? 1 : 0);
-  const targetEmissive = 0.14 + bl.holdR * 1.15 + heavyGlow * 0.80 + bl.glowPulse * 1.35;
+  const heavyGlow = Math.max(bl.heavyHold, bl.heavyReady * 0.55, bl.debrisBall * (0.55 + dbFrac * 0.65),
+    (act.active && (act.name === 'heavy_grab' || act.name === 'heavy_throw' || act.name === 'debris_ball_release')) ? 1 : 0);
+  const targetEmissive = 0.14 + bl.holdR * 1.15 + heavyGlow * 0.85 + bl.glowPulse * 1.35;
   mats.hand.emissiveIntensity = _fpDamp(mats.hand.emissiveIntensity, targetEmissive, 14, h);
 
-  if (heavyGlow > 0.45 && !pullMode) {
+  if (bl.debrisBall > 0.35) {
+    mats.hand.emissive.setHex(dbState && dbState.mod === 'heavy' ? 0x6cd8ff : 0xf2b562);
+  } else if (heavyGlow > 0.45 && !pullMode) {
     mats.hand.emissive.setHex(0x4be8f8);
   } else if (pullMode) {
     mats.hand.emissive.setHex(0x8a4dff);

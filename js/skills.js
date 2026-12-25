@@ -17,8 +17,9 @@ const NATURAL_UNLOCKS = [
   { id: 'pull',       level: 5,    name: 'PULL',           keys: 'Ctrl + RMB', desc: 'Toggle tractor pull to yank distant props, cover, and targets toward you.' },
   { id: 'shield',     level: 7,    name: 'DEBRIS SHIELD',  keys: 'Slot [2]',   desc: 'Snap an orbiting curved cluster of concrete shards to intercept gunfire.' },
   { id: 'gravel6',    level: 12,   name: 'GRAVEL +2 PIPS', keys: 'Slot [1]',   desc: 'Expands Gravel Pouch to 6/6 charges with faster reload and tighter orbit.' },
+  { id: 'debrisBall', level: 18,   name: 'DEBRIS BALL',    keys: 'Slot [3]',   desc: 'Hold to gather a rotating rubble sphere; release anytime to hurl.' },
   { id: 'structural', level: 21,   name: 'STRUCTURAL TEAR',keys: 'LMB / R',    desc: 'Rip attached concrete walls, columns, and slabs directly off buildings.' },
-  { id: 'massPin',    level: null, name: 'MASS PIN ULT',   keys: 'Slot [4]',   desc: 'Reserved for future multi-target Mass Pin Ultimate.' },
+  { id: 'massPin',    level: 28,   name: 'MASS PIN ULT',   keys: 'Slot [4]',   desc: 'Endgame radial freeze — suspends enemies, drones, bullets, props, and cars for 6s.' },
 ];
 
 const ABILITY_MODS = [
@@ -65,6 +66,29 @@ const ABILITY_MODS = [
         code: 'DFLT',
         name: 'Deflect',
         summary: 'Dense high-RPM ring (±48° arc) · reflects incoming bullets back at shooters',
+      },
+    ],
+  },
+  {
+    slotKey: 'debrisBall',
+    slotLabel: 'SLOT [3]',
+    title: 'DEBRIS BALL',
+    unlockId: 'debrisBall',
+    unlockLevel: 18,
+    options: [
+      {
+        id: 'burst',
+        tag: 'MOD A',
+        code: 'BRST',
+        name: 'Burst',
+        summary: 'Wider, looser spiky shell · detonates into a crowd-control shrapnel nova on impact',
+      },
+      {
+        id: 'heavy',
+        tag: 'MOD B',
+        code: 'HEVY',
+        name: 'Heavy Mass',
+        summary: 'Tighter, denser core · resists popping & punches through walls, cover, and supports',
       },
     ],
   },
@@ -162,7 +186,7 @@ function setAbilityMod(slotKey, modId) {
   if (!group) return false;
   const opt = group.options.find(o => o.id === modId);
   if (!opt) return false;
-  if (!prog.mods) prog.mods = { gravel: 'scatter', shield: 'wide' };
+  if (!prog.mods) prog.mods = { gravel: 'scatter', shield: 'wide', debrisBall: 'burst' };
   if (prog.mods[slotKey] === modId) return true;
   prog.mods[slotKey] = modId;
   saveProgress(true);
@@ -393,7 +417,9 @@ function renderInvPanel() {
     : { charges: 4, maxCharges: 4, reloading: false };
   const gravelMod = typeof tkActiveMod === 'function' ? tkActiveMod('gravel') : 'scatter';
   const shieldMod = typeof tkActiveMod === 'function' ? tkActiveMod('shield') : 'wide';
+  const ballMod = typeof tkActiveMod === 'function' ? tkActiveMod('debrisBall') : 'burst';
   const shieldUnlocked = skillUnlocked('shield');
+  const ballUnlocked = skillUnlocked('debrisBall');
   const maxHp = typeof playerMaxHp === 'function' ? playerMaxHp() : PLAYER.hpMax;
 
   let slotsHtml = '';
@@ -409,13 +435,28 @@ function renderInvPanel() {
       slotsHtml += `<div class="invp-slot${cls}"><span class="inv-key">2</span>` +
         `<span class="invp-name">${shieldUnlocked ? ('SHIELD · ' + (shieldMod === 'deflect' ? 'DFLT' : 'WIDE')) : 'DEBRIS SHIELD'}</span>` +
         `<span class="inv-count">${shieldUnlocked ? 'READY' : 'LV 7'}</span></div>`;
+    } else if (i === 2) {
+      const act = (typeof invIsDebrisBallEquipped === 'function' && invIsDebrisBallEquipped()) ? ' active' : '';
+      const cls = ballUnlocked ? act : ' empty';
+      slotsHtml += `<div class="invp-slot${cls}"><span class="inv-key">3</span>` +
+        `<span class="invp-name">${ballUnlocked ? ('BALL · ' + (ballMod === 'heavy' ? 'HEVY' : 'BRST')) : 'DEBRIS BALL'}</span>` +
+        `<span class="inv-count">${ballUnlocked ? 'READY' : 'LV 18'}</span></div>`;
     } else if (i === 3) {
-      slotsHtml += `<div class="invp-slot empty"><span class="inv-key">4</span>` +
-        `<span class="invp-name">MASS PIN</span>` +
-        `<span class="inv-count">SOON</span></div>`;
+      const mp = typeof getMassPinState === 'function'
+        ? getMassPinState()
+        : { unlocked: skillUnlocked('massPin'), unlockLevel: 28, active: false, cooldown: 0 };
+      const act = mp.active ? ' active' : '';
+      const cls = mp.unlocked ? act : ' empty';
+      const status = !mp.unlocked ? ('LV ' + mp.unlockLevel) : (mp.active ? 'ACTIVE' : (mp.cooldown > 0 ? Math.ceil(mp.cooldown) + 's' : 'READY'));
+      slotsHtml += `<div class="invp-slot${cls}"><span class="inv-key">4</span>` +
+        `<span class="invp-name">${mp.unlocked ? 'MASS PIN ULT' : 'MASS PIN'}</span>` +
+        `<span class="inv-count">${status}</span></div>`;
     } else {
       const s = inv.slots[i];
-      const act = (!inv.gravelEquipped && !(typeof invIsShieldEquipped === 'function' && invIsShieldEquipped()) && i === inv.active && s) ? ' active' : '';
+      const act = (!inv.gravelEquipped &&
+        !(typeof invIsShieldEquipped === 'function' && invIsShieldEquipped()) &&
+        !(typeof invIsDebrisBallEquipped === 'function' && invIsDebrisBallEquipped()) &&
+        i === inv.active && s) ? ' active' : '';
       const emp = s ? '' : ' empty';
       slotsHtml += `<div class="invp-slot${act}${emp}"><span class="inv-key">${i + 1}</span>` +
         `<span class="invp-name">${s ? PROP_TYPES[s.type].name : '— empty —'}</span>` +

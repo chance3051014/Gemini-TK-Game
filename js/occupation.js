@@ -62,11 +62,28 @@ function occupationOnCrime(n) { occupationAlert(n * 0.3); }
 // so dropping a floor plate alerts more than chipping a sandbag.
 function occupationBlockDestroyed(block) {
   occupationAlert(Math.min(4, (block.mass || 10) * 0.03));
-  // troops respond to property damage near them — the occupation
-  // doesn't wait for a body count to call in the rifles
+  // Troops investigate nearby structural destruction unless they directly witness the player
   const p = block.body && block.body.position;
+  if (!p || typeof enemies === 'undefined') return;
+  if (typeof stealthEvaluateCombatAlert === 'function') {
+    let anyNear = false;
+    for (const e of enemies) {
+      if (e.dead || e.faction !== 'combine' || !e.body) continue;
+      const dx = e.body.position.x - p.x, dz = e.body.position.z - p.z;
+      if (dx * dx + dz * dz < 900) { anyNear = true; break; }
+    }
+    if (anyNear) {
+      stealthEvaluateCombatAlert(null, p, null, {
+        reason: 'destruction',
+        heat: (typeof WANTED !== 'undefined' && WANTED.tkHeat) || 14,
+        squadRadius: 30,
+        violent: false,
+      });
+    }
+    return;
+  }
   let witnessed = false;
-  if (p && typeof provokeCombine === 'function' && typeof enemies !== 'undefined') {
+  if (typeof provokeCombine === 'function') {
     for (const e of enemies) {
       if (e.dead || e.faction !== 'combine' || e.provoked) continue;
       const dx = e.body.position.x - p.x, dz = e.body.position.z - p.z;
@@ -90,10 +107,34 @@ function occupationSurge(dt) {
   let alive = 0;
   for (const e of enemies) if (!e.dead && e.storyTag === 'surge') alive++;
   if (alive >= OCCUPATION.surgeCap[lv]) return;
-  const [rx, rz] = nearestRoadPoint(player.pos.x, player.pos.z);
-  for (const k of SURGE_KINDS[lv]) {
-    const e = spawnEnemy(rx + (Math.random() - 0.5) * 16, rz + (Math.random() - 0.5) * 16, k);
-    if (e) e.storyTag = 'surge';
+  const lkp = (typeof wantedLastKnownPos === 'function') ? wantedLastKnownPos() : null;
+  const ref = lkp || player.pos;
+  let [rx, rz] = nearestRoadPoint(ref.x, ref.z);
+  // Keep surge pairs spawning at a fair street standoff (>=34m) so stealthing players aren't popped on
+  const pdx = rx - player.pos.x, pdz = rz - player.pos.z;
+  const pd = Math.hypot(pdx, pdz);
+  if (pd < 34) {
+    const ang = pd > 0.5 ? Math.atan2(pdz, pdx) : Math.random() * Math.PI * 2;
+    rx = player.pos.x + Math.cos(ang) * 40;
+    rz = player.pos.z + Math.sin(ang) * 40;
+  }
+  const heading = Math.atan2(ref.x - rx, ref.z - rz);
+  const perpX = Math.cos(heading), perpZ = -Math.sin(heading);
+  const kinds = SURGE_KINDS[lv];
+  const wState = (typeof wantedState === 'function') ? wantedState() : 'peaceful';
+  for (let i = 0; i < kinds.length; i++) {
+    const side = i % 2 === 0 ? -1 : 1;
+    const ox = perpX * side * 3.4 + (Math.random() - 0.5) * 2.5;
+    const oz = perpZ * side * 3.4 + (Math.random() - 0.5) * 2.5;
+    const e = spawnEnemy(rx + ox, rz + oz, kinds[i]);
+    if (e) {
+      e.storyTag = 'surge';
+      e._flankSign = side;
+      e._squadRole = kinds[i];
+      if (lkp && wState !== 'pursuit' && typeof stealthAlertInvestigate === 'function') {
+        stealthAlertInvestigate(e, { x: lkp.x + perpX * side * 2.6, y: lkp.y || 0, z: lkp.z + perpZ * side * 2.6 }, 'surge_sweep');
+      }
+    }
   }
   if (alive === 0) uiToast('REINFORCEMENTS', 'occupation patrol inbound');
 }

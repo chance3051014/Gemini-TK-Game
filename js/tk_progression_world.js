@@ -1265,7 +1265,7 @@ function initTkProgressionWorld() {
   // =========================================================================
 
   // Cluster A: Behind Valley Diner (TM-01 rear service wall, local (2.0, -6.92), rotY -0.05)
-  stageCluster('valley_diner_alley', 'Valley Diner Delivery Stack', 4.34, 286.23, -0.05, [
+  stageCluster('valley_diner_alley', 'Valley Diner Delivery Stack', 4.34, 636.23, -0.05, [
     { shape: 'crate',  dx: -0.68, dz:  0.00, y: 0.23, ry:  0.04, mass: 3.2, grounded: false },
     { shape: 'crate',  dx:  0.68, dz:  0.02, y: 0.23, ry: -0.05, mass: 3.2, grounded: false },
     { shape: 'plank',  dx:  0.00, dz:  0.01, y: 0.50, ry:  0.01, mass: 2.4, grounded: false },
@@ -1277,7 +1277,7 @@ function initTkProgressionWorld() {
   ], { padY: 0.032 });
 
   // Cluster B: Behind Pine St. Market (TM-02 rear brick wall, local (-0.9, -6.72), rotY -0.07)
-  stageCluster('market_produce_stack', 'Pine St. Market Produce Pyramid', 21.07, 289.86, -0.07, [
+  stageCluster('market_produce_stack', 'Pine St. Market Produce Pyramid', 21.07, 639.86, -0.07, [
     { shape: 'crate',  dx: -0.62, dz:  0.00, y: 0.23, ry:  0.03, mass: 3.0, grounded: false },
     { shape: 'crate',  dx:  0.00, dz:  0.02, y: 0.23, ry: -0.02, mass: 3.0, grounded: false },
     { shape: 'crate',  dx:  0.62, dz: -0.01, y: 0.23, ry:  0.04, mass: 3.0, grounded: false },
@@ -1288,8 +1288,8 @@ function initTkProgressionWorld() {
     { shape: 'bucket', dx:  1.17, dz:  0.06, y: 0.57, ry: -0.22, mass: 0.85, grounded: false },
   ], { padY: 0.032 });
 
-  // Cluster C: Municipal Works Garage west concrete wall (CF-02, x: -48.14, z: 230.50)
-  stageCluster('works_yard_apron', 'Municipal Works Utility Stack', -48.14, 230.50, -Math.PI * 0.5, [
+  // Cluster C: Municipal Works Garage west concrete wall (Band 3 CF-02, x: -42, z: 348 -> west wall x: -56.14, z: 347.50)
+  stageCluster('works_yard_apron', 'Municipal Works Utility Stack', -56.14, 347.50, -Math.PI * 0.5, [
     { shape: 'sawhorse', dx: -0.72, dz:  0.00, y: 0.36, ry:  0.02, mass: 2.8, grounded: false },
     { shape: 'sawhorse', dx:  0.72, dz:  0.00, y: 0.36, ry: -0.02, mass: 2.8, grounded: false },
     { shape: 'plank',    dx:  0.00, dz:  0.00, y: 0.76, ry:  0.00, mass: 2.6, grounded: false },
@@ -1301,7 +1301,7 @@ function initTkProgressionWorld() {
   ], { padY: 0.040 });
 
   // Cluster D: Bridgehead Cedar Cottage west wall (RF-03, local (3.55, -1.35))
-  stageCluster('river_edge_cairn', 'Cottage Side Stone & Crate Stack', 24.36, 333.10, -Math.PI * 0.5 - 0.07, [
+  stageCluster('river_edge_cairn', 'Cottage Side Stone & Crate Stack', 24.36, 683.10, -Math.PI * 0.5 - 0.07, [
     { shape: 'stone',  dx: -0.20, dz:  0.00, y: 0.08, ry:  0.12, mass: 1.4, grounded: false },
     { shape: 'stone',  dx: -0.18, dz: -0.01, y: 0.23, ry: -0.28, mass: 1.1, grounded: false },
     { shape: 'stone',  dx: -0.21, dz:  0.01, y: 0.38, ry:  0.42, mass: 0.85, grounded: false },
@@ -1312,8 +1312,8 @@ function initTkProgressionWorld() {
     { shape: 'can',    dx:  0.25, dz:  0.02, y: 0.90, ry:  0.30, mass: 0.32, grounded: false },
   ], { padY: 0.016 });
 
-  // Cluster E: Freight Depot 01 south wall east of dispatcher door (CF-01, x: 39.55, z: 234.68)
-  stageCluster('freight_dock_stack', 'Freight Depot Loading Stack', 39.55, 234.68, 0, [
+  // Cluster E: Freight Depot 01 south wall east of dispatcher door (Band 3 CF-01, x: 42, z: 350 -> x: 51.55, z: 355.68)
+  stageCluster('freight_dock_stack', 'Freight Depot Loading Stack', 51.55, 355.68, 0, [
     { shape: 'crate',  dx: -0.32, dz:  0.00, y: 0.23, ry:  0.04, mass: 3.1, grounded: false },
     { shape: 'crate',  dx: -0.30, dz:  0.02, y: 0.69, ry: -0.05, mass: 2.5, grounded: false },
     { shape: 'drum',   dx:  0.42, dz:  0.02, y: 0.43, ry:  0.00, mass: 5.8, grounded: false },
@@ -1327,7 +1327,7 @@ function initTkProgressionWorld() {
   const anchors = (typeof SOUTH_TOWN_TK_ANCHORS !== 'undefined' && SOUTH_TOWN_TK_ANCHORS) ? SOUTH_TOWN_TK_ANCHORS : null;
   const _mainZ = (x) => (typeof townMainStreetZ === 'function')
     ? townMainStreetZ(x)
-    : (314.0 + 4.2 * Math.sin(x * 0.016) + 1.6 * Math.sin(x * 0.034));
+    : (664.0 + 4.2 * Math.sin(x * 0.016) + 1.6 * Math.sin(x * 0.034));
   const _mainFrame = (x) => {
     const z = _mainZ(x);
     const dz = _mainZ(x + 0.5) - _mainZ(x - 0.5);
@@ -1336,9 +1336,9 @@ function initTkProgressionWorld() {
   };
   const _connX = (z) => {
     if (typeof townConnectorX === 'function') return townConnectorX(z);
-    if (z <= 222.0) return 0.0;
-    if (z >= 305.0) return -22.0;
-    const t = Math.max(0, Math.min(1, (z - 222.0) / 83.0));
+    if (z <= 556.0) return 0.0;
+    if (z >= 655.0) return -22.0;
+    const t = Math.max(0, Math.min(1, (z - 556.0) / 99.0));
     return -22.0 * (t * t * (3 - 2 * t));
   };
   const _connHW = (z) => {
@@ -1388,19 +1388,19 @@ function initTkProgressionWorld() {
   //    Strictly anchored in parcel-local coordinates to real walls/steps/fences.
   // =========================================================================
   const PARCEL_FALLBACK = [
-    { id: 'RF-01', x: -34.0, z: 329.5, rotY:  0.08, frontDir: 'north', surface: 'yard_gravel' },
-    { id: 'RF-02', x: -66.0, z: 326.5, rotY:  0.05, frontDir: 'north', surface: 'yard_turf' },
-    { id: 'RF-03', x:  28.0, z: 332.0, rotY: -0.07, frontDir: 'north', surface: 'yard_gravel' },
-    { id: 'RF-04', x:  60.0, z: 333.2, rotY: -0.04, frontDir: 'north', surface: 'yard_turf' },
-    { id: 'TM-01', x:   2.0, z: 293.0, rotY: -0.05, frontDir: 'south', surface: 'concrete' },
-    { id: 'TM-02', x:  21.5, z: 296.5, rotY: -0.07, frontDir: 'south', surface: 'concrete' },
-    { id: 'TM-03', x:  61.0, z: 298.5, rotY: -0.03, frontDir: 'south', surface: 'concrete' },
-    { id: 'TM-04', x:  85.5, z: 296.0, rotY:  0.02, frontDir: 'south', surface: 'concrete' },
-    { id: 'TM-05', x: -42.5, z: 291.5, rotY:  0.08, frontDir: 'south', surface: 'concrete' },
-    { id: 'TM-06', x: -80.0, z: 291.0, rotY:  0.03, frontDir: 'south', surface: 'concrete' },
-    { id: 'CF-01', x:  30.0, z: 229.0, rotY:  0.00, frontDir: 'south', surface: 'industrial_concrete' },
-    { id: 'CF-02', x: -34.0, z: 231.0, rotY:  0.00, frontDir: 'south', surface: 'industrial_concrete' },
-    { id: 'CF-03', x:  70.0, z: 232.0, rotY:  0.00, frontDir: 'south', surface: 'industrial_gravel' },
+    { id: 'RF-01', x: -34.0, z: 679.5, rotY:  0.08, frontDir: 'north', surface: 'yard_gravel' },
+    { id: 'RF-02', x: -66.0, z: 676.5, rotY:  0.05, frontDir: 'north', surface: 'yard_turf' },
+    { id: 'RF-03', x:  28.0, z: 682.0, rotY: -0.07, frontDir: 'north', surface: 'yard_gravel' },
+    { id: 'RF-04', x:  60.0, z: 683.2, rotY: -0.04, frontDir: 'north', surface: 'yard_turf' },
+    { id: 'TM-01', x:   2.0, z: 643.0, rotY: -0.05, frontDir: 'south', surface: 'concrete' },
+    { id: 'TM-02', x:  21.5, z: 646.5, rotY: -0.07, frontDir: 'south', surface: 'concrete' },
+    { id: 'TM-03', x:  61.0, z: 648.5, rotY: -0.03, frontDir: 'south', surface: 'concrete' },
+    { id: 'TM-04', x:  85.5, z: 646.0, rotY:  0.02, frontDir: 'south', surface: 'concrete' },
+    { id: 'TM-05', x: -42.5, z: 641.5, rotY:  0.08, frontDir: 'south', surface: 'concrete' },
+    { id: 'TM-06', x: -80.0, z: 641.0, rotY:  0.03, frontDir: 'south', surface: 'concrete' },
+    { id: 'CF-01', x:  42.0, z: 350.0, rotY:  0.00, frontDir: 'south', surface: 'industrial_concrete' },
+    { id: 'CF-02', x: -42.0, z: 348.0, rotY:  0.00, frontDir: 'south', surface: 'industrial_concrete' },
+    { id: 'CF-03', x:  42.0, z: 388.0, rotY:  0.00, frontDir: 'south', surface: 'industrial_gravel' },
   ];
   const parcelSrc = (typeof SOUTH_RIVER_TOWN_PARCELS !== 'undefined' && Array.isArray(SOUTH_RIVER_TOWN_PARCELS))
     ? SOUTH_RIVER_TOWN_PARCELS : PARCEL_FALLBACK;
@@ -1613,43 +1613,69 @@ function initTkProgressionWorld() {
   addParcelProp('CF-03', 'east_wall_drum', 'drum', 5.38, -1.55, 0.20, 5.8);
   addParcelProp('CF-03', 'east_wall_bucket', 'bucket', 5.38, -2.30, -0.30, 0.95);
 
+  // ---- Band 2 & Band 3 Commercial Strip / Gas Station / Auto Edge Loose TK Props ----
+  addParcelProp('B2-GAS1', 'lot_cone_w', 'cone', -10.5, 9.2, 0.25, 2.2);
+  addParcelProp('B2-GAS1', 'lot_cone_e', 'cone',  10.5, 9.2, 0.70, 2.2);
+  addParcelProp('B2-GAS1', 'shop_bin', 'trashcan', -7.2, -2.5, 0.0, 5.4);
+  addParcelPair('B2-GAS1', 'oil_drums', 8.8, -6.2, 0.10, [
+    { shape: 'drum',   dx: 0.0, dz: 0.0, y: 0.43, ry: 0.15, mass: 5.8, grounded: false },
+    { shape: 'bucket', dx: 0.65, dz: 0.1, y: 0.19, ry: -0.2, mass: 0.95, grounded: false },
+  ]);
+  addParcelProp('B2-STRIP', 'plaza_planter_w', 'planter', -11.5, 5.4, 0.0, 4.3);
+  addParcelProp('B2-STRIP', 'plaza_planter_e', 'planter',  11.5, 5.4, 0.0, 4.3);
+  addParcelProp('B2-STRIP', 'plaza_bin', 'trashcan', 0.0, 5.6, 0.0, 5.5);
+  addParcelPair('B2-STRIP', 'rear_crates', -8.0, -7.8, 0.0, [
+    { shape: 'crate',      dx: 0.0, dz: 0.0, y: 0.23, ry: 0.05, mass: 3.0, grounded: false },
+    { shape: 'milk_crate', dx: 0.6, dz: 0.04, y: 0.16, ry: -0.1, mass: 1.4, grounded: false },
+  ]);
+  addParcelProp('B2-PARK-W', 'park_bin', 'trashcan', 9.2, 6.4, 0.0, 5.4);
+  addParcelProp('B2-PARK-W', 'park_stone', 'stone', -4.2, -3.6, 0.5, 1.4);
+  addParcelProp('B3-AUTO', 'bay_cone_w', 'cone', -9.4, 8.8, 0.3, 2.2);
+  addParcelProp('B3-AUTO', 'bay_cone_e', 'cone',  9.4, 8.8, 1.1, 2.2);
+  addParcelPair('B3-AUTO', 'tire_stack_side', -10.8, -2.5, Math.PI * 0.5, [
+    { shape: 'drum',        dx: 0.0, dz: 0.0, y: 0.43, ry: 0.0, mass: 6.0, grounded: false },
+    { shape: 'cinderblock', dx: 0.72, dz: 0.04, y: 0.10, ry: 0.1, mass: 6.5, grounded: false },
+  ]);
+
   // =========================================================================
-  // 4. ROAD SHOULDER, EMBANKMENT & BIN-CORNER POCKET PROPS (z = 210..458)
-  //    Keep the bridge deck/sidewalks (z = 346..400) completely quiet (ONLY
+  // 4. ROAD SHOULDER, EMBANKMENT & BIN-CORNER POCKET PROPS (z = 210..808)
+  //    Keep the bridge deck/sidewalks (z = 696..750) completely quiet (ONLY
   //    the original overturned bucket & "NO LOITERING" sign stay on the bridge).
   //    Avoid lining clean concrete sidewalks with loose rocks or lone props.
   // =========================================================================
 
-  // 4a. South outskirts gravel shoulders (z = 404..456) & north embankment toes
-  //     (outside concrete bridge/stem sidewalks; no extra props on z = 346..400)
+  // 4a. South outskirts gravel shoulders (z = 754..806) & north embankment toes
+  //     (outside concrete bridge/stem sidewalks; no extra props on z = 696..750)
   const shoulderCorridorSpecs = [
     // Natural embankment stones tucked off the north bridge-stem sidewalk onto grass/dirt bank
-    { id: 'nbank_w1', shape: 'stone',     x: -9.55, z: 343.4, ry: 0.85, mass: 1.3 },
-    { id: 'nbank_e1', shape: 'stone',     x:  9.48, z: 342.6, ry: 1.60, mass: 1.3 },
+    { id: 'nbank_w1', shape: 'stone',     x: -9.55, z: 693.4, ry: 0.85, mass: 1.3 },
+    { id: 'nbank_e1', shape: 'stone',     x:  9.48, z: 692.6, ry: 1.60, mass: 1.3 },
 
-    // South outskirts gravel/dirt approach shoulders (z = 404..456; complements 8 south_river props)
-    { id: 'sapp_1',   shape: 'marker',    x: -7.25, z: 404.2, ry: -0.05, mass: 3.4 },
-    { id: 'sapp_2',   shape: 'driftwood', x:  7.05, z: 407.9, ry:  0.22, mass: 0.95 },
-    { id: 'sapp_3',   shape: 'stone',     x: -6.82, z: 414.8, ry:  1.10, mass: 1.4 },
-    { id: 'sapp_4',   shape: 'driftwood', x: -7.02, z: 423.4, ry: -0.18, mass: 0.92 },
-    { id: 'sapp_5',   shape: 'stone',     x:  6.72, z: 429.1, ry:  0.65, mass: 1.3 },
-    { id: 'sapp_7',   shape: 'driftwood', x:  6.48, z: 441.5, ry:  0.34, mass: 0.90 },
-    { id: 'sapp_8',   shape: 'stone',     x: -6.28, z: 445.2, ry:  1.95, mass: 1.3 },
-    { id: 'sapp_10',  shape: 'stone',     x:  6.12, z: 453.1, ry:  0.72, mass: 1.4 },
-    { id: 'sapp_11',  shape: 'driftwood', x: -6.08, z: 454.9, ry: -0.25, mass: 0.95 },
-    { id: 'sapp_12',  shape: 'marker',    x:  5.88, z: 456.2, ry:  0.08, mass: 3.4 },
+    // South outskirts gravel/dirt approach shoulders (z = 754..806; complements 8 south_river props)
+    { id: 'sapp_1',   shape: 'marker',    x: -7.25, z: 754.2, ry: -0.05, mass: 3.4 },
+    { id: 'sapp_2',   shape: 'driftwood', x:  7.05, z: 757.9, ry:  0.22, mass: 0.95 },
+    { id: 'sapp_3',   shape: 'stone',     x: -6.82, z: 764.8, ry:  1.10, mass: 1.4 },
+    { id: 'sapp_4',   shape: 'driftwood', x: -7.02, z: 773.4, ry: -0.18, mass: 0.92 },
+    { id: 'sapp_5',   shape: 'stone',     x:  6.72, z: 779.1, ry:  0.65, mass: 1.3 },
+    { id: 'sapp_7',   shape: 'driftwood', x:  6.48, z: 791.5, ry:  0.34, mass: 0.90 },
+    { id: 'sapp_8',   shape: 'stone',     x: -6.28, z: 795.2, ry:  1.95, mass: 1.3 },
+    { id: 'sapp_10',  shape: 'stone',     x:  6.12, z: 803.1, ry:  0.72, mass: 1.4 },
+    { id: 'sapp_11',  shape: 'driftwood', x: -6.08, z: 804.9, ry: -0.25, mass: 0.95 },
+    { id: 'sapp_12',  shape: 'marker',    x:  5.88, z: 806.2, ry:  0.08, mass: 3.4 },
   ];
   for (let i = 0; i < shoulderCorridorSpecs.length; i++) {
     const s = shoulderCorridorSpecs[i];
     stagePocket('pkt_' + s.id, s.shape, s.x, s.z, s.ry, s.mass);
   }
 
-  // 4b. North Connector — keep ONLY the 2 lamp-post trash-bin corners (no sidewalk clutter line)
+  // 4b. North Connector & Band 2-3 Avenue — lamp-post trash-bin corners
   const connStops = [
-    { z: 235.6, side: -1, shape: 'trashcan', mass: 5.5, extraOff: 0.00 }, // beside North Connector lamp at z=236
-    { z: 236.2, side: -1, shape: 'can',      mass: 0.38, extraOff: 0.14 }, // tucked beside trash can
-    { z: 274.2, side:  1, shape: 'trashcan', mass: 5.5, extraOff: 0.00 }, // beside North Connector lamp at z=274
-    { z: 274.8, side:  1, shape: 'can',      mass: 0.38, extraOff: 0.12 }, // tucked beside trash can
+    { z: 374.0, side: -1, shape: 'trashcan', mass: 5.5, extraOff: 0.00 }, // Band 3 Utility Edge
+    { z: 464.0, side:  1, shape: 'trashcan', mass: 5.5, extraOff: 0.00 }, // Band 2 Commercial Strip
+    { z: 563.6, side: -1, shape: 'trashcan', mass: 5.5, extraOff: 0.00 }, // Band 1 North Connector
+    { z: 564.2, side: -1, shape: 'can',      mass: 0.38, extraOff: 0.14 },
+    { z: 595.6, side:  1, shape: 'trashcan', mass: 5.5, extraOff: 0.00 },
+    { z: 596.2, side:  1, shape: 'can',      mass: 0.38, extraOff: 0.12 },
   ];
   for (let i = 0; i < connStops.length; i++) {
     const cs = connStops[i];
@@ -1719,7 +1745,7 @@ function initTkProgressionWorld() {
         const wx = px + nx * side * off;
         const wz = pz + nz * side * off;
         // Keep clear of the North Connector concrete sidewalk at the lane junction
-        if (wz >= 210 && wz <= 306 && Math.abs(wx - _connX(wz)) <= _connHW(wz) + 3.2) {
+        if (wz >= 210 && wz <= 656 && Math.abs(wx - _connX(wz)) <= _connHW(wz) + 3.2) {
           d += 14.0 + rng() * 7.5;
           continue;
         }
@@ -1759,7 +1785,7 @@ function initTkProgressionWorld() {
     let tIdx = 0;
     for (let i = 0; i < tTrees.length && tIdx < 24; i++) {
       const tr = tTrees[i];
-      if (!tr || tr.z < 214 || tr.z > 346) continue;
+      if (!tr || tr.z < 318 || tr.z > 696) continue;
       if (!_farEnough(tr.x, tr.z, 11.5)) continue;
       const ang = (i * 2.39996) % (Math.PI * 2);
       const wx = tr.x + Math.cos(ang) * 0.78;
@@ -1772,12 +1798,12 @@ function initTkProgressionWorld() {
       tIdx++;
     }
 
-    // 5b. Riverbank & south outskirts pines (z = 340..465)
+    // 5b. Riverbank & south outskirts pines (z = 688..820)
     const rTrees = anchors.riverTrees || [];
     let rIdx = 0;
     for (let i = 0; i < rTrees.length && rIdx < 20; i++) {
       const tr = rTrees[i];
-      if (!tr || tr.z < 338 || tr.z > 470 || Math.abs(tr.x) > 155) continue;
+      if (!tr || tr.z < 688 || tr.z > 820 || Math.abs(tr.x) > 155) continue;
       if (!_farEnough(tr.x, tr.z, 12.0)) continue;
       const ang = (i * 1.91 + 0.5) % (Math.PI * 2);
       const wx = tr.x + Math.cos(ang) * 0.82;
@@ -1791,12 +1817,12 @@ function initTkProgressionWorld() {
       rIdx++;
     }
 
-    // 5c. Dry upper shoreline boulders (z = 340..455, above water line)
+    // 5c. Dry upper shoreline boulders (z = 690..808, above water line)
     const rRocks = anchors.riverRocks || [];
     let kIdx = 0;
     for (let i = 0; i < rRocks.length && kIdx < 16; i++) {
       const rk = rRocks[i];
-      if (!rk || rk.z < 340 || rk.z > 458 || Math.abs(rk.x) > 135) continue;
+      if (!rk || rk.z < 690 || rk.z > 808 || Math.abs(rk.x) > 135) continue;
       if (rk.y < -1.25) continue; // dry upper bank boulders only
       if (!_farEnough(rk.x, rk.z, 12.5)) continue;
       const ang = (i * 2.13) % (Math.PI * 2);
@@ -1816,24 +1842,26 @@ function initTkProgressionWorld() {
   // =========================================================================
 
   // Lv 1 Glass Panes (shatter cleanly on Lv 1 grab/shove/shockwave)
-  stageFixture('fix_diner_glass',  'Diner Storefront Glass', 'glass', 'glass',   1.35, 1.55, 295.91, 0, -0.05, 0, 2.0,  0.05, 0,  1.00);
-  stageFixture('fix_market_glass', 'Market Display Glass',   'glass', 'glass',  17.39, 1.55, 299.36, 0, -0.07, 0, 2.0,  0.07, 0,  1.00);
-  stageFixture('fix_boat_glass',   'Shop Storefront Glass',  'glass', 'glass', -35.21, 1.55, 325.65, 0,  3.22, 0, 2.0, -0.08, 0, -1.00);
+  stageFixture('fix_diner_glass',  'Diner Storefront Glass', 'glass', 'glass',   1.35, 1.55, 645.91, 0, -0.05, 0, 2.0,  0.05, 0,  1.00);
+  stageFixture('fix_market_glass', 'Market Display Glass',   'glass', 'glass',  17.39, 1.55, 649.36, 0, -0.07, 0, 2.0,  0.07, 0,  1.00);
+  stageFixture('fix_boat_glass',   'Shop Storefront Glass',  'glass', 'glass', -35.21, 1.55, 675.65, 0,  3.22, 0, 2.0, -0.08, 0, -1.00);
+  stageFixture('fix_gas_glass',    'Gas Mart Window Glass',  'glass', 'glass', -44.00, 1.55, 488.05, 0,  0.00, 0, 2.0,  0.00, 0,  1.00);
+  stageFixture('fix_strip_glass',  'Strip Plaza Window',     'glass', 'glass',  42.00, 1.55, 495.05, 0,  0.00, 0, 2.0,  0.00, 0,  1.00);
 
   // Lv 1 Loose Wood Trim / Service Vents (detach dynamically at Lv 1)
-  stageFixture('fix_diner_vent',   'Service Vent Box',       'trim',  'trim',    0.83, 1.90, 286.29, 0, -0.05, 0, 1.8,  0.05, 0, -1.00);
-  stageFixture('fix_market_trim',  'Loose Service Louver',   'trim',  'trim',   28.06, 2.05, 294.96, 0,  1.50, 0, 2.1,  1.00, 0, -0.07);
-  stageFixture('fix_works_box',    'Utility Conduit Box',    'trim',  'trim',  -34.20, 1.85, 233.64, 0,  0.00, 0, 2.2,  0.00, 0,  1.00);
+  stageFixture('fix_diner_vent',   'Service Vent Box',       'trim',  'trim',    0.83, 1.90, 636.29, 0, -0.05, 0, 1.8,  0.05, 0, -1.00);
+  stageFixture('fix_market_trim',  'Loose Service Louver',   'trim',  'trim',   28.06, 2.05, 644.96, 0,  1.50, 0, 2.1,  1.00, 0, -0.07);
+  stageFixture('fix_works_box',    'Utility Conduit Box',    'trim',  'trim',  -42.20, 1.85, 350.64, 0,  0.00, 0, 2.2,  0.00, 0,  1.00);
 
   // Lv 3 Small Bolted Wall Signs (detach dynamically at Lv 3+)
-  stageFixture('fix_diner_sign',   'Bolted Delivery Sign',   'sign',  'sign',    4.33, 2.45, 286.55, 0, -0.05, 0, 3.2,  0.05, 0, -1.00);
-  stageFixture('fix_market_sign',  'Bolted Market Sign',     'sign',  'sign',   21.15, 2.55, 290.10, 0, -0.07, 0, 3.4,  0.07, 0, -1.00);
-  stageFixture('fix_depot_sign',   'Bay 2 Loading Sign',     'sign',  'sign',   27.60, 2.60, 234.26, 0,  0.00, 0, 3.5,  0.00, 0,  1.00);
+  stageFixture('fix_diner_sign',   'Bolted Delivery Sign',   'sign',  'sign',    4.33, 2.45, 636.55, 0, -0.05, 0, 3.2,  0.05, 0, -1.00);
+  stageFixture('fix_market_sign',  'Bolted Market Sign',     'sign',  'sign',   21.15, 2.55, 640.10, 0, -0.07, 0, 3.4,  0.07, 0, -1.00);
+  stageFixture('fix_depot_sign',   'Bay 2 Loading Sign',     'sign',  'sign',   39.60, 2.60, 355.26, 0,  0.00, 0, 3.5,  0.00, 0,  1.00);
 
   // Lv 6 Loose Corrugated Awnings (detach dynamically at Lv 6+)
-  stageFixture('fix_diner_awning', 'Rear Service Awning',    'awning','awning',  6.74, 2.85, 286.27, -0.22, -0.05, 0, 7.5,  0.05, 0.2, -1.00);
-  stageFixture('fix_market_awning','Side Overhang Awning',   'awning','awning', 14.88, 2.90, 294.33,  0.00,  1.50, -0.22, 7.8, -1.00, 0.2, 0.07);
-  stageFixture('fix_works_awning', 'Garage Bay Canopy',      'awning','awning',-37.60, 3.20, 234.00,  0.22,  0.00, 0, 8.2,  0.00, 0.2,  1.00);
+  stageFixture('fix_diner_awning', 'Rear Service Awning',    'awning','awning',  6.74, 2.85, 636.27, -0.22, -0.05, 0, 7.5,  0.05, 0.2, -1.00);
+  stageFixture('fix_market_awning','Side Overhang Awning',   'awning','awning', 14.88, 2.90, 644.33,  0.00,  1.50, -0.22, 7.8, -1.00, 0.2, 0.07);
+  stageFixture('fix_works_awning', 'Garage Bay Canopy',      'awning','awning',-45.60, 3.20, 351.00,  0.22,  0.00, 0, 8.2,  0.00, 0.2,  1.00);
 
   // =========================================================================
   // 7. ALLOCATE EXACT-CAPACITY POOLS & COMMIT ALL INSTANCED MATRICES

@@ -1,6 +1,8 @@
 # PSION — North-Star Design Document
 
 > First-person 3D brutalist telekinetic action sandbox. This document defines the creative, world-design, gameplay, and technical invariants for all future passes.
+>
+> For live implementation status, module map, and open roadmap, see [`PROJECT_STATE.md`](PROJECT_STATE.md).
 
 ---
 

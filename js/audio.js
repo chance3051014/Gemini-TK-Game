@@ -26,6 +26,8 @@ const AUDIO_MIX = {
   topple: 1.0,               // Toppling stack cascade thud multiplier
   stealthSuspicious: 0.095,  // Enforcer suspicious (?) subtle tension cue
   stealthSpotted: 0.145,     // Enforcer full spotted (!) taut alert sting
+  debrisCharge: 0.092,       // Slot [3] Debris Ball charge sub-rumble & harmonic hum
+  debrisBoom: 1.0,           // Slot [3] Debris Ball impact / shockwave boom multiplier
 };
 if (typeof window !== 'undefined') window.AUDIO_MIX = AUDIO_MIX;
 
@@ -168,19 +170,64 @@ function _initAmbience() {
   tkF.connect(tkG); tkG.connect(masterGain);
   tkOsc1.start(); tkOsc2.start();
 
+  // 6) Slot [3] Debris Ball accumulating charge sub-rumble + harmonic tension (direct to master)
+  const dbSubOsc = AC.createOscillator();
+  const dbHarmOsc = AC.createOscillator();
+  dbSubOsc.type = 'sine'; dbSubOsc.frequency.value = 44;
+  dbHarmOsc.type = 'triangle'; dbHarmOsc.frequency.value = 88;
+  const dbRumbleSrc = AC.createBufferSource();
+  dbRumbleSrc.buffer = pinkBuf; dbRumbleSrc.loop = true;
+  const dbRumbleF = AC.createBiquadFilter();
+  dbRumbleF.type = 'lowpass'; dbRumbleF.frequency.value = 115; dbRumbleF.Q.value = 1.4;
+  const dbChargeG = AC.createGain();
+  dbChargeG.gain.value = 0.0001;
+  dbSubOsc.connect(dbChargeG);
+  dbHarmOsc.connect(dbRumbleF);
+  dbRumbleSrc.connect(dbRumbleF);
+  dbRumbleF.connect(dbChargeG);
+  dbChargeG.connect(masterGain);
+  dbSubOsc.start(); dbHarmOsc.start();
+  dbRumbleSrc.start(0, 1.4);
+
   _amb = {
-    ambBus,
+    ambBus, pinkBuf,
     windSrc, windF, windG,
     rainSrc, rainF, rainG,
     waterSrc, waterF, waterG,
     cityOsc1, cityOsc2, cityF, cityG,
     tkOsc1, tkOsc2, tkF, tkG,
+    dbSubOsc, dbHarmOsc, dbRumbleSrc, dbRumbleF, dbChargeG,
   };
+}
+
+function audioIsMuted() {
+  return !!muted;
+}
+
+function audioGetContextState() {
+  return {
+    AC,
+    masterGain,
+    ambBus: _amb ? _amb.ambBus : null,
+    pinkBuf: _amb ? _amb.pinkBuf : null,
+    muted: !!muted,
+    maxVoices: MAX_AUDIO_VOICES,
+    activeVoices: _activeVoices,
+    canSpawnVoice: () => _activeVoices < MAX_AUDIO_VOICES,
+    incVoice: () => { _activeVoices++; },
+    decVoice: () => { _activeVoices = Math.max(0, _activeVoices - 1); },
+  };
+}
+if (typeof window !== 'undefined') {
+  window.audioMuted = muted;
+  window.audioIsMuted = audioIsMuted;
+  window.audioGetContextState = audioGetContextState;
 }
 
 function audioInit() {
   if (AC) {
     if (!muted && AC.state === 'suspended') AC.resume().catch(() => {});
+    if (typeof initDistrictAudio === 'function') initDistrictAudio();
     return;
   }
   try {
@@ -191,11 +238,13 @@ function audioInit() {
     masterGain.gain.value = muted ? 0 : AUDIO_MIX.master;
     masterGain.connect(AC.destination);
     _initAmbience();
+    if (typeof initDistrictAudio === 'function') initDistrictAudio();
   } catch (e) { AC = null; }
 }
 
 function audioMute() {
   muted = !muted;
+  if (typeof window !== 'undefined') window.audioMuted = muted;
   if (masterGain) masterGain.gain.value = muted ? 0 : AUDIO_MIX.master;
   if (AC) {
     if (muted && AC.state === 'running') {
@@ -204,18 +253,24 @@ function audioMute() {
         const now = AC.currentTime;
         _amb.ambBus.gain.setTargetAtTime(0.0001, now, 0.05);
         _amb.tkG.gain.setTargetAtTime(0.0001, now, 0.05);
+        _amb.dbChargeG.gain.setTargetAtTime(0.0001, now, 0.05);
       }
     } else if (!muted && AC.state === 'suspended') {
       AC.resume().catch(() => {});
     }
   }
+  if (typeof districtAudioOnMute === 'function') districtAudioOnMute(muted);
   return muted;
 }
 
 // Smooth location-aware ambience + refined rain + intro speech ducking.
 // opts (optional): { z, speaking, paused }
 function audioUpdateAmbience(dt, rainF, speed, hoverOn, heldMass, opts) {
-  if (!AC || !_amb || AC.state !== 'running') return;
+  const hasDistrictAudio = typeof updateDistrictAudio === 'function';
+  if (!AC || !_amb || AC.state !== 'running') {
+    if (typeof syncAudioListener === 'function') syncAudioListener();
+    return;
+  }
   const now = AC.currentTime;
   const tau = 0.18;
   const isPausedOpt = !!(opts && opts.paused);
@@ -230,70 +285,111 @@ function audioUpdateAmbience(dt, rainF, speed, hoverOn, heldMass, opts) {
     _amb.waterG.gain.setTargetAtTime(0.0001, now, 0.08);
     _amb.cityG.gain.setTargetAtTime(0.0001, now, 0.08);
     _amb.tkG.gain.setTargetAtTime(0.0001, now, 0.08);
+    _amb.dbChargeG.gain.setTargetAtTime(0.0001, now, 0.08);
+    if (hasDistrictAudio) updateDistrictAudio(dt, 0, undefined, { paused: true });
     return;
   }
 
   _ambPhase += Math.min(0.05, Math.max(0, dt || 0));
 
-  // Determine player Z for smooth zone crossfade:
-  //   z >= 330     : river / lake / bridge (flowing water + open-air breeze)
-  //   z ≈ 210..330 : river town (light breeze + quiet muted town air)
-  //   z < 210      : brutalist city (subtle low distant urban / electrical hum)
+  // Determine player X/Z for smooth zone crossfade
+  const px = (opts && Number.isFinite(opts.x))
+    ? opts.x
+    : ((typeof player !== 'undefined' && player && player.pos && Number.isFinite(player.pos.x))
+      ? player.pos.x : 0);
   const pz = (opts && Number.isFinite(opts.z))
     ? opts.z
     : ((typeof player !== 'undefined' && player && player.pos && Number.isFinite(player.pos.z))
-      ? player.pos.z : 330);
+      ? player.pos.z : 680);
 
-  const riverW = _smoothstep(314, 344, pz);
+  const riverW = _smoothstep(664, 694, pz);
   const cityW = 1.0 - _smoothstep(186, 224, pz);
   const townW = Math.max(0, 1.0 - riverW - cityW);
 
-  // Speech ducking during intro dialogue so Dan's lines stay crisp and intelligible
+  // Speech ducking during intro / neighbor / mentor / liaison / Ellis / spatial voice dialogue
   const speaking = (opts && typeof opts.speaking === 'boolean')
     ? opts.speaking
-    : (typeof isIntroSpeaking === 'function' ? !!isIntroSpeaking() : false);
+    : ((typeof isIntroSpeaking === 'function' && !!isIntroSpeaking()) ||
+       (typeof isEastForestSpeaking === 'function' && !!isEastForestSpeaking()) ||
+       (typeof isNorthLiaisonSpeaking === 'function' && !!isNorthLiaisonSpeaking()) ||
+       (typeof isEllisSpeaking === 'function' && !!isEllisSpeaking()) ||
+       (typeof isSpatialVoicePlaying === 'function' && !!isSpatialVoicePlaying()));
   _amb.ambBus.gain.setTargetAtTime(speaking ? AUDIO_MIX.speechDuck : 1.0, now, 0.16);
 
-  // 1) Wind / breeze / town air
+  const rf = _clamp01(rainF || 0);
   const sp = _clamp01((speed || 0) / 24);
-  const gust = 0.88 + 0.12 * Math.sin(_ambPhase * 0.55);
-  const zoneWind = riverW * (AUDIO_MIX.windBase * 1.15) +
-                   townW * (AUDIO_MIX.townAir) +
-                   cityW * (AUDIO_MIX.windBase * 0.65);
-  const wTarget = Math.max(0.0001, zoneWind * gust + sp * AUDIO_MIX.windSpeed + (hoverOn ? 0.038 : 0));
-  const wFreq = (riverW * 310 + townW * 225 + cityW * 185) + sp * 260 + (hoverOn ? 105 : 0);
-  _amb.windG.gain.setTargetAtTime(wTarget, now, tau);
-  _amb.windF.frequency.setTargetAtTime(wFreq, now, tau);
+
+  if (hasDistrictAudio) {
+    // Delegate 4-zone district ambience (river/forest, river town, bands 2-3 strip/utility, city)
+    // to js/district_audio.js; keep audio.js wind strictly for player movement / hover air rush.
+    updateDistrictAudio(dt, rf, pz, { x: px, z: pz, speaking, paused: false });
+    const airRush = Math.max(0.0001, sp * AUDIO_MIX.windSpeed + (hoverOn ? 0.038 : 0));
+    const airFreq = 220 + sp * 280 + (hoverOn ? 115 : 0);
+    _amb.windG.gain.setTargetAtTime(airRush, now, tau);
+    _amb.windF.frequency.setTargetAtTime(airFreq, now, tau);
+    _amb.waterG.gain.setTargetAtTime(0.0001, now, 0.25);
+    _amb.cityG.gain.setTargetAtTime(0.0001, now, 0.25);
+  } else {
+    // Legacy fallback when district_audio.js is not loaded
+    const gust = 0.88 + 0.12 * Math.sin(_ambPhase * 0.55);
+    const zoneWind = riverW * (AUDIO_MIX.windBase * 1.15) +
+                     townW * (AUDIO_MIX.townAir) +
+                     cityW * (AUDIO_MIX.windBase * 0.65);
+    const wTarget = Math.max(0.0001, zoneWind * gust + sp * AUDIO_MIX.windSpeed + (hoverOn ? 0.038 : 0));
+    const wFreq = (riverW * 310 + townW * 225 + cityW * 185) + sp * 260 + (hoverOn ? 105 : 0);
+    _amb.windG.gain.setTargetAtTime(wTarget, now, tau);
+    _amb.windF.frequency.setTargetAtTime(wFreq, now, tau);
+
+    const ripple = 0.88 + 0.12 * Math.sin(_ambPhase * 0.9 + 0.6) + 0.06 * Math.sin(_ambPhase * 1.9);
+    const waterGain = riverW > 0.005 ? (riverW * AUDIO_MIX.riverWater * ripple) : 0.0001;
+    const waterFreq = 490 + 115 * Math.sin(_ambPhase * 0.42) + rf * 90;
+    _amb.waterG.gain.setTargetAtTime(waterGain, now, 0.26);
+    _amb.waterF.frequency.setTargetAtTime(Math.max(260, waterFreq), now, 0.26);
+
+    const humSwell = 0.92 + 0.08 * Math.sin(_ambPhase * 0.35);
+    const cityGain = cityW > 0.005 ? (cityW * AUDIO_MIX.cityHum * humSwell) : 0.0001;
+    _amb.cityG.gain.setTargetAtTime(cityGain, now, 0.32);
+    _amb.cityF.frequency.setTargetAtTime(145 + cityW * 35, now, 0.32);
+  }
 
   // 2) Refined rain bed (warmer bandpass + moderated gain so it never drowns speech/steps/impacts)
-  const rf = _clamp01(rainF || 0);
   const rainGain = rf > 0.01 ? (rf * AUDIO_MIX.rain) : 0.0001;
   _amb.rainG.gain.setTargetAtTime(rainGain, now, 0.25);
   _amb.rainF.frequency.setTargetAtTime(1020 + rf * 520, now, 0.25);
 
-  // 3) River / lake / bridge flowing water bed (gentle slow ripple modulation)
-  const ripple = 0.88 + 0.12 * Math.sin(_ambPhase * 0.9 + 0.6) + 0.06 * Math.sin(_ambPhase * 1.9);
-  const waterGain = riverW > 0.005 ? (riverW * AUDIO_MIX.riverWater * ripple) : 0.0001;
-  const waterFreq = 490 + 115 * Math.sin(_ambPhase * 0.42) + rf * 90;
-  _amb.waterG.gain.setTargetAtTime(waterGain, now, 0.26);
-  _amb.waterF.frequency.setTargetAtTime(Math.max(260, waterFreq), now, 0.26);
-
-  // 4) Brutalist city low distant urban / electrical hum
-  const humSwell = 0.92 + 0.08 * Math.sin(_ambPhase * 0.35);
-  const cityGain = cityW > 0.005 ? (cityW * AUDIO_MIX.cityHum * humSwell) : 0.0001;
-  _amb.cityG.gain.setTargetAtTime(cityGain, now, 0.32);
-  _amb.cityF.frequency.setTargetAtTime(145 + cityW * 35, now, 0.32);
-
-  // 5) TK hold / hover psychic hum
-  const tkActive = !!hoverOn || (heldMass > 0);
+  // 5) TK hold / hover psychic hum (also subtly driven by Mentor's silent floating-stone proof)
+  const mentorHum = typeof eastForestTkHumLevel === 'function' ? _clamp01(eastForestTkHumLevel()) : 0;
+  const tkActive = !!hoverOn || (heldMass > 0) || mentorHum > 0.02;
   const massF = Math.min(1, Math.log10(1 + Math.max(0, heldMass || 0)) / 3);
   const tkScale = AUDIO_MIX.tkHum / 0.074;
-  const tkGain = tkActive ? ((0.030 + massF * 0.040 + (hoverOn ? 0.032 : 0)) * tkScale) : 0.0001;
-  const baseHz = hoverOn ? 124 + sp * 26 : 94 + massF * 34;
+  const tkGain = tkActive
+    ? ((hoverOn || heldMass > 0)
+        ? ((0.030 + massF * 0.040 + (hoverOn ? 0.032 : 0)) * tkScale)
+        : (mentorHum * 0.026 * tkScale))
+    : 0.0001;
+  const baseHz = hoverOn ? 124 + sp * 26 : (heldMass > 0 ? 94 + massF * 34 : 78 + mentorHum * 14);
   _amb.tkG.gain.setTargetAtTime(Math.max(0.0001, tkGain), now, 0.09);
   _amb.tkOsc1.frequency.setTargetAtTime(baseHz, now, 0.1);
   _amb.tkOsc2.frequency.setTargetAtTime(baseHz * 1.5, now, 0.1);
-  _amb.tkF.frequency.setTargetAtTime(220 + massF * 240 + (hoverOn ? 120 : 0), now, 0.1);
+  _amb.tkF.frequency.setTargetAtTime((heldMass > 0 || hoverOn) ? (220 + massF * 240 + (hoverOn ? 120 : 0)) : (155 + mentorHum * 85), now, 0.1);
+
+  // 6) Slot [3] Debris Ball charge rumble & harmonic tension
+  const db = typeof getDebrisBallState === 'function' ? getDebrisBallState() : null;
+  if (db && db.charging) {
+    const cf = _clamp01(db.chargeFrac || 0);
+    const isHeavy = db.mod === 'heavy';
+    const pulse = 0.90 + 0.10 * Math.sin(_ambPhase * (4.5 + cf * 9.0));
+    const dbVol = (0.024 + cf * AUDIO_MIX.debrisCharge) * pulse;
+    const subHz = isHeavy ? (38 + cf * 24) : (48 + cf * 38);
+    const harmHz = isHeavy ? (subHz * 1.5) : (subHz * 2.02);
+    const filtHz = isHeavy ? (95 + cf * 190) : (145 + cf * 360);
+    _amb.dbChargeG.gain.setTargetAtTime(Math.max(0.0001, dbVol), now, 0.08);
+    _amb.dbSubOsc.frequency.setTargetAtTime(subHz, now, 0.09);
+    _amb.dbHarmOsc.frequency.setTargetAtTime(harmHz, now, 0.09);
+    _amb.dbRumbleF.frequency.setTargetAtTime(filtHz, now, 0.1);
+  } else {
+    _amb.dbChargeG.gain.setTargetAtTime(0.0001, now, 0.09);
+  }
 }
 
 function tone(o) {
@@ -543,6 +639,75 @@ function audioExplode() {
   noise({ dur: 0.55, f0: 900, f1: 70, vol: 0.5 });
   tone({ f0: 65, f1: 28, dur: 0.45, type: 'sine', vol: 0.42 });
   noise({ dur: 0.2, f0: 3000, f1: 500, ftype: 'highpass', vol: 0.12, when: 0.02 });
+}
+
+function audioDebrisBallRelease(chargeFrac, mod) {
+  if (!AC || muted || _isTimePaused() || AC.state !== 'running') return;
+  const cf = _clamp01(chargeFrac || 0);
+  const isHeavy = mod === 'heavy';
+  const mix = AUDIO_MIX.debrisBoom;
+  // Calm resonant compression snap + deep air-displacement whoosh
+  tone({
+    f0: isHeavy ? (96 - cf * 32) : (140 - cf * 38),
+    f1: isHeavy ? 28 : 42,
+    dur: 0.26 + cf * 0.22,
+    type: 'sine',
+    vol: Math.min(0.42, (0.16 + cf * 0.22) * mix),
+  });
+  noise({
+    dur: 0.28 + cf * 0.24,
+    f0: isHeavy ? (280 + cf * 420) : (480 + cf * 880),
+    f1: 140,
+    ftype: 'bandpass',
+    q: isHeavy ? 1.1 : 1.5,
+    vol: Math.min(0.36, (0.12 + cf * 0.20) * mix),
+  });
+  tone({
+    f0: isHeavy ? 180 : 320,
+    f1: isHeavy ? 64 : 110,
+    dur: 0.16,
+    type: 'triangle',
+    vol: Math.min(0.18, (0.07 + cf * 0.09) * mix),
+  });
+}
+
+function audioDebrisBallImpact(intensity, mass, mod, dist) {
+  if (!AC || muted || _isTimePaused() || AC.state !== 'running') return;
+  const d = Number.isFinite(dist) ? Math.max(1, dist) : 12;
+  const att = _clamp01(48 / (d + 16));
+  if (att < 0.04) return;
+  const inten = _clamp01((intensity || 1) / 1.0);
+  const massF = _clamp01(Math.log10(1 + Math.max(10, mass || 400)) / 5.0);
+  const isHeavy = mod === 'heavy';
+  const mix = AUDIO_MIX.debrisBoom * att;
+
+  // Deep seismic sub-boom scaling with accumulated mass
+  tone({
+    f0: isHeavy ? (62 - massF * 20) : (78 - massF * 18),
+    f1: 22,
+    dur: 0.34 + massF * 0.38,
+    type: 'sine',
+    vol: Math.min(0.50, (0.22 + massF * 0.24 + inten * 0.08) * mix),
+  });
+  // Concrete crush & masonry fracture roar
+  noise({
+    dur: 0.32 + massF * 0.36,
+    f0: isHeavy ? (520 + inten * 380) : (980 + inten * 740),
+    f1: 68,
+    ftype: 'lowpass',
+    q: 0.85,
+    vol: Math.min(0.46, (0.20 + massF * 0.22) * mix),
+  });
+  // Shrapnel crack (stronger for Burst nova) or rebar shear crunch (Heavy)
+  noise({
+    dur: isHeavy ? 0.18 : 0.28,
+    f0: isHeavy ? 1450 : 2850,
+    f1: isHeavy ? 320 : 640,
+    ftype: isHeavy ? 'bandpass' : 'highpass',
+    q: 1.0,
+    vol: Math.min(0.28, (isHeavy ? 0.14 : 0.22) * (0.6 + massF * 0.4) * mix),
+    when: 0.015,
+  });
 }
 
 function audioTick() {

@@ -2,14 +2,15 @@
 // inventory.js — 5-slot hotbar, parallel to TK (off-hand).
 //   [1] Gravel Pouch (always available; 4/4 -> 6/6 at Lv 12)
 //   [2] Debris Shield (unlocks naturally at TK Lv 7)
-//   [3] & [5] World pickups (E collects, F throws)
+//   [3] Debris Ball (unlocks naturally at TK Lv 18)
 //   [4] Reserved for future Mass Pin Ultimate
+//   [5] World pickups (E collects, F throws)
 // ============================================================
 
 const INV_SIZE = 5;
 const INV_REACH = 3.6;
 const INV_THROW_SPEED = 17;
-const INV_PICKUP_SLOTS = [2, 4]; // Hotbar [3] and [5] hold world pickups
+const INV_PICKUP_SLOTS = [4]; // Hotbar [5] holds world pickups
 
 // hand-held sized things only — big masonry stays TK-only.
 // knives aren't world loot but ARE re-collectable after being thrown.
@@ -17,11 +18,12 @@ const INV_TYPES = { stone: 1, leaf: 1, plank: 1, branch: 1, crate: 1,
   knife_wood: 1, knife_stone: 1, knife_iron: 1 };
 
 const inv = {
-  slots: [],             // index 0 Gravel, index 1 Debris Shield, index 3 reserved Mass Pin; 2 & 4 = { type, scale, count } | null
+  slots: [],                 // index 0 Gravel, index 1 Debris Shield, index 2 Debris Ball, index 3 reserved Mass Pin; 4 = { type, scale, count } | null
   active: 0,
-  gravelEquipped: false, // true when Slot [1] Gravel Pouch is actively equipped
-  shieldEquipped: false, // true when Slot [2] Debris Shield is actively equipped
-  heldProp: null,        // live prop rec currently in the off-hand
+  gravelEquipped: false,     // true when Slot [1] Gravel Pouch is actively equipped
+  shieldEquipped: false,     // true when Slot [2] Debris Shield is actively equipped
+  debrisBallEquipped: false, // true when Slot [3] Accumulating Debris Ball is actively equipped
+  heldProp: null,            // live prop rec currently in the off-hand
   bobT: 0,
 };
 const invSlotEls = [];
@@ -53,6 +55,17 @@ function invUnequipShield() {
   uiRefreshHotbar();
 }
 
+function invIsDebrisBallEquipped() {
+  return !!inv.debrisBallEquipped;
+}
+
+function invUnequipDebrisBall() {
+  if (!inv.debrisBallEquipped) return;
+  inv.debrisBallEquipped = false;
+  if (typeof setDebrisBallEquipped === 'function') setDebrisBallEquipped(false);
+  uiRefreshHotbar();
+}
+
 function _buildGravelPipsHtml(maxCount) {
   let out = '';
   for (let i = 0; i < maxCount; i++) out += '<i class="gp filled"></i>';
@@ -64,6 +77,7 @@ function initInventory() {
   inv.active = 0;
   inv.gravelEquipped = false;
   inv.shieldEquipped = false;
+  inv.debrisBallEquipped = false;
   inv.heldProp = null;
 
   const bar = document.getElementById('hotbar');
@@ -85,10 +99,17 @@ function initInventory() {
         '<span class="inv-count">LV 7</span>' +
         '<span class="shield-bar"><i class="shield-fill"></i></span>' +
         '<span class="inv-name">SHIELD</span>';
+    } else if (i === 2) {
+      el.className = 'inv-slot ball-slot';
+      el.innerHTML = '<span class="inv-key">3</span>' +
+        '<span class="inv-count">LV 18</span>' +
+        '<span class="ball-bar"><i class="ball-fill"></i></span>' +
+        '<span class="inv-name">BALL</span>';
     } else if (i === 3) {
-      el.className = 'inv-slot reserved-slot empty';
+      el.className = 'inv-slot masspin-slot locked empty';
       el.innerHTML = '<span class="inv-key">4</span>' +
-        '<span class="inv-count">SOON</span>' +
+        '<span class="inv-count">LV 28</span>' +
+        '<span class="masspin-bar"><i class="masspin-fill"></i></span>' +
         '<span class="inv-name">MASS PIN</span>';
     } else {
       el.className = 'inv-slot';
@@ -112,8 +133,11 @@ function initInventory() {
         audioUi();
       } else if (idx === 1) {
         invSelect(1, true);
+      } else if (idx === 2) {
+        invSelect(2, true);
       } else if (idx === 3) {
-        if (typeof denySkill === 'function') denySkill('massPin');
+        if (typeof tryToggleMassPin === 'function') tryToggleMassPin();
+        else if (typeof denySkill === 'function') denySkill('massPin');
         else audioDenied();
       } else {
         invSelect(idx, false);
@@ -122,11 +146,18 @@ function initInventory() {
       return;
     }
     if (e.code === 'KeyF') {
-      if (inv.gravelEquipped || (inv.active === 0 && !inv.heldProp && !inv.shieldEquipped)) {
+      if (inv.gravelEquipped || (inv.active === 0 && !inv.heldProp && !inv.shieldEquipped && !inv.debrisBallEquipped)) {
         if (typeof fireGravelShot === 'function') fireGravelShot();
       } else if (inv.shieldEquipped) {
         invUnequipShield();
         audioUi();
+      } else if (inv.debrisBallEquipped) {
+        if (typeof isDebrisBallCharging === 'function' && isDebrisBallCharging()) {
+          if (typeof releaseDebrisBall === 'function') releaseDebrisBall();
+        } else {
+          invUnequipDebrisBall();
+          audioUi();
+        }
       } else {
         invThrow();
       }
@@ -203,7 +234,8 @@ function addToInventory(type, scale, mass) {
 function invSelect(i, toggleAbility) {
   if (i < 0 || i >= INV_SIZE) return;
   if (i === 3) {
-    if (typeof denySkill === 'function') denySkill('massPin');
+    if (typeof tryToggleMassPin === 'function') tryToggleMassPin();
+    else if (typeof denySkill === 'function') denySkill('massPin');
     return;
   }
   if (i === 0) {
@@ -212,6 +244,10 @@ function invSelect(i, toggleAbility) {
     if (inv.shieldEquipped) {
       inv.shieldEquipped = false;
       if (typeof setDebrisShieldEquipped === 'function') setDebrisShieldEquipped(false);
+    }
+    if (inv.debrisBallEquipped) {
+      inv.debrisBallEquipped = false;
+      if (typeof setDebrisBallEquipped === 'function') setDebrisBallEquipped(false);
     }
     const nextEquip = toggleAbility ? !inv.gravelEquipped : true;
     inv.gravelEquipped = nextEquip;
@@ -231,6 +267,10 @@ function invSelect(i, toggleAbility) {
     inv.active = 1;
     clearHeldProp();
     inv.gravelEquipped = false;
+    if (inv.debrisBallEquipped) {
+      inv.debrisBallEquipped = false;
+      if (typeof setDebrisBallEquipped === 'function') setDebrisBallEquipped(false);
+    }
     const nextShield = toggleAbility ? !inv.shieldEquipped : true;
     inv.shieldEquipped = nextShield;
     if (inv.shieldEquipped && typeof fpEquipWeapon === 'function') {
@@ -241,10 +281,38 @@ function invSelect(i, toggleAbility) {
     uiRefreshHotbar();
     return;
   }
+  if (i === 2) {
+    const unlocked = typeof skillUnlocked === 'function' ? skillUnlocked('debrisBall') : (typeof prog !== 'undefined' && prog.level >= 18);
+    if (!unlocked) {
+      if (typeof denySkill === 'function') denySkill('debrisBall');
+      else if (typeof audioDenied === 'function') audioDenied();
+      return;
+    }
+    inv.active = 2;
+    clearHeldProp();
+    inv.gravelEquipped = false;
+    if (inv.shieldEquipped) {
+      inv.shieldEquipped = false;
+      if (typeof setDebrisShieldEquipped === 'function') setDebrisShieldEquipped(false);
+    }
+    const nextBall = toggleAbility ? !inv.debrisBallEquipped : true;
+    inv.debrisBallEquipped = nextBall;
+    if (inv.debrisBallEquipped && typeof fpEquipWeapon === 'function') {
+      fpEquipWeapon('none');
+    }
+    if (typeof setDebrisBallEquipped === 'function') setDebrisBallEquipped(inv.debrisBallEquipped);
+    if (typeof audioUi === 'function') audioUi();
+    uiRefreshHotbar();
+    return;
+  }
   inv.gravelEquipped = false;
   if (inv.shieldEquipped) {
     inv.shieldEquipped = false;
     if (typeof setDebrisShieldEquipped === 'function') setDebrisShieldEquipped(false);
+  }
+  if (inv.debrisBallEquipped) {
+    inv.debrisBallEquipped = false;
+    if (typeof setDebrisBallEquipped === 'function') setDebrisBallEquipped(false);
   }
   inv.active = i;
   clearHeldProp();
@@ -349,6 +417,11 @@ function uiRefreshHotbar() {
   const sh = typeof getDebrisShieldState === 'function'
     ? getDebrisShieldState()
     : { active: false, energyFrac: 1, broken: false };
+  const ballMod = typeof tkActiveMod === 'function' ? tkActiveMod('debrisBall') : 'burst';
+  const ballUnlocked = typeof skillUnlocked === 'function' ? skillUnlocked('debrisBall') : (typeof prog !== 'undefined' && prog.level >= 18);
+  const db = typeof getDebrisBallState === 'function'
+    ? getDebrisBallState()
+    : { charging: false, chargeFrac: 0, diameter: 0, mass: 0, mod: ballMod };
 
   for (let i = 0; i < INV_SIZE; i++) {
     const el = invSlotEls[i];
@@ -388,13 +461,51 @@ function uiRefreshHotbar() {
       if (fillEl) fillEl.style.width = shieldUnlocked ? (Math.round(Math.max(0, Math.min(1, sh.energyFrac)) * 100) + '%') : '0%';
       continue;
     }
+    if (i === 2) {
+      el.classList.toggle('active', !!inv.debrisBallEquipped && ballUnlocked);
+      el.classList.toggle('locked', !ballUnlocked);
+      el.classList.toggle('empty', !ballUnlocked);
+      el.classList.toggle('charging', !!db.charging);
+      const cntEl = el.querySelector ? el.querySelector('.inv-count') : null;
+      if (cntEl) {
+        if (!ballUnlocked) cntEl.textContent = 'LV 18';
+        else if (db.charging) cntEl.textContent = db.diameter.toFixed(1) + 'm';
+        else cntEl.textContent = ballMod === 'heavy' ? 'HEVY' : 'BRST';
+      }
+      const nameEl = el.querySelector ? el.querySelector('.inv-name') : null;
+      if (nameEl) nameEl.textContent = 'BALL';
+      const fillEl = el.querySelector ? el.querySelector('.ball-fill') : null;
+      if (fillEl) fillEl.style.width = ballUnlocked && db.charging ? (Math.round(Math.max(0, Math.min(1, db.chargeFrac)) * 100) + '%') : '0%';
+      continue;
+    }
     if (i === 3) {
-      el.classList.remove('active');
-      el.classList.add('empty');
+      const mp = typeof getMassPinState === 'function'
+        ? getMassPinState()
+        : { unlocked: false, unlockLevel: 28, active: false, ready: false, remaining: 0, duration: 6, cooldown: 0, maxCooldown: 24 };
+      el.classList.toggle('active', !!mp.active);
+      el.classList.toggle('locked', !mp.unlocked);
+      el.classList.toggle('empty', !mp.unlocked);
+      el.classList.toggle('cooling', !!mp.unlocked && !mp.active && mp.cooldown > 0);
+      const cntEl = el.querySelector ? el.querySelector('.inv-count') : null;
+      if (cntEl) {
+        if (!mp.unlocked) cntEl.textContent = 'LV ' + mp.unlockLevel;
+        else if (mp.active) cntEl.textContent = mp.remaining.toFixed(1) + 's';
+        else if (mp.cooldown > 0) cntEl.textContent = Math.ceil(mp.cooldown) + 's';
+        else cntEl.textContent = 'RDY';
+      }
+      const nameEl = el.querySelector ? el.querySelector('.inv-name') : null;
+      if (nameEl) nameEl.textContent = mp.active ? 'HOLD [4]' : 'MASS PIN';
+      const fillEl = el.querySelector ? el.querySelector('.masspin-fill') : null;
+      if (fillEl) {
+        if (!mp.unlocked) fillEl.style.width = '0%';
+        else if (mp.active) fillEl.style.width = Math.round(Math.max(0, Math.min(1, mp.remaining / (mp.duration || 1))) * 100) + '%';
+        else if (mp.cooldown > 0) fillEl.style.width = Math.round(Math.max(0, Math.min(1, 1 - mp.cooldown / (mp.maxCooldown || 1))) * 100) + '%';
+        else fillEl.style.width = '100%';
+      }
       continue;
     }
     const s = inv.slots[i];
-    el.classList.toggle('active', !inv.gravelEquipped && !inv.shieldEquipped && i === inv.active && !!s);
+    el.classList.toggle('active', !inv.gravelEquipped && !inv.shieldEquipped && !inv.debrisBallEquipped && i === inv.active && !!s);
     el.classList.toggle('empty', !s);
     const nameEl = el.querySelector ? el.querySelector('.inv-name') : null;
     const countEl = el.querySelector ? el.querySelector('.inv-count') : null;
@@ -409,7 +520,9 @@ function inventoryReset() {
   inv.active = 0;
   inv.gravelEquipped = false;
   inv.shieldEquipped = false;
+  inv.debrisBallEquipped = false;
   if (typeof resetGravelPouch === 'function') resetGravelPouch();
   if (typeof resetDebrisShield === 'function') resetDebrisShield();
+  if (typeof resetDebrisBall === 'function') resetDebrisBall();
   uiRefreshHotbar();
 }

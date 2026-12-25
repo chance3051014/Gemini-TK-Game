@@ -1499,8 +1499,30 @@
   // =========================================================================
   // 7. CORE FRACTURE EXECUTION — CARVE EXTERIOR SHELL + EXPOSE VOID + SPAWN SHARDS
   // =========================================================================
+  function _isManagedByStructuralAssemblies(building) {
+    if (!building) return false;
+    if (typeof STRUCTURAL_ASSEMBLIES === 'undefined' || !STRUCTURAL_ASSEMBLIES) return false;
+    if (typeof STRUCTURAL_ASSEMBLIES.getAssemblyById === 'function' && building.id !== undefined) {
+      if (STRUCTURAL_ASSEMBLIES.getAssemblyById(building.id)) return true;
+    }
+    if (typeof STRUCTURAL_ASSEMBLIES.getAssemblies === 'function') {
+      const asms = STRUCTURAL_ASSEMBLIES.getAssemblies();
+      if (asms && asms.length > 0) {
+        for (let i = 0; i < asms.length; i++) {
+          const a = asms[i];
+          if (a && a.building === building) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function fractureBuildingAt(building, hitPoint, hitNormal, forceDir, impulseStrength, opts) {
     if (!building || !hitPoint) return null;
+    // Never spawn detached static Voronoi deep-void chambers (hollow box, I-beam columns,
+    // rebar rods) over modular buildings managed by STRUCTURAL_ASSEMBLIES — those buildings
+    // shatter and collapse as independent rigid bodies and would leave the void floating in midair.
+    if (_isManagedByStructuralAssemblies(building)) return null;
     const root = _ensureGroup();
     if (!root) return null;
 
@@ -1682,6 +1704,14 @@
       mesh.userData.tkGrabbable = true;
       mesh.userData.tkKind = 'voronoi_shard';
       mesh.userData.tkTag = 'fractured_debris';
+      if (body) {
+        body.userData = {
+          voronoiShard: shardRec,
+          originBuildingId: building.id,
+          isCollapseDebris: true,
+          tkGrabbable: true,
+        };
+      }
       _shards.push(shardRec);
       spawned.push(shardRec);
 
@@ -1800,6 +1830,7 @@
       for (let i = 0; i < parcels.length; i++) {
         const b = parcels[i].building;
         if (!b) continue;
+        if (_isManagedByStructuralAssemblies(b)) continue;
         if (hitSet && hitSet.has(b.id)) continue;
 
         const bRad = Math.hypot(b.w * 0.5, b.d * 0.5);
@@ -2016,6 +2047,36 @@
     _fxGroup = null;
   }
 
+  function clearBuildingDamage(buildingId, opts) {
+    if (buildingId === undefined || buildingId === null) return 0;
+    let removed = 0;
+    for (let i = _craters.length - 1; i >= 0; i--) {
+      const cr = _craters[i];
+      if (cr && cr.buildingId === buildingId) {
+        _disposeGroup(cr.group);
+        _craters.splice(i, 1);
+        removed++;
+      }
+    }
+    const dmg = _buildingDamage.get(buildingId);
+    if (dmg) {
+      if (Array.isArray(dmg.craters)) {
+        for (let i = 0; i < dmg.craters.length; i++) {
+          const cr = dmg.craters[i];
+          if (cr && cr.group) _disposeGroup(cr.group);
+        }
+        dmg.craters.length = 0;
+      }
+      if (opts && opts.removeCollider && dmg.building && dmg.building._colliderBody &&
+          typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+        try { PHYS_WORLD.removeBody(dmg.building._colliderBody); } catch (_) {}
+        dmg.building._colliderBody = null;
+      }
+      _buildingDamage.delete(buildingId);
+    }
+    return removed;
+  }
+
   const api = {
     computeVoronoiFractureCells,
     buildVoronoiShardGeometry,
@@ -2023,6 +2084,7 @@
     raycastBuildings,
     fractureBuildingAt,
     applyRadialForce,
+    clearBuildingDamage,
     update: updateVoronoiFracture,
     reset: resetVoronoiFracture,
     shardHitMeshes,

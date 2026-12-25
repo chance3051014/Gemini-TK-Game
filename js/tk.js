@@ -239,6 +239,7 @@ function initTK() {
     new THREE.LineBasicMaterial({ color: 0x66e0ff, transparent: true, opacity: 0.9 })
   );
   selBox.visible = false;
+  selBox.userData.isCoreEngine = true;
   scene.add(selBox);
 
   // energy beam prop → held object / tether aim — volumetric: a slim
@@ -271,6 +272,7 @@ function initTK() {
     beamLine.visible = false;
     beamLine.frustumCulled = false;
     beamLine.renderOrder = 990;
+    beamLine.userData.isCoreEngine = true;
     scene.add(beamLine);
   }
 
@@ -288,6 +290,7 @@ function initTK() {
   arcLine.visible = false;
   arcLine.frustumCulled = false;
   arcLine.renderOrder = 999;
+  arcLine.userData.isCoreEngine = true;
   scene.add(arcLine);
   arcMarker = new THREE.Mesh(
     new THREE.RingGeometry(0.24, 0.38, 24).rotateX(-Math.PI / 2),
@@ -295,12 +298,15 @@ function initTK() {
   );
   arcMarker.visible = false;
   arcMarker.renderOrder = 999;
+  arcMarker.userData.isCoreEngine = true;
   scene.add(arcMarker);
 
   tkLight = new THREE.PointLight(0x55ccff, 0.0, 14);
+  tkLight.userData.isCoreEngine = true;
   scene.add(tkLight);
   initGravelPouch();
   initDebrisShield();
+  initDebrisBall();
 
   document.addEventListener('mousedown', (e) => {
     if (document.pointerLockElement !== renderer.domElement || player.dead) return;
@@ -331,6 +337,11 @@ function initTK() {
         return;
       }
       if (!e.altKey && !tk.held && !tk.heavyGrab &&
+          typeof invIsDebrisBallEquipped === 'function' && invIsDebrisBallEquipped()) {
+        startDebrisBallCharge();
+        return;
+      }
+      if (!e.altKey && !tk.held && !tk.heavyGrab &&
           typeof invIsGravelEquipped === 'function' && invIsGravelEquipped()) {
         fireGravelShot();
         return;
@@ -340,6 +351,10 @@ function initTK() {
     if (e.button === 1) { e.preventDefault(); tryToggleHold(); }
     if (e.button === 2) {
       tk.rmb = true;
+      if (tk.held && tk.held.kind === 'story_hat') {
+        if (typeof eastForestHatTriggerPull === 'function') eastForestHatTriggerPull();
+        return;
+      }
       // Core TK verbs unlock naturally by TK mastery level
       if (tk.pullMode) {
         if (!skillUnlocked('pull')) denySkill('pull');
@@ -364,6 +379,9 @@ function initTK() {
       if (debrisShieldState.lmbHeld) {
         debrisShieldState.lmbHeld = false;
       }
+      if (debrisBallState.charging) {
+        releaseDebrisBall();
+      }
       if (tk.lmb) { tk.lmb = false; if (tk.held) releaseHeld(TK.throwBoost); }
     }
     if (e.button === 2) {
@@ -373,6 +391,9 @@ function initTK() {
   document.addEventListener('contextmenu', (e) => e.preventDefault());
   document.addEventListener('wheel', (e) => {
     if (document.pointerLockElement !== renderer.domElement) return;
+    if (tk.held && tk.held.kind === 'story_hat' && typeof eastForestHatScroll === 'function') {
+      if (eastForestHatScroll(e.deltaY)) return;
+    }
     const maxD = Math.min(TK.holdRangeMax, tkRangeMax());
     tk.holdDist = Math.max(TK.holdRangeMin, Math.min(maxD, tk.holdDist - Math.sign(e.deltaY) * 1.2));
   }, { passive: true });
@@ -518,6 +539,10 @@ function pickTargetCandidate(includeHeld) {
   if (tph && tph.dist <= range) candidates.push(tph);
   const lbh = typeof lampBulbRaycast === 'function' ? lampBulbRaycast(_camPos, _camDir, range) : null;
   if (lbh && lbh.dist <= range) candidates.push(lbh);
+  const efHat = typeof eastForestHatPick === 'function' ? eastForestHatPick(raycaster, range) : null;
+  if (efHat && efHat.dist <= range) candidates.push(efHat);
+  const dth = typeof raycastDestructionTarget === 'function' ? raycastDestructionTarget(_camPos, _camDir, range) : null;
+  if (dth && dth.dist <= range) candidates.push(dth);
   // coarse AABB fallbacks only when no precise instance hit landed —
   // their fat boxes overlap neighbours and steal picks near edges
   if (!sawPreciseBuilding && typeof buildingRaycast === 'function') {
@@ -563,7 +588,8 @@ function pickTargetCandidate(includeHeld) {
     if (c.dist > maxAllowed) continue;
     if (c.kind !== 'site' && c.kind !== 'voronoi_wall' && c.kind !== 'struct_comp' &&
         c.kind !== 'struct_root' && c.kind !== 'struct_rebar' && c.kind !== 'struct_debris' &&
-        c.kind !== 'fragile_fixture' &&
+        c.kind !== 'fragile_fixture' && c.kind !== 'story_hat' &&
+        c.kind !== 'support_col' && c.kind !== 'destruct_surface' && c.kind !== 'breakable_tree' &&
         !losClear(_camPos, c.losPoint || c.point)) continue; // can't TK through terrain/buildings
     return c;
   }
@@ -600,13 +626,19 @@ function updateTarget() {
       }
     } else if ((tk.target.kind === 'struct_comp' || tk.target.kind === 'struct_rebar' || tk.target.kind === 'struct_debris' ||
                 tk.target.kind === 'fragile_fixture' || tk.target.kind === 'topple_prop' || tk.target.kind === 'lamp_bulb' ||
-                ((tk.target.kind === 'building' || tk.target.kind === 'nature') && !b)) && tk.target.rec && tk.target.rec.pos) {
-      selBox.position.copy(tk.target.rec.pos);
-      if (tk.target.rec.quat) selBox.quaternion.copy(tk.target.rec.quat);
+                tk.target.kind === 'story_hat' || tk.target.kind === 'support_col' ||
+                tk.target.kind === 'destruct_surface' || tk.target.kind === 'breakable_tree' ||
+                ((tk.target.kind === 'building' || tk.target.kind === 'nature') && !b)) &&
+               (tk.target.pos || (tk.target.rec && tk.target.rec.pos))) {
+      const tp = tk.target.pos || tk.target.rec.pos;
+      const tq = tk.target.quat || (tk.target.rec && tk.target.rec.quat);
+      selBox.position.copy(tp);
+      if (tq) selBox.quaternion.copy(tq);
       else selBox.quaternion.set(0, 0, 0, 1);
-    } else if (tk.target.kind === 'voronoi_wall' || !b) {
-      selBox.position.copy(tk.target.point);
-      if (tk.target.normal) {
+    } else if (tk.target.kind === 'voronoi_wall' || tk.target.kind === 'support_col' ||
+               tk.target.kind === 'destruct_surface' || tk.target.kind === 'breakable_tree' || !b) {
+      if (tk.target.point) selBox.position.copy(tk.target.point);
+      if (tk.target.normal && tk.target.point) {
         _tmpV.copy(tk.target.point).add(tk.target.normal);
         selBox.lookAt(_tmpV);
       } else {
@@ -617,23 +649,79 @@ function updateTarget() {
       selBox.quaternion.copy(b.quaternion);
     }
     const dims = targetDims(tk.target);
-    const pad = tk.target.kind === 'struct_root' ? 1.03 : 1.15;
-    selBox.scale.set(dims[0] * pad, dims[1] * pad, dims[2] * pad);
-    uiSetTarget(true);
+    if (!dims || !Number.isFinite(dims[0] + dims[1] + dims[2])) {
+      selBox.visible = false;
+      uiSetTarget(false);
+    } else {
+      const pad = tk.target.kind === 'struct_root' ? 1.03 : 1.15;
+      selBox.scale.set(dims[0] * pad, dims[1] * pad, dims[2] * pad);
+      uiSetTarget(true);
+    }
   } else {
     selBox.visible = false;
     uiSetTarget(false);
   }
 }
 
-function targetDims(t) {
-  if (t.kind === 'struct_root') return [t.building.w, t.rec.roofY, t.building.d];
-  if (t.kind === 'struct_comp' || t.kind === 'struct_rebar' || t.kind === 'struct_debris') {
-    return [t.rec.dims.x, t.rec.dims.y, t.rec.dims.z];
+function _safeTargetBoxDims(t) {
+  const obj = t && (t.mesh || (t.rec && (t.rec.mesh || t.rec.group || t.rec.rootNode)));
+  if (obj && typeof THREE !== 'undefined' && THREE.Box3) {
+    try {
+      const box = new THREE.Box3().setFromObject(obj);
+      const sz = new THREE.Vector3();
+      box.getSize(sz);
+      if (Number.isFinite(sz.x + sz.y + sz.z) && (sz.x + sz.y + sz.z) > 0.01) {
+        return [Math.max(0.15, sz.x), Math.max(0.15, sz.y), Math.max(0.15, sz.z)];
+      }
+    } catch (_) {}
   }
-  if (t.kind === 'voronoi_shard') return [t.rec.halfExtents.x * 2, t.rec.halfExtents.y * 2, t.rec.halfExtents.z * 2];
+  return null;
+}
+
+function targetDims(t) {
+  if (!t) return null;
+  if (t.kind === 'struct_root') {
+    return (t.building && t.rec) ? [t.building.w, t.rec.roofY, t.building.d] : _safeTargetBoxDims(t);
+  }
+  if (t.kind === 'struct_comp' || t.kind === 'struct_rebar' || t.kind === 'struct_debris') {
+    return (t.rec && t.rec.dims) ? [t.rec.dims.x, t.rec.dims.y, t.rec.dims.z] : _safeTargetBoxDims(t);
+  }
+  if (t.kind === 'support_col') {
+    const d = t.dims || (t.rec && t.rec.dims);
+    if (d && d.length === 3) return d;
+    const he = t.rec && t.rec.sup && t.rec.sup.halfExtents;
+    if (he) return [he.x * 2, he.y * 2, he.z * 2];
+    return _safeTargetBoxDims(t) || [0.44, 3.6, 0.44];
+  }
+  if (t.kind === 'destruct_surface') {
+    const d = t.dims || (t.rec && t.rec.dims);
+    if (d && d.length === 3) return d;
+    const he = t.rec && t.rec.halfExtents;
+    if (he) return [he.x * 2, he.y * 2, he.z * 2];
+    return _safeTargetBoxDims(t) || [1.0, 1.8, 1.0];
+  }
+  if (t.kind === 'breakable_tree') {
+    const d = t.dims || (t.rec && t.rec.dims);
+    if (d && d.length === 3) return d;
+    if (t.rec && t.rec.hero) {
+      const r = t.rec.hero.radius || 0.6;
+      const h = t.rec.hero.height || 8.0;
+      return [r * 2, h * 0.84, r * 2];
+    }
+    if (t.rec && t.rec.entry) {
+      const sc = t.rec.entry.sc || 1.0;
+      return [0.84 * sc, 4.8 * sc, 0.84 * sc];
+    }
+    return _safeTargetBoxDims(t) || [0.9, 4.8, 0.9];
+  }
+  if (t.kind === 'voronoi_shard') {
+    const he = t.rec && t.rec.halfExtents;
+    return he ? [he.x * 2, he.y * 2, he.z * 2] : _safeTargetBoxDims(t);
+  }
   if (t.kind === 'voronoi_wall') return [1.45, 1.45, 0.28];
-  if (t.kind === 'building') return [t.rec.spec.w, t.rec.spec.h, t.rec.spec.d];
+  if (t.kind === 'building') {
+    return (t.rec && t.rec.spec) ? [t.rec.spec.w, t.rec.spec.h, t.rec.spec.d] : _safeTargetBoxDims(t);
+  }
   if (t.kind === 'enemy') return t.rec && t.rec.kind === 'icegiant' ? [13, 41, 13] : [1.1, 1.7, 0.9];
   if (t.kind === 'lamp') return [0.6, 3.8, 0.6];
   if (t.kind === 'axe') return [0.9, 1.7, 0.4];
@@ -641,13 +729,15 @@ function targetDims(t) {
   if (t.kind === 'drone') { const s = DRONE.radius * 2.5; return [s, s, s]; }
   if (t.kind === 'sentry') return [2.8, 2.0, 2.8];
   if (t.kind === 'car') return [2.1, 1.7, 4.5];
-  if (t.kind === 'site') return t.rec.dims || [1, 1, 1];
-  if (t.kind === 'treepart') return t.rec.dims || [1, 1, 1];
+  if (t.kind === 'site') return (t.rec && t.rec.dims) || [1, 1, 1];
+  if (t.kind === 'treepart') return (t.rec && t.rec.dims) || [1, 1, 1];
+  if (t.kind === 'story_hat') return t.dims || [0.56, 0.30, 0.56];
   if (t.kind === 'microprop' || t.kind === 'microdyn' || t.kind === 'fragile_fixture' || t.kind === 'topple_prop' || t.kind === 'lamp_bulb') {
-    return t.rec.dims || [0.4, 0.4, 0.4];
+    return (t.rec && t.rec.dims) || [0.4, 0.4, 0.4];
   }
   if (t.kind === 'nature') {
     const rec = t.rec;
+    if (!rec) return _safeTargetBoxDims(t) || [1.2, 2.0, 1.2];
     // upright trees are grabbed by the trunk capsule — box hugs the trunk
     if (rec.kind === 'tree' && rec.state === 'standing') {
       return [rec.hitR * 2, rec.hitHH * 2, rec.hitR * 2];
@@ -659,9 +749,15 @@ function targetDims(t) {
     const hr = rec.hitR || 1;
     return rec.kind === 'rock' ? [hr * 2, hr * 1.5, hr * 2] : [hr * 2, hr * 1.4, hr * 2];
   }
-  const d = PROP_TYPES[t.rec.type].dims;
-  const s = t.rec.type === 'boulder' ? t.rec.scale : 1;
-  return [d[0] * s, d[1] * s, d[2] * s];
+  const ptype = t.rec && t.rec.type && typeof PROP_TYPES !== 'undefined' ? PROP_TYPES[t.rec.type] : null;
+  if (ptype && ptype.dims) {
+    const d = ptype.dims;
+    const s = t.rec.type === 'boulder' ? (t.rec.scale || 1) : 1;
+    return [d[0] * s, d[1] * s, d[2] * s];
+  }
+  if (t.dims && t.dims.length === 3) return t.dims;
+  if (t.rec && t.rec.dims && t.rec.dims.length === 3) return t.rec.dims;
+  return _safeTargetBoxDims(t);
 }
 
 // segment vs terrain (analytic march) + building AABBs
@@ -1279,6 +1375,15 @@ function seizeTarget(t, forceHeavyRoot) {
   // grabbing a pinned object releases the pin first — it comes to your hand
   const pi = tk.holds.findIndex(h => (t.body && h.body === t.body) || h.rec === t.rec);
   if (pi >= 0) { const ph = tk.holds[pi]; tk.holds.splice(pi, 1); unpinHold(ph); }
+  // Stuck brown hat on the east forest pine branch: live first-person TK grab + smooth pull glide
+  if (t.kind === 'story_hat' && t.rec) {
+    if (typeof eastForestHatSeize === 'function' && eastForestHatSeize()) {
+      tk.held = { kind: 'story_hat', rec: t.rec, body: null, mass: 1.5 };
+      tk.tetherSrc = null;
+      tk.lastUseT = nowSec();
+    }
+    return;
+  }
   // breakable site dressing (windows) shatters instead of being seized
   if (t.kind === 'site') {
     if (t.rec.breakable) {
@@ -1323,6 +1428,41 @@ function seizeTarget(t, forceHeavyRoot) {
     }
     if (!t.rec || !t.rec.propRec || !t.rec.propRec.body) { tk.lastUseT = nowSec(); return; }
     t.kind = 'prop'; t.rec = t.rec.propRec; t.body = t.rec.body; t.drone = null;
+  }
+  // 3-Tier Destruction: load-bearing support posts (gas canopy, strip overhang, gantry, porch, pergola)
+  if (t.kind === 'support_col' && typeof DESTRUCTION_TIERS !== 'undefined' && DESTRUCTION_TIERS) {
+    const dmg = (prog && prog.level >= 4) ? 65 : 34;
+    DESTRUCTION_TIERS.damageSupport(t.rec.st, t.rec.sup, dmg, t.point, _camDir);
+    tk.energy = Math.max(0, tk.energy - 8);
+    tk.lastUseT = nowSec();
+    if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('grab', 1.0);
+    if (typeof wantedWitnessTelekinesis === 'function') wantedWitnessTelekinesis('grab', t.point);
+    return;
+  }
+  // 3-Tier Destruction: breakable surfaces & explosive gas pumps
+  if (t.kind === 'destruct_surface' && typeof DESTRUCTION_TIERS !== 'undefined' && DESTRUCTION_TIERS) {
+    DESTRUCTION_TIERS.damageBreakableSurface(t.rec, 50, t.point, _camDir);
+    tk.energy = Math.max(0, tk.energy - 6);
+    tk.lastUseT = nowSec();
+    if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('grab', 0.9);
+    if (typeof wantedWitnessTelekinesis === 'function') wantedWitnessTelekinesis('grab', t.point);
+    return;
+  }
+  // 3-Tier Destruction: breakable trees (snap at Lv 7 / 180 kg+; hat tree protected until hat retrieved)
+  if (t.kind === 'breakable_tree' && typeof DESTRUCTION_TIERS !== 'undefined' && DESTRUCTION_TIERS) {
+    const res = DESTRUCTION_TIERS.tryBreakTree(t.rec, { pushDir: _camDir });
+    if (!res.broken) {
+      if (res.reason === 'too_heavy') {
+        _denyStructuralGate(t.point, 'trees snap at TK Lv.' + (res.reqLevel || 7) + ' (180 kg)');
+      }
+      tk.lastUseT = nowSec();
+      return;
+    }
+    tk.energy = Math.max(0, tk.energy - 14);
+    tk.lastUseT = nowSec();
+    if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('heavy_grab', 1.1);
+    if (typeof wantedWitnessTelekinesis === 'function') wantedWitnessTelekinesis('grab', t.point);
+    return;
   }
   // Heavy-Pull Whole-Building Root Grab: locked behind TK Lv 21+
   if (t.kind === 'struct_root') {
@@ -1734,7 +1874,15 @@ function releaseHeavyGroup(h, mode, boost) {
 
 function releaseHeld(boost) {
   const h = tk.held;
-  if (!h || !h.body) return;
+  if (!h) return;
+  if (h.kind === 'story_hat') {
+    if (typeof eastForestHatRelease === 'function') eastForestHatRelease();
+    tk.held = null;
+    beamLine.visible = false;
+    tk.lastUseT = nowSec();
+    return;
+  }
+  if (!h.body) return;
   if (h.kind === 'heavy_group') {
     releaseHeavyGroup(h, 'release', boost);
     return;
@@ -2523,7 +2671,7 @@ function tryShove() {
             t.rec.kbz = (t.rec.kbz || 0) + _camDir.z * power * kbs;
             t.rec.vy = (_camDir.y * power + 2.5) * kbs;
             t.rec.kbT = Math.max(t.rec.kbT || 0, 0.9);
-            damageEnemy(t.rec, TK.shoveDamage, t.point);
+            damageEnemy(t.rec, TK.shoveDamage, t.point, _camDir);
           }
         }
         if (t.kind === 'car' && t.rec) {
@@ -2661,9 +2809,10 @@ function updateGuided(dt) {
 // ---------- per-frame ----------
 function updateTK(dt, time) {
   // energy regen (nowSec() = performance.now()/1000 — same base as lastUseT)
-  if (!tk.held && nowSec() - tk.lastUseT > TK.regenDelay) {
+  const dbCharging = isDebrisBallCharging();
+  if (!tk.held && !dbCharging && nowSec() - tk.lastUseT > TK.regenDelay) {
     tk.energy = Math.min(tkEnergyMax(), tk.energy + tkRegen() * dt);
-  } else if (tk.held) {
+  } else if (tk.held && !dbCharging) {
     // channeling feeds you back a little — half regen while holding
     tk.energy = Math.min(tkEnergyMax(), tk.energy + tkRegen() * 0.5 * dt);
   }
@@ -2691,6 +2840,11 @@ function updateTK(dt, time) {
         if (mGone) members.splice(i, 1);
       }
       if (members.length === 0) { tk.held = null; beamLine.visible = false; }
+    } else if (h.kind === 'story_hat') {
+      if (!h.rec || h.rec.state === 'collected' || h.rec.state === 'perched') {
+        tk.held = null;
+        beamLine.visible = false;
+      }
     } else {
       const gone = (h.kind === 'prop' && h.rec.dead) ||
                    (h.kind === 'nature' && h.rec.dead) ||
@@ -2732,6 +2886,7 @@ function updateTK(dt, time) {
   updateTkHoming(dt); // projectile-only soft enemy homing (zero camera tug)
   updateGravelPouch(dt, time);
   updateDebrisShield(dt, time);
+  updateDebrisBall(dt, time);
   if (tk.held) updateHold(dt, time);
   else {
     if (!tk.tetherSrc) beamLine.visible = false;
@@ -3010,6 +3165,19 @@ function updateHolds(dt) {
 
 function updateHold(dt, time) {
   const h = tk.held;
+  if (h.kind === 'story_hat') {
+    if (h.rec && h.rec.pos) {
+      camera.getWorldPosition(_camPos);
+      camera.getWorldDirection(_camDir);
+      const handOrigin = _camPos.clone().addScaledVector(_camDir, 0.55);
+      handOrigin.y -= 0.18;
+      beamLine.visible = true;
+      setBeam(handOrigin.x, handOrigin.y, handOrigin.z, h.rec.pos.x, h.rec.pos.y, h.rec.pos.z, 0.025);
+      tkLight.position.copy(h.rec.pos);
+      tkLight.intensity = 0.65;
+    }
+    return;
+  }
   const b = h.body;
 
   // hold point: dead-center on the view ray — or the scripted path
@@ -3891,17 +4059,21 @@ function initGravelPouch() {
     });
   }
 
-  if (typeof scene !== 'undefined' && scene && !gravelState.mesh) {
+  if (typeof scene !== 'undefined' && scene && (!gravelState.mesh || gravelState.mesh.parent !== scene)) {
     const geo = new THREE.DodecahedronGeometry(0.048, 0);
     const mat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       roughness: 0.90,
       metalness: 0.05,
     });
+    gravelState.rimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
+      ? AbilityMaterials.applyRimGlow(mat, { color: 0x8be6ff, intensity: 0.0, power: 3.1 })
+      : null;
     const mesh = new THREE.InstancedMesh(geo, mat, totalInst);
     mesh.frustumCulled = false;
     mesh.castShadow = false;
     mesh.receiveShadow = false;
+    mesh.userData.isCoreEngine = true;
     const tints = [0x7e7971, 0x67645e, 0x8d8578, 0x595752, 0x999081, 0x706c64];
     _gvQuat.identity();
     for (let i = 0; i < totalInst; i++) {
@@ -3915,6 +4087,46 @@ function initGravelPouch() {
     scene.add(mesh);
     gravelState.mesh = mesh;
   }
+}
+
+function _ensureGravelMesh() {
+  if (typeof scene === 'undefined' || !scene) return;
+  if (gravelState.mesh && gravelState.mesh.parent === scene) return;
+  gravelState.mesh = null;
+  const cfg = (typeof TK_FEEL !== 'undefined' && TK_FEEL.gravel) ? TK_FEEL.gravel : {
+    poolActiveMax: 24, poolSwirlMax: 24,
+  };
+  const totalInst = Math.max(
+    (gravelState.active.length + gravelState.swirl.length),
+    (cfg.poolActiveMax || 24) + (cfg.poolSwirlMax || 24)
+  );
+  const geo = new THREE.DodecahedronGeometry(0.048, 0);
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.90,
+    metalness: 0.05,
+  });
+  gravelState.rimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
+    ? AbilityMaterials.applyRimGlow(mat, { color: 0x8be6ff, intensity: 0.0, power: 3.1 })
+    : null;
+  const mesh = new THREE.InstancedMesh(geo, mat, totalInst);
+  mesh.frustumCulled = false;
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.userData.isCoreEngine = true;
+  const tints = [0x7e7971, 0x67645e, 0x8d8578, 0x595752, 0x999081, 0x706c64];
+  _gvQuat.identity();
+  for (let i = 0; i < totalInst; i++) {
+    _gvMat.compose(_gvPos.set(0, -500, 0), _gvQuat, _gvZeroScale);
+    mesh.setMatrixAt(i, _gvMat);
+    _gvColor.setHex(tints[i % tints.length]);
+    mesh.setColorAt(i, _gvColor);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  scene.add(mesh);
+  gravelState.mesh = mesh;
+  gravelState.dirtyMesh = true;
 }
 
 function resetGravelPouch() {
@@ -4001,7 +4213,9 @@ function _hideGravelSwirlPool() {
 
 function _gravelSurfaceKind(x, z) {
   if (typeof isRoad === 'function' && isRoad(x, z)) return 'concrete';
-  if (typeof southRiverSurfaceY === 'function' && z >= 210 && z <= 458) {
+  const maxSouthZ = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG && Number.isFinite(SOUTH_RIVER_CFG.southApproachZ1))
+    ? SOUTH_RIVER_CFG.southApproachZ1 : 808;
+  if (typeof southRiverSurfaceY === 'function' && z >= 210 && z <= maxSouthZ) {
     const sy = southRiverSurfaceY(x, z);
     if (sy !== null && sy !== undefined) return 'concrete';
   }
@@ -4416,11 +4630,18 @@ function _gravelImpactEffect(slot, hx, hy, hz, hitKind) {
     stealthEmitNoise(hx, hy, hz, impactSpd * (slot.noiseMult || 1), (cfg.noiseMass || 0.25) * (slot.noiseMult || 1), { body: slot.stealthBody });
   }
   if (slot.emitNoise && typeof audioImpact === 'function') audioImpact(Math.min(10, impactSpd * 0.4));
+  if (typeof notifyHeavyImpactAt === 'function') {
+    notifyHeavyImpactAt({ x: hx, y: hy, z: hz }, slot.isSlug ? 32 : 20, slot.isSlug ? 3.0 : 0.8, impactSpd, {
+      radius: slot.isSlug ? 2.2 : 1.5,
+      damage: slot.isSlug ? 36 : 24,
+    });
+  }
 }
 
 function updateGravelPouch(dt, time) {
   if (!Number.isFinite(dt) || dt <= 0) dt = 1 / 60;
   else if (dt > 0.05) dt = 0.05;
+  _ensureGravelMesh();
   flushPendingGravelImpulses();
   _gravelHitBodiesThisTick.clear();
   syncGravelCapacity(false);
@@ -4540,8 +4761,17 @@ function updateGravelPouch(dt, time) {
       if (i < nOrbit) {
         anyVisible = true;
         _computeGravelOrbitPos(i, nOrbit, gravelState.orbitPhase, _gvPalm, _gvPos);
+        // Subtle visual-only TK vibration while pebbles are readied around palm
+        const vibT = (time || 0) * 14.5 + i * 2.17;
+        _gvPos.x += Math.sin(vibT) * 0.010;
+        _gvPos.y += Math.cos(vibT * 1.19 + 0.7) * 0.012;
+        _gvPos.z += Math.sin(vibT * 0.87 + 1.4) * 0.010;
         const spinA = gravelState.orbitPhase * 1.45 + i * 1.57;
-        _gvEuler.set(spinA * 0.9, spinA * 1.35, spinA * 0.65);
+        _gvEuler.set(
+          spinA * 0.9 + Math.sin(vibT * 0.95) * 0.055,
+          spinA * 1.35,
+          spinA * 0.65 + Math.cos(vibT * 1.12) * 0.055
+        );
         _gvQuat.setFromEuler(_gvEuler);
         const jitter = 0.94 + (i % 3) * 0.08;
         _gvScale.set(baseS * 1.15 * jitter, baseS * 0.72 * jitter, baseS * 0.90 * jitter);
@@ -5005,6 +5235,11 @@ function updateGravelPouch(dt, time) {
     gravelState.mesh.instanceMatrix.needsUpdate = true;
     if (!anyVisible && !gravelState.reloading) gravelState.dirtyMesh = false;
   }
+  // Smooth Fresnel rim glint while orbiting/reloading/flying, fading to 0 when idle
+  if (gravelState.rimHandle && typeof AbilityMaterials !== 'undefined' && AbilityMaterials.fadeRimTo) {
+    const rimTgt = (gravelState.reloading || _gravelOrbitVisible()) ? 0.44 : (anyVisible ? 0.28 : 0.0);
+    AbilityMaterials.fadeRimTo(gravelState.rimHandle, rimTgt, dt, anyVisible ? 10.0 : 6.0);
+  }
 }
 
 // ============================================================
@@ -5104,17 +5339,21 @@ function initDebrisShield() {
     });
   }
 
-  if (typeof scene !== 'undefined' && scene && !debrisShieldState.mesh) {
+  if (typeof scene !== 'undefined' && scene && (!debrisShieldState.mesh || debrisShieldState.mesh.parent !== scene)) {
     const geo = new THREE.IcosahedronGeometry(0.088, 0);
     const mat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       roughness: 0.86,
       metalness: 0.10,
     });
+    debrisShieldState.rimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
+      ? AbilityMaterials.applyRimGlow(mat, { color: 0x8be6ff, intensity: 0.0, power: 3.0 })
+      : null;
     const mesh = new THREE.InstancedMesh(geo, mat, count);
     mesh.frustumCulled = false;
     mesh.castShadow = false;
     mesh.receiveShadow = false;
+    mesh.userData.isCoreEngine = true;
     const tints = [0x7c7972, 0x66645f, 0x8d877d, 0x5c5e62, 0x979084, 0x6f7378];
     _shQuat.identity();
     for (let i = 0; i < count; i++) {
@@ -5128,6 +5367,40 @@ function initDebrisShield() {
     scene.add(mesh);
     debrisShieldState.mesh = mesh;
   }
+}
+
+function _ensureDebrisShieldMesh() {
+  if (typeof scene === 'undefined' || !scene) return;
+  if (debrisShieldState.mesh && debrisShieldState.mesh.parent === scene) return;
+  debrisShieldState.mesh = null;
+  const count = debrisShieldState.shards.length || (_shieldCfg().poolShards || 28);
+  const geo = new THREE.IcosahedronGeometry(0.088, 0);
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.86,
+    metalness: 0.10,
+  });
+  debrisShieldState.rimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
+    ? AbilityMaterials.applyRimGlow(mat, { color: 0x8be6ff, intensity: 0.0, power: 3.0 })
+    : null;
+  const mesh = new THREE.InstancedMesh(geo, mat, count);
+  mesh.frustumCulled = false;
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.userData.isCoreEngine = true;
+  const tints = [0x7c7972, 0x66645f, 0x8d877d, 0x5c5e62, 0x979084, 0x6f7378];
+  _shQuat.identity();
+  for (let i = 0; i < count; i++) {
+    _shMat.compose(_shPos.set(0, -500, 0), _shQuat, _gvZeroScale);
+    mesh.setMatrixAt(i, _shMat);
+    _shColor.setHex(tints[i % tints.length]);
+    mesh.setColorAt(i, _shColor);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  scene.add(mesh);
+  debrisShieldState.mesh = mesh;
+  debrisShieldState.dirtyMesh = true;
 }
 
 function _hideDebrisShieldPool() {
@@ -5205,6 +5478,7 @@ function resetDebrisShield() {
 }
 
 function updateDebrisShield(dt, time) {
+  _ensureDebrisShieldMesh();
   const cfg = _shieldCfg();
   const mode = _shieldModeCfg();
   const controlOk = (typeof playerControlActive !== 'function') || playerControlActive();
@@ -5287,8 +5561,19 @@ function updateDebrisShield(dt, time) {
         .addScaledVector(_gvUp, yOff)
         .addScaledVector(_camDir, zOff);
 
+      // Subtle visual-only radial bob + slight pitch/roll strain drift per orbiting chunk
+      const jt = (time || 0) * (7.2 + (i % 4) * 1.15) + i * 1.91;
+      const radBob = Math.sin(jt) * 0.018 * ease;
+      sh.pos.addScaledVector(_gvRight, Math.cos(ang) * radBob)
+        .addScaledVector(_gvUp, Math.sin(ang) * radBob + Math.sin(jt * 1.37 + 0.6) * 0.011 * ease)
+        .addScaledVector(_camDir, Math.cos(jt * 0.83 + 1.2) * 0.010 * ease);
+
       const spin = debrisShieldState.phase * sh.spinMul + i * 1.1;
-      _shEuler.set(spin * 0.7, spin * 1.1, ang);
+      _shEuler.set(
+        spin * 0.7 + Math.sin(jt * 0.92) * 0.075 * ease,
+        spin * 1.1,
+        ang + Math.cos(jt * 1.14 + 0.5) * 0.075 * ease
+      );
       _shQuat.setFromEuler(_shEuler);
       const sBase = ease * punch * (isDeflect ? 0.69 : 0.78);
       _shScale.set(sh.sx * sBase, sh.sy * sBase, sh.sz * sBase);
@@ -5336,6 +5621,17 @@ function updateDebrisShield(dt, time) {
       debrisShieldState.hudSyncT = 0;
       if (typeof uiRefreshHotbar === 'function') uiRefreshHotbar();
     }
+  }
+  // Keep shield Fresnel rim tight while active (gentle flare on blockFlash), fading to 0 on disperse/idle
+  if (debrisShieldState.rimHandle && typeof AbilityMaterials !== 'undefined' && AbilityMaterials.fadeRimTo) {
+    let shRimTgt = 0.0;
+    if (debrisShieldState.active) {
+      shRimTgt = 0.44 * debrisShieldState.openW + debrisShieldState.blockFlash * 0.24;
+    } else if (debrisShieldState.dispersing) {
+      const du = Math.min(1, debrisShieldState.disperseT / Math.max(0.05, debrisShieldState.disperseDur));
+      shRimTgt = 0.36 * Math.max(0, 1 - du);
+    }
+    AbilityMaterials.fadeRimTo(debrisShieldState.rimHandle, shRimTgt, dt, 10.0);
   }
 }
 
@@ -5444,5 +5740,1613 @@ window.setDebrisShieldEquipped = setDebrisShieldEquipped;
 window.resetDebrisShield = resetDebrisShield;
 window.debrisShieldInterceptShot = debrisShieldInterceptShot;
 window.debrisShieldInterceptProjectile = debrisShieldInterceptProjectile;
+
+// ============================================================
+// SLOT [3] ACCUMULATING DEBRIS BALL (Unlocks naturally at Lv 18)
+// Hold LMB to grow a rotating debris sphere aloft above a raised
+// index finger, pulling nearby loose props (and Lv 21+ structural
+// building chunks) inward. Release anytime to fire cleanly along
+// the reticle (zero camera/reticle aim-assist tug).
+//   Mod A (burst) : wider, looser spiky shell -> crowd-control nova
+//   Mod B (heavy) : tighter, denser core -> penetrates walls/supports
+//                   to topple 2-3 buildings at high charge/level
+// Leftover debris lifecycle:
+//   - Existing world props stay displaced permanently (never deleted)
+//   - Newly spawned rubble uses a capped 32-body Cannon ring buffer,
+//     lingers ~15 s, then fades/sinks and disposes body & geometry
+//   - Small visual chips/dust have 0 physics bodies & fade in 1-3 s
+// ============================================================
+const debrisBallState = {
+  equipped: false,
+  charging: false,
+  mod: 'burst',
+  chargeT: 0,
+  chargeFrac: 0,
+  energyFracCap: 1.0,
+  energyDepletedT: 0,
+  mass: 0,
+  maxMass: 4000,
+  diameter: 0.9,
+  maxDiameter: 4.0,
+  bonusMass: 0,
+  pullScanCd: 0,
+  structScanCd: 0,
+  spinAngle: 0,
+  attachedProps: [],    // real world props riding on the charging sphere
+  structPulledCount: 0, // count of Lv 21+ structural chunks pulled during current charge
+  flights: [],          // active launched balls (up to 2 pooled visuals)
+  rubbleRing: [],       // capped ring buffer (max 32) of newly spawned Cannon.js rubble fragments
+  lastToppledBuildings: 0,
+};
+
+let _dbChargeVis = null;
+const _dbFlightVisPool = [];
+let _dbChipMesh = null;
+let _dbChipRimHandle = null;
+const _dbChips = [];
+const _dbDummy = new THREE.Object3D();
+const _dbV0 = new THREE.Vector3();
+const _dbV1 = new THREE.Vector3();
+const _dbV2 = new THREE.Vector3();
+const _dbV3 = new THREE.Vector3();
+const _dbCamP = new THREE.Vector3();
+const _dbCamD = new THREE.Vector3();
+const _dbCamR = new THREE.Vector3();
+const _dbCamU = new THREE.Vector3();
+const _dbQuat = new THREE.Quaternion();
+const _dbColor = new THREE.Color();
+
+function _dbCfg() {
+  return (typeof TK_FEEL !== 'undefined' && TK_FEEL.debrisBall) ? TK_FEEL.debrisBall : {
+    unlockLevel: 18, minStartEnergyFrac: 0.04, seedMass: 45, massDensityK: 62.5,
+    diamLv18: 3.45, diamLv20: 4.0, diamLv50: 12.0, diamCeiling: 14.0,
+    chargeSecLv18: 11.5, chargeSecLv50: 18.0, chargeSecCap: 20.0,
+    energyOverloadGrace: 0.85, pullScanInterval: 0.18, structScanInterval: 0.85,
+    maxAttachedProps: 12, maxRubbleBodies: 32, rubbleLingerSec: 15.0, rubbleFadeSec: 2.2,
+    visualChipPool: 72, shellChunks: 44, launchSpeedBase: 24.0, launchSpeedMax: 42.0,
+    gravity: 7.4, maxFlightSec: 6.5,
+    burst: { radiusMult: 1.12, massMult: 1.0, shellSpread: 1.14, speedMult: 1.04, gravityMult: 1.02, penetrationsBase: 0, novaRadiusMult: 3.4, novaDmgMult: 1.22, novaShrapnelMin: 10, novaShrapnelMax: 18, toppleMomentumMin: 48000 },
+    heavy: { radiusMult: 0.88, massMult: 1.25, shellSpread: 0.90, speedMult: 0.96, gravityMult: 0.78, penetrationsBase: 2, novaRadiusMult: 2.1, novaDmgMult: 1.45, novaShrapnelMin: 6, novaShrapnelMax: 12, toppleMomentumMin: 34000 },
+  };
+}
+
+function _dbModSpec(mod) {
+  const cfg = _dbCfg();
+  return mod === 'heavy' ? (cfg.heavy || {}) : (cfg.burst || {});
+}
+
+function _dbHash(n) {
+  const s = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
+  return s - Math.floor(s);
+}
+
+function _buildDisplacedRockGeo(radius, detail, jitter, seed) {
+  const geo = detail > 0
+    ? new THREE.IcosahedronGeometry(radius, detail)
+    : new THREE.DodecahedronGeometry(radius, 0);
+  const pos = geo.attributes && geo.attributes.position;
+  if (pos) {
+    for (let i = 0; i < pos.count; i++) {
+      const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+      const len = Math.hypot(vx, vy, vz) || 1;
+      const nx = vx / len, ny = vy / len, nz = vz / len;
+      const h = _dbHash(Math.round(nx * 19) * 31 + Math.round(ny * 23) * 17 + Math.round(nz * 29) * 13 + seed);
+      const sc = 1 + (h - 0.5) * 2 * jitter;
+      pos.setXYZ(i, vx * sc, vy * sc, vz * sc);
+    }
+    pos.needsUpdate = true;
+    geo.computeVertexNormals();
+  }
+  return geo;
+}
+
+function _createDebrisBallVisual() {
+  const cfg = _dbCfg();
+  const count = cfg.shellChunks || 44;
+  const group = new THREE.Group();
+  group.visible = false;
+  group.frustumCulled = false;
+  group.userData.isCoreEngine = true;
+
+  const coreGeo = _buildDisplacedRockGeo(0.76, 2, 0.16, 7);
+  const coreMat = new THREE.MeshStandardMaterial({
+    color: 0x5c5852,
+    roughness: 0.92,
+    metalness: 0.08,
+    flatShading: true,
+    side: THREE.FrontSide,
+  });
+  const coreRimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
+    ? AbilityMaterials.applyRimGlow(coreMat, { color: 0x86e4ff, intensity: 0.34, power: 3.3 })
+    : null;
+  const coreMesh = new THREE.Mesh(coreGeo, coreMat);
+  coreMesh.frustumCulled = false;
+  group.add(coreMesh);
+
+  const chunkGeo = _buildDisplacedRockGeo(0.24, 0, 0.28, 19);
+  const chunkMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.88,
+    metalness: 0.12,
+    flatShading: true,
+    side: THREE.FrontSide,
+  });
+  const chunkRimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
+    ? AbilityMaterials.applyRimGlow(chunkMat, { color: 0x9cecff, intensity: 0.42, power: 3.1 })
+    : null;
+  const shellMesh = new THREE.InstancedMesh(chunkGeo, chunkMat, count);
+  shellMesh.frustumCulled = false;
+  shellMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+
+  const palette = [0x6e6a64, 0x55524e, 0x7b756c, 0x4b4a48, 0x867d70, 0x61574e, 0x52575c];
+  const slots = [];
+  for (let i = 0; i < count; i++) {
+    // Fibonacci sphere distribution for balanced rubble shell silhouette
+    const y = 1 - ((i + 0.5) / count) * 2;
+    const radAtY = Math.sqrt(Math.max(0, 1 - y * y));
+    const phi = i * 2.39996323;
+    const dx = Math.cos(phi) * radAtY;
+    const dz = Math.sin(phi) * radAtY;
+    const rOff = 0.72 + _dbHash(i * 11 + 3) * 0.34;
+    slots.push({
+      dx, dy: y, dz,
+      rOff,
+      sx: 0.75 + _dbHash(i * 7 + 1) * 0.95,
+      sy: 0.65 + _dbHash(i * 13 + 2) * 0.90,
+      sz: 0.75 + _dbHash(i * 17 + 5) * 0.95,
+      rx: _dbHash(i * 3 + 9) * Math.PI * 2,
+      ry: _dbHash(i * 5 + 11) * Math.PI * 2,
+      rz: _dbHash(i * 9 + 13) * Math.PI * 2,
+      spin: (i % 2 ? 1 : -1) * (0.4 + _dbHash(i * 19) * 1.1),
+      spike: 0.85 + _dbHash(i * 23 + 4) * 0.45,
+    });
+    _dbColor.setHex(palette[i % palette.length]);
+    shellMesh.setColorAt(i, _dbColor);
+  }
+  if (shellMesh.instanceColor) shellMesh.instanceColor.needsUpdate = true;
+  group.add(shellMesh);
+
+  // Subtle compression halo ring (reads cleanly against overcast sky / city walls)
+  const haloGeo = new THREE.RingGeometry(1.06, 1.14, 32);
+  const haloMat = new THREE.MeshBasicMaterial({
+    color: 0xe8b468,
+    transparent: true,
+    opacity: 0.22,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const haloMesh = new THREE.Mesh(haloGeo, haloMat);
+  haloMesh.frustumCulled = false;
+  group.add(haloMesh);
+
+  if (typeof scene !== 'undefined' && scene && scene.add) scene.add(group);
+  return { group, coreMesh, coreMat, coreRimHandle, shellMesh, chunkRimHandle, haloMesh, haloMat, slots, inUse: false };
+}
+
+function _syncDebrisBallVisual(vis, pos, diameter, mod, spinAngle, chargeFrac, time, isCharging) {
+  if (!vis) return;
+  const spec = _dbModSpec(mod);
+  const R = Math.max(0.28, diameter * 0.5);
+  const isHeavy = mod === 'heavy';
+  const cf = Math.max(0, Math.min(1, chargeFrac || 0));
+  const tSec = time || 0;
+  // Gentle visual-only TK strain shiver while charging; strictly zero jitter once released/launched
+  const jAmp = isCharging ? (0.010 + cf * 0.018) : 0;
+  const jx = jAmp ? Math.sin(tSec * 23.0) * jAmp : 0;
+  const jy = jAmp ? Math.cos(tSec * 29.0 + 0.8) * jAmp * 0.9 : 0;
+  const jz = jAmp ? Math.sin(tSec * 19.7 + 1.6) * jAmp : 0;
+  const rJit = isCharging ? (0.006 + cf * 0.014) : 0;
+
+  vis.group.visible = true;
+  vis.group.position.set(pos.x + jx, pos.y + jy, pos.z + jz);
+  vis.group.scale.setScalar(R);
+  vis.group.rotation.set(
+    spinAngle * (isHeavy ? 0.58 : 0.82) + (rJit ? Math.sin(tSec * 17.3) * rJit : 0),
+    spinAngle * (isHeavy ? 0.92 : 1.24),
+    spinAngle * 0.34 + (rJit ? Math.cos(tSec * 21.1 + 0.5) * rJit : 0)
+  );
+
+  // Subtle view-dependent Fresnel rim scaling with charge strain (slightly softer in flight)
+  const rimBase = isCharging ? (0.30 + cf * 0.24) : (0.18 + cf * 0.14);
+  if (vis.coreRimHandle) {
+    vis.coreRimHandle.setColor(isHeavy ? 0x76d6ff : 0x8be6ff);
+    vis.coreRimHandle.setIntensity(rimBase * 0.78);
+  }
+  if (vis.chunkRimHandle) {
+    vis.chunkRimHandle.setColor(isHeavy ? 0x8ce2ff : 0xa0ecff);
+    vis.chunkRimHandle.setIntensity(rimBase);
+  }
+
+  // Core tone differentiates Dense Heavy Core vs Looser Spiky Burst Shell
+  vis.coreMat.color.setHex(isHeavy ? 0x454a52 : 0x625a50);
+  const spread = spec.shellSpread || 1.0;
+  const breathe = 1.0 + Math.sin(tSec * (5.5 + cf * 5.0)) * (isHeavy ? 0.014 : 0.030);
+
+  for (let i = 0; i < vis.slots.length; i++) {
+    const sl = vis.slots[i];
+    const strainWob = isCharging ? Math.sin(tSec * 16.0 + i * 1.73) * (0.010 + cf * 0.016) : 0;
+    const radial = sl.rOff * spread * breathe + strainWob;
+    const spikeStretch = isHeavy ? 0.88 : (sl.spike * (0.95 + cf * 0.32));
+    _dbDummy.position.set(sl.dx * radial, sl.dy * radial, sl.dz * radial);
+    _dbDummy.rotation.set(
+      sl.rx + spinAngle * 0.15 * sl.spin + (isCharging ? strainWob * 1.8 : 0),
+      sl.ry + spinAngle * 0.20 * sl.spin,
+      sl.rz
+    );
+    _dbDummy.scale.set(
+      sl.sx * (isHeavy ? 0.96 : 0.84),
+      sl.sy * (isHeavy ? 0.92 : 0.84),
+      sl.sz * spikeStretch
+    );
+    _dbDummy.updateMatrix();
+    vis.shellMesh.setMatrixAt(i, _dbDummy.matrix);
+  }
+  vis.shellMesh.instanceMatrix.needsUpdate = true;
+
+  // Billboard halo ring subtly toward camera
+  vis.haloMat.color.setHex(isHeavy ? 0x76dcff : 0xf2b968);
+  vis.haloMat.opacity = 0.14 + cf * 0.22;
+  if (typeof camera !== 'undefined' && camera) {
+    vis.haloMesh.lookAt(camera.position);
+  }
+}
+
+function _initDebrisChipPool() {
+  if (typeof scene === 'undefined' || !scene) return;
+  if (_dbChipMesh && _dbChipMesh.parent === scene) return;
+  _dbChipMesh = null;
+  const cfg = _dbCfg();
+  const count = cfg.visualChipPool || 72;
+  const geo = new THREE.TetrahedronGeometry(0.12, 0);
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.92,
+    metalness: 0.06,
+    flatShading: true,
+    side: THREE.FrontSide,
+  });
+  _dbChipRimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
+    ? AbilityMaterials.applyRimGlow(mat, { color: 0x9cecff, intensity: 0.34, power: 3.2 })
+    : null;
+  _dbChipMesh = new THREE.InstancedMesh(geo, mat, count);
+  _dbChipMesh.frustumCulled = false;
+  _dbChipMesh.userData.isCoreEngine = true;
+  _dbChipMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  const colors = [0x827c72, 0x68635d, 0x978e80, 0x524f4b, 0x706c66];
+  _dbChips.length = 0;
+  for (let i = 0; i < count; i++) {
+    _dbDummy.position.set(0, -999, 0);
+    _dbDummy.scale.setScalar(0);
+    _dbDummy.updateMatrix();
+    _dbChipMesh.setMatrixAt(i, _dbDummy.matrix);
+    _dbColor.setHex(colors[i % colors.length]);
+    _dbChipMesh.setColorAt(i, _dbColor);
+    _dbChips.push({
+      active: false,
+      mode: 'burst', // 'intake' | 'burst'
+      px: 0, py: -999, pz: 0,
+      vx: 0, vy: 0, vz: 0,
+      rx: 0, ry: 0, rz: 0,
+      vrx: 0, vry: 0, vrz: 0,
+      scale: 1,
+      age: 0,
+      life: 1.8,
+      orbitAng: i * 0.9,
+    });
+  }
+  _dbChipMesh.instanceMatrix.needsUpdate = true;
+  if (_dbChipMesh.instanceColor) _dbChipMesh.instanceColor.needsUpdate = true;
+  scene.add(_dbChipMesh);
+}
+
+function _spawnVisualChip(mode, x, y, z, vx, vy, vz, scale, lifeSec) {
+  if (!_dbChips.length) return;
+  let slot = null;
+  let oldest = null, oldestAge = -1;
+  for (let i = 0; i < _dbChips.length; i++) {
+    const c = _dbChips[i];
+    if (!c.active) { slot = c; break; }
+    if (c.age > oldestAge) { oldestAge = c.age; oldest = c; }
+  }
+  const c = slot || oldest;
+  if (!c) return;
+  c.active = true;
+  c.mode = mode;
+  c.px = x; c.py = y; c.pz = z;
+  c.vx = vx; c.vy = vy; c.vz = vz;
+  c.rx = Math.random() * 6.28;
+  c.ry = Math.random() * 6.28;
+  c.rz = Math.random() * 6.28;
+  c.vrx = (Math.random() - 0.5) * 12;
+  c.vry = (Math.random() - 0.5) * 12;
+  c.vrz = (Math.random() - 0.5) * 12;
+  c.scale = scale || 1.0;
+  c.age = 0;
+  // Visual chips have 0 physics bodies and fade out in 1.0-3.0 s
+  c.life = Math.max(1.0, Math.min(3.0, lifeSec || (1.1 + Math.random() * 1.8)));
+  c.orbitAng = Math.random() * 6.28;
+}
+
+function _spawnVisualChipBurst(ox, oy, oz, count, speedMin, speedMax, scaleMult) {
+  const n = Math.max(1, Math.min(36, count || 14));
+  for (let i = 0; i < n; i++) {
+    const theta = Math.random() * Math.PI * 2;
+    const up = -0.15 + Math.random() * 1.05;
+    const sp = speedMin + Math.random() * Math.max(1, speedMax - speedMin);
+    const len = Math.hypot(Math.cos(theta), up, Math.sin(theta)) || 1;
+    _spawnVisualChip(
+      'burst',
+      ox + (Math.random() - 0.5) * 0.9,
+      oy + (Math.random() - 0.5) * 0.7,
+      oz + (Math.random() - 0.5) * 0.9,
+      (Math.cos(theta) / len) * sp,
+      (up / len) * sp + 2.2,
+      (Math.sin(theta) / len) * sp,
+      (0.75 + Math.random() * 1.15) * (scaleMult || 1.0),
+      1.1 + Math.random() * 1.8
+    );
+  }
+}
+
+function _updateDebrisChips(dt, centerPos, charging) {
+  if (!_dbChipMesh || !_dbChips.length) return;
+  let dirty = false;
+  for (let i = 0; i < _dbChips.length; i++) {
+    const c = _dbChips[i];
+    if (!c.active) continue;
+    dirty = true;
+    c.age += dt;
+    if (c.age >= c.life) {
+      c.active = false;
+      _dbDummy.position.set(0, -999, 0);
+      _dbDummy.scale.setScalar(0);
+      _dbDummy.updateMatrix();
+      _dbChipMesh.setMatrixAt(i, _dbDummy.matrix);
+      continue;
+    }
+    const u = c.age / c.life;
+    if (c.mode === 'intake' && charging && centerPos) {
+      // Spiral smoothly inward toward the accumulating ball
+      const dx = centerPos.x - c.px;
+      const dy = centerPos.y - c.py;
+      const dz = centerPos.z - c.pz;
+      const dist = Math.hypot(dx, dy, dz) || 0.01;
+      const pullSpd = 12.0 + u * 22.0;
+      const tx = -dz / dist, tz = dx / dist;
+      const swirl = Math.min(6.0, dist * 1.4);
+      c.px += ((dx / dist) * pullSpd + tx * swirl) * dt;
+      c.py += ((dy / dist) * pullSpd) * dt;
+      c.pz += ((dz / dist) * pullSpd + tz * swirl) * dt;
+      if (dist < Math.max(0.45, debrisBallState.diameter * 0.42)) {
+        c.active = false;
+        _dbDummy.position.set(0, -999, 0);
+        _dbDummy.scale.setScalar(0);
+        _dbDummy.updateMatrix();
+        _dbChipMesh.setMatrixAt(i, _dbDummy.matrix);
+        continue;
+      }
+    } else {
+      c.vy -= 14.5 * dt;
+      c.px += c.vx * dt;
+      c.py += c.vy * dt;
+      c.pz += c.vz * dt;
+      const gy = typeof heightAt === 'function' ? heightAt(c.px, c.pz) : 0;
+      if (c.py < gy + 0.06) {
+        c.py = gy + 0.06;
+        c.vy = Math.abs(c.vy) * 0.25;
+        c.vx *= 0.65;
+        c.vz *= 0.65;
+      }
+    }
+    c.rx += c.vrx * dt;
+    c.ry += c.vry * dt;
+    c.rz += c.vrz * dt;
+    const fade = u < 0.65 ? 1.0 : Math.max(0, 1 - (u - 0.65) / 0.35);
+    _dbDummy.position.set(c.px, c.py, c.pz);
+    _dbDummy.rotation.set(c.rx, c.ry, c.rz);
+    _dbDummy.scale.setScalar(c.scale * fade);
+    _dbDummy.updateMatrix();
+    _dbChipMesh.setMatrixAt(i, _dbDummy.matrix);
+  }
+  if (dirty) _dbChipMesh.instanceMatrix.needsUpdate = true;
+}
+
+// ---------- Capped 32-body Ring Buffer for Newly Spawned Rubble/Shrapnel ----------
+function _disposeRubbleEntry(entry) {
+  if (!entry || entry.disposed) return;
+  entry.disposed = true;
+  if (entry.body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD && PHYS_WORLD.removeBody) {
+    try { PHYS_WORLD.removeBody(entry.body); } catch (_) {}
+  }
+  if (entry.mesh) {
+    if (typeof scene !== 'undefined' && scene && scene.remove) scene.remove(entry.mesh);
+    if (entry.mesh.geometry && entry.mesh.geometry.dispose) entry.mesh.geometry.dispose();
+    if (entry.mesh.material && entry.mesh.material.dispose) entry.mesh.material.dispose();
+  }
+  entry.body = null;
+  entry.mesh = null;
+}
+
+function _spawnDebrisRubbleFragment(x, y, z, vx, vy, vz, size, colorHex) {
+  const cfg = _dbCfg();
+  const maxCap = cfg.maxRubbleBodies || 32;
+  // Ring-buffer eviction: strictly cap active newly-spawned Cannon bodies at maxCap (32)
+  while (debrisBallState.rubbleRing.length >= maxCap) {
+    const oldest = debrisBallState.rubbleRing.shift();
+    _disposeRubbleEntry(oldest);
+  }
+  const sz = Math.max(0.18, Math.min(1.15, size || 0.42));
+  const sx = sz * (0.85 + Math.random() * 0.50);
+  const sy = sz * (0.55 + Math.random() * 0.55);
+  const szZ = sz * (0.85 + Math.random() * 0.50);
+
+  let mesh = null;
+  if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
+    const geo = _buildDisplacedRockGeo(0.5, 0, 0.24, Math.floor(Math.random() * 997));
+    geo.scale(sx, sy, szZ);
+    const mat = new THREE.MeshStandardMaterial({
+      color: colorHex || 0x6b665f,
+      roughness: 0.90,
+      metalness: 0.08,
+      flatShading: true,
+      transparent: false,
+      opacity: 1.0,
+      side: THREE.FrontSide,
+    });
+    const rimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
+      ? AbilityMaterials.applyRimGlow(mat, { color: 0x8be6ff, intensity: 0.36, power: 3.2 })
+      : null;
+    mesh = new THREE.Mesh(geo, mat);
+    if (rimHandle) mesh.userData._tkRimHandle = rimHandle;
+    mesh.position.set(x, y, z);
+    scene.add(mesh);
+  }
+
+  let body = null;
+  if (typeof CANNON !== 'undefined' && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+    const mass = Math.max(4, Math.min(160, sx * sy * szZ * 180));
+    body = new CANNON.Body({
+      mass,
+      shape: new CANNON.Box(new CANNON.Vec3(sx * 0.46, sy * 0.46, szZ * 0.46)),
+      linearDamping: 0.14,
+      angularDamping: 0.26,
+    });
+    body.position.set(x, y, z);
+    const clampV = (v) => (Number.isFinite(v) ? Math.max(-42, Math.min(42, v)) : 0);
+    body.velocity.set(clampV(vx), clampV(vy), clampV(vz));
+    body.angularVelocity.set(
+      (Math.random() - 0.5) * 9,
+      (Math.random() - 0.5) * 9,
+      (Math.random() - 0.5) * 9
+    );
+    body.allowSleep = true;
+    body.sleepSpeedLimit = 0.25;
+    body.sleepTimeLimit = 1.2;
+    PHYS_WORLD.addBody(body);
+  }
+
+  const entry = {
+    body,
+    mesh,
+    rimHandle: (mesh && mesh.userData && mesh.userData._tkRimHandle) ? mesh.userData._tkRimHandle : null,
+    age: 0,
+    lingerSec: cfg.rubbleLingerSec || 15.0,
+    fadeSec: cfg.rubbleFadeSec || 2.2,
+    fading: false,
+    disposed: false,
+  };
+  debrisBallState.rubbleRing.push(entry);
+  return entry;
+}
+
+function _updateDebrisRubbleRing(dt) {
+  const ring = debrisBallState.rubbleRing;
+  for (let i = ring.length - 1; i >= 0; i--) {
+    const r = ring[i];
+    if (!r || r.disposed) { ring.splice(i, 1); continue; }
+    r.age += dt;
+    if (r.age >= r.lingerSec + r.fadeSec) {
+      _disposeRubbleEntry(r);
+      ring.splice(i, 1);
+      continue;
+    }
+    if (r.age >= r.lingerSec) {
+      const f = Math.max(0, Math.min(1, (r.age - r.lingerSec) / Math.max(0.1, r.fadeSec)));
+      if (!r.fading) {
+        r.fading = true;
+        if (r.body) {
+          r.body.type = CANNON.Body.KINEMATIC;
+          r.body.collisionFilterMask = 0;
+          r.body.velocity.set(0, 0, 0);
+          r.body.angularVelocity.set(0, 0, 0);
+        }
+        if (r.mesh && r.mesh.material) {
+          r.mesh.material.transparent = true;
+          r.mesh.material.depthWrite = false;
+        }
+      }
+      if (r.mesh) {
+        r.mesh.position.y -= dt * 0.42;
+        if (r.mesh.material) r.mesh.material.opacity = Math.max(0, 1 - f);
+      }
+    } else if (r.body && r.mesh) {
+      r.mesh.position.set(r.body.position.x, r.body.position.y, r.body.position.z);
+      r.mesh.quaternion.set(r.body.quaternion.x, r.body.quaternion.y, r.body.quaternion.z, r.body.quaternion.w);
+      // Fade fresh detonation rim cleanly to 0 as rubble settles (unless held by Mass Pin)
+      if (r.rimHandle && !r.massPinned && typeof AbilityMaterials !== 'undefined' && AbilityMaterials.fadeRimTo) {
+        const tgt = r.age < 1.2 ? 0.36 * (1 - r.age / 1.2) : 0.0;
+        AbilityMaterials.fadeRimTo(r.rimHandle, tgt, dt, 6.0);
+      }
+    }
+  }
+}
+
+// ---------- Init / State Queries / Reset ----------
+function initDebrisBall() {
+  if (typeof scene !== 'undefined' && scene) {
+    if (!_dbChargeVis || !_dbChargeVis.group || _dbChargeVis.group.parent !== scene) {
+      _dbChargeVis = _createDebrisBallVisual();
+    }
+    if (_dbFlightVisPool.length === 0) {
+      _dbFlightVisPool.push(_createDebrisBallVisual());
+      _dbFlightVisPool.push(_createDebrisBallVisual());
+    } else {
+      for (let i = 0; i < _dbFlightVisPool.length; i++) {
+        if (!_dbFlightVisPool[i] || !_dbFlightVisPool[i].group || _dbFlightVisPool[i].group.parent !== scene) {
+          _dbFlightVisPool[i] = _createDebrisBallVisual();
+        }
+      }
+    }
+  }
+  _initDebrisChipPool();
+}
+
+function isDebrisBallCharging() {
+  return !!debrisBallState.charging;
+}
+
+function getDebrisBallState() {
+  return {
+    equipped: !!debrisBallState.equipped,
+    charging: !!debrisBallState.charging,
+    mod: debrisBallState.mod || (typeof tkActiveMod === 'function' ? tkActiveMod('debrisBall') : 'burst'),
+    chargeT: debrisBallState.chargeT,
+    chargeFrac: debrisBallState.chargeFrac,
+    diameter: debrisBallState.diameter,
+    maxDiameter: debrisBallState.maxDiameter,
+    mass: debrisBallState.mass,
+    maxMass: debrisBallState.maxMass,
+    attachedCount: debrisBallState.attachedProps.length,
+    structPulledCount: debrisBallState.structPulledCount,
+    activeFlights: debrisBallState.flights.length,
+    activeRubbleBodies: debrisBallState.rubbleRing.length,
+  };
+}
+
+function _releaseAttachedProps(attachedList, centerPos, baseVel, scatterSpeed) {
+  if (!attachedList || !attachedList.length) return;
+  for (let i = 0; i < attachedList.length; i++) {
+    const a = attachedList[i];
+    if (!a || !a.body) continue;
+    if (a.rec && a.rec.dead) continue;
+    const b = a.body;
+    b.type = CANNON.Body.DYNAMIC;
+    b.collisionFilterMask = (a.savedMask !== undefined && a.savedMask !== 0) ? a.savedMask : -1;
+    b.allowSleep = true;
+    if (b.wakeUp) b.wakeUp();
+    // Scatter outward from impact/cancel center — existing world props stay displaced forever!
+    const dx = b.position.x - centerPos.x;
+    const dy = b.position.y - centerPos.y;
+    const dz = b.position.z - centerPos.z;
+    const dl = Math.hypot(dx, dy, dz) || 1;
+    const sp = scatterSpeed || 9.0;
+    const bvx = (baseVel ? baseVel.x * 0.45 : 0) + (dx / dl) * sp + (Math.random() - 0.5) * 3.5;
+    const bvy = Math.max(2.2, (baseVel ? baseVel.y * 0.35 : 0) + (dy / dl) * sp * 0.6 + 3.0);
+    const bvz = (baseVel ? baseVel.z * 0.45 : 0) + (dz / dl) * sp + (Math.random() - 0.5) * 3.5;
+    const cl = (v) => (Number.isFinite(v) ? Math.max(-44, Math.min(44, v)) : 0);
+    b.velocity.set(cl(bvx), cl(bvy), cl(bvz));
+    b.angularVelocity.set(
+      (Math.random() - 0.5) * 8,
+      (Math.random() - 0.5) * 8,
+      (Math.random() - 0.5) * 8
+    );
+    if (a.rec && typeof writeInstanceMatrix === 'function' && a.kind === 'prop') {
+      writeInstanceMatrix(a.rec);
+    }
+  }
+  attachedList.length = 0;
+}
+
+function _computeBallHoverPos(diameter, out) {
+  const dst = out || new THREE.Vector3();
+  if (typeof camera !== 'undefined' && camera) {
+    camera.getWorldPosition(_dbCamP);
+    camera.getWorldDirection(_dbCamD);
+    _dbCamR.set(1, 0, 0).applyQuaternion(camera.quaternion);
+    _dbCamU.set(0, 1, 0).applyQuaternion(camera.quaternion);
+  } else {
+    _dbCamP.set(0, 1.7, 0);
+    _dbCamD.set(0, 0, -1);
+    _dbCamR.set(1, 0, 0);
+    _dbCamU.set(0, 1, 0);
+  }
+  const R = Math.max(0.35, diameter * 0.5);
+  // Floats clearly above & ahead of the raised right index finger without blocking center reticle
+  const fwd = 2.05 + R * 1.85;
+  const up = 0.58 + R * 1.15;
+  const right = Math.max(0.06, 0.34 - Math.min(0.28, R * 0.04));
+  dst.copy(_dbCamP)
+    .addScaledVector(_dbCamD, fwd)
+    .addScaledVector(_dbCamU, up)
+    .addScaledVector(_dbCamR, right);
+  const gy = typeof heightAt === 'function' ? heightAt(dst.x, dst.z) : 0;
+  if (dst.y < gy + R + 0.35) dst.y = gy + R + 0.35;
+  return dst;
+}
+
+function setDebrisBallEquipped(on) {
+  const want = !!on;
+  if (!want && debrisBallState.charging) {
+    // Switching off slot while charging gracefully releases the ball at current size
+    releaseDebrisBall();
+  }
+  debrisBallState.equipped = want;
+}
+
+function resetDebrisBall() {
+  if (debrisBallState.charging) {
+    _computeBallHoverPos(debrisBallState.diameter || 1, _dbV0);
+    _releaseAttachedProps(debrisBallState.attachedProps, _dbV0, null, 4.0);
+  }
+  debrisBallState.equipped = false;
+  debrisBallState.charging = false;
+  debrisBallState.chargeT = 0;
+  debrisBallState.chargeFrac = 0;
+  debrisBallState.energyDepletedT = 0;
+  debrisBallState.mass = 0;
+  debrisBallState.bonusMass = 0;
+  debrisBallState.diameter = 0.9;
+  debrisBallState.structPulledCount = 0;
+  if (_dbChargeVis) _dbChargeVis.group.visible = false;
+  for (let i = 0; i < debrisBallState.flights.length; i++) {
+    const fl = debrisBallState.flights[i];
+    _releaseAttachedProps(fl.attachedProps, fl.pos, null, 4.0);
+    if (fl.vis) { fl.vis.group.visible = false; fl.vis.inUse = false; }
+  }
+  debrisBallState.flights.length = 0;
+  while (debrisBallState.rubbleRing.length > 0) {
+    _disposeRubbleEntry(debrisBallState.rubbleRing.pop());
+  }
+  for (let i = 0; i < _dbChips.length; i++) {
+    _dbChips[i].active = false;
+    if (_dbChipMesh) {
+      _dbDummy.position.set(0, -999, 0);
+      _dbDummy.scale.setScalar(0);
+      _dbDummy.updateMatrix();
+      _dbChipMesh.setMatrixAt(i, _dbDummy.matrix);
+    }
+  }
+  if (_dbChipMesh) _dbChipMesh.instanceMatrix.needsUpdate = true;
+}
+
+// ---------- Start / Pull Props / Pull Lv 21+ Structural Chunks ----------
+function startDebrisBallCharge() {
+  const unlocked = typeof skillUnlocked === 'function'
+    ? skillUnlocked('debrisBall')
+    : (typeof prog !== 'undefined' && prog.level >= 18);
+  if (!unlocked) {
+    if (typeof denySkill === 'function') denySkill('debrisBall');
+    else if (typeof audioDenied === 'function') audioDenied();
+    return false;
+  }
+  if (debrisBallState.charging) return true;
+  const cfg = _dbCfg();
+  const maxE = typeof tkEnergyMax === 'function' ? tkEnergyMax() : 100;
+  if (tk.energy < maxE * (cfg.minStartEnergyFrac || 0.04)) {
+    if (typeof audioDenied === 'function') audioDenied();
+    if (typeof uiToast === 'function') uiToast('LOW TK ENERGY', 'recover energy to form debris ball');
+    return false;
+  }
+
+  initDebrisBall();
+  const mod = typeof tkActiveMod === 'function' ? tkActiveMod('debrisBall') : 'burst';
+  const lv = typeof prog !== 'undefined' ? prog.level : 18;
+  debrisBallState.equipped = true;
+  debrisBallState.charging = true;
+  debrisBallState.mod = mod;
+  debrisBallState.chargeT = 0;
+  debrisBallState.chargeFrac = 0;
+  debrisBallState.energyDepletedT = 0;
+  debrisBallState.bonusMass = 0;
+  debrisBallState.pullScanCd = 0.06;
+  debrisBallState.structScanCd = 0.45;
+  debrisBallState.structPulledCount = 0;
+  debrisBallState.maxDiameter = typeof tkDebrisBallMaxDiameter === 'function'
+    ? tkDebrisBallMaxDiameter(lv, mod) : 4.0;
+  debrisBallState.maxMass = typeof tkDebrisBallMaxMass === 'function'
+    ? tkDebrisBallMaxMass(lv, mod) : 4000;
+  debrisBallState.mass = cfg.seedMass || 45;
+  debrisBallState.diameter = 0.85 * (_dbModSpec(mod).radiusMult || 1.0);
+  debrisBallState.attachedProps.length = 0;
+  tk.lastUseT = nowSec();
+  if (typeof audioGrab === 'function') audioGrab(220);
+  if (typeof uiRefreshHotbar === 'function') uiRefreshHotbar();
+  return true;
+}
+
+function _isBodyAlreadyAttached(body) {
+  for (let i = 0; i < debrisBallState.attachedProps.length; i++) {
+    if (debrisBallState.attachedProps[i].body === body) return true;
+  }
+  for (let i = 0; i < debrisBallState.flights.length; i++) {
+    const fl = debrisBallState.flights[i];
+    for (let j = 0; j < fl.attachedProps.length; j++) {
+      if (fl.attachedProps[j].body === body) return true;
+    }
+  }
+  return false;
+}
+
+function _attachWorldPropToBall(kind, rec, body, massVal, centerPos) {
+  const cfg = _dbCfg();
+  if (!body || debrisBallState.attachedProps.length >= (cfg.maxAttachedProps || 12)) return false;
+  if (_isBodyAlreadyAttached(body)) return false;
+  const savedMask = body.collisionFilterMask;
+  body.type = CANNON.Body.KINEMATIC;
+  body.collisionFilterMask = 0;
+  body.allowSleep = false;
+  body.velocity.set(0, 0, 0);
+  body.angularVelocity.set(0, 0, 0);
+  // Random unit direction on sphere shell so props visibly stud the rotating surface
+  const theta = Math.random() * Math.PI * 2;
+  const z = Math.random() * 2 - 1;
+  const rXY = Math.sqrt(Math.max(0, 1 - z * z));
+  debrisBallState.attachedProps.push({
+    kind,
+    rec,
+    body,
+    savedMask,
+    mass: Math.max(2, massVal || 12),
+    ox: Math.cos(theta) * rXY,
+    oy: z,
+    oz: Math.sin(theta) * rXY,
+    pullFrac: 0,
+    startX: body.position.x,
+    startY: body.position.y,
+    startZ: body.position.z,
+  });
+  // Absorbing real props adds tangible mass bonus (always clamped by maxMass)
+  debrisBallState.bonusMass += Math.min(1800, Math.max(18, (massVal || 12) * 1.4));
+  return true;
+}
+
+function _scanAndPullNearbyDebris(centerPos) {
+  const cfg = _dbCfg();
+  const R = Math.max(0.5, debrisBallState.diameter * 0.5);
+  const scanRad = Math.min(34, 10 + R * 3.8);
+  const maxAttach = cfg.maxAttachedProps || 12;
+
+  // 1) Wake nearby lazy topple clusters so crates/barrels peel inward
+  if (typeof toppleClusters !== 'undefined' && Array.isArray(toppleClusters)) {
+    for (let i = 0; i < toppleClusters.length; i++) {
+      const cl = toppleClusters[i];
+      if (!cl || cl.active) continue;
+      const d = Math.hypot(cl.x - centerPos.x, cl.z - centerPos.z);
+      if (d <= scanRad * 0.85 && typeof activateToppleCluster === 'function') {
+        activateToppleCluster(cl);
+        break; // max 1 cluster per tick for smooth framerate
+      }
+    }
+  }
+
+  // 2) Pull nearby loose props (propBodies) inward; attach closest ones to rotating shell
+  if (typeof propBodies !== 'undefined' && Array.isArray(propBodies)) {
+    let pulled = 0;
+    for (let i = 0; i < propBodies.length && pulled < 6; i++) {
+      const rec = propBodies[i];
+      if (!rec || rec.dead || !rec.body) continue;
+      if (tk.held && tk.held.rec === rec) continue;
+      if (typeof invIsHeldProp === 'function' && invIsHeldProp(rec)) continue;
+      if (_isBodyAlreadyAttached(rec.body)) continue;
+      const bp = rec.body.position;
+      const dx = centerPos.x - bp.x;
+      const dy = centerPos.y - bp.y;
+      const dz = centerPos.z - bp.z;
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist > scanRad || dist < 0.1) continue;
+      const pm = rec.mass || rec.body.mass || 8;
+      if (pm > Math.max(450, debrisBallState.maxMass * 0.25)) continue;
+
+      if (debrisBallState.attachedProps.length < maxAttach && dist < R * 3.2 + 5.5) {
+        _attachWorldPropToBall('prop', rec, rec.body, pm, centerPos);
+        pulled++;
+      } else {
+        // Gently yank loose props toward the growing vortex
+        rec.body.wakeUp && rec.body.wakeUp();
+        const f = Math.min(18, 6.5 + debrisBallState.chargeFrac * 12) / dist;
+        rec.body.velocity.x += dx * f * 0.35;
+        rec.body.velocity.y += (dy * f + 2.6) * 0.35;
+        rec.body.velocity.z += dz * f * 0.35;
+        pulled++;
+      }
+    }
+  }
+
+  // 3) At massive high-level charge (>= 6,000 kg), pull nearby cars into the debris mass!
+  if (debrisBallState.mass >= 6000 && debrisBallState.attachedProps.length < maxAttach &&
+      typeof cars !== 'undefined' && Array.isArray(cars)) {
+    for (let i = 0; i < cars.length; i++) {
+      const c = cars[i];
+      if (!c || c.dead || !c.body || _isBodyAlreadyAttached(c.body)) continue;
+      const bp = c.body.position;
+      const dist = Math.hypot(centerPos.x - bp.x, centerPos.y - bp.y, centerPos.z - bp.z);
+      if (dist < Math.min(24, R * 2.8 + 6)) {
+        _attachWorldPropToBall('car', c, c.body, c.mass || 1350, centerPos);
+        break;
+      }
+    }
+  }
+}
+
+function _scanAndPullStructuralChunks(centerPos) {
+  // Strictly enforce Lv 21 structural building-chunk gate!
+  const structOk = typeof tkStructuralUnlocked === 'function'
+    ? tkStructuralUnlocked()
+    : (typeof prog !== 'undefined' && prog.level >= 21);
+  if (!structOk) return false;
+
+  const R = Math.max(0.6, debrisBallState.diameter * 0.5);
+  const reach = Math.min(36, 12 + R * 3.2);
+
+  // 1) Modular city buildings (STRUCTURAL_ASSEMBLIES)
+  const hasStructAsms = typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES &&
+    STRUCTURAL_ASSEMBLIES.getAssemblies && STRUCTURAL_ASSEMBLIES.getAssemblies().length > 0;
+  if (hasStructAsms) {
+    const asms = STRUCTURAL_ASSEMBLIES.getAssemblies();
+    for (let a = 0; a < asms.length; a++) {
+      const asm = asms[a];
+      if (!asm || !asm.building || !asm.components || asm.collapsed) continue;
+      const b = asm.building;
+      const bDist = Math.hypot(b.x - centerPos.x, b.z - centerPos.z);
+      if (bDist > reach + Math.max(b.w || 10, b.d || 10) * 0.65) continue;
+
+      let bestComp = null, bestD = reach;
+      for (let ci = 0; ci < asm.components.length; ci++) {
+        const comp = asm.components[ci];
+        if (!comp || comp.state !== 'supported' || !comp.pos) continue;
+        const d = Math.hypot(comp.pos.x - centerPos.x, comp.pos.y - centerPos.y, comp.pos.z - centerPos.z);
+        if (d < bestD) { bestD = d; bestComp = comp; }
+      }
+      if (bestComp && STRUCTURAL_ASSEMBLIES.ripComponent) {
+        _dbV1.copy(bestComp.pos);
+        _dbV2.subVectors(centerPos, _dbV1).normalize();
+        const ripped = STRUCTURAL_ASSEMBLIES.ripComponent(bestComp, _dbV1, _dbV2);
+        if (ripped && ripped.body) {
+          // Pull ripped structural block straight toward the ball
+          ripped.body.velocity.set(_dbV2.x * 16, _dbV2.y * 16 + 3.5, _dbV2.z * 16);
+          debrisBallState.structPulledCount++;
+          debrisBallState.bonusMass += Math.min(2600, Math.max(180, (bestComp.mass || 320) * 1.6));
+          _spawnVisualChipBurst(_dbV1.x, _dbV1.y, _dbV1.z, 8, 5, 13, 1.3);
+          if (typeof audioRubbleCollapse === 'function') audioRubbleCollapse(bestD);
+          return true;
+        }
+      }
+    }
+  }
+
+  // 2) Legacy block buildings (env_buildings.js)
+  if (typeof buildings !== 'undefined' && Array.isArray(buildings)) {
+    for (let i = 0; i < buildings.length; i++) {
+      const rec = buildings[i];
+      if (!rec || !rec.blocks) continue;
+      const dB = Math.hypot(rec.x - centerPos.x, rec.z - centerPos.z);
+      if (dB > reach + 12) continue;
+      for (let j = 0; j < rec.blocks.length; j++) {
+        const bl = rec.blocks[j];
+        if (!bl || bl.state !== 'static') continue;
+        const d = Math.hypot(bl.x - centerPos.x, bl.y - centerPos.y, bl.z - centerPos.z);
+        if (d < reach && typeof activateBuildingBlock === 'function') {
+          const dx = (centerPos.x - bl.x) / (d || 1);
+          const dy = (centerPos.y - bl.y) / (d || 1);
+          const dz = (centerPos.z - bl.z) / (d || 1);
+          activateBuildingBlock(bl, dx, dy + 0.25, dz, 15);
+          debrisBallState.structPulledCount++;
+          debrisBallState.bonusMass += Math.min(1800, Math.max(140, (bl.mass || 200) * 1.5));
+          _spawnVisualChipBurst(bl.x, bl.y, bl.z, 8, 5, 13, 1.25);
+          return true;
+        }
+      }
+    }
+  }
+
+  // 3) Voronoi-fracturable Master Planner buildings (fallback only when STRUCTURAL_ASSEMBLIES is inactive)
+  if (!hasStructAsms &&
+      typeof VORONOI_FRACTURE !== 'undefined' && VORONOI_FRACTURE.fractureBuildingAt &&
+      typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER && Array.isArray(MASTER_PLANNER.parcels)) {
+    for (let i = 0; i < MASTER_PLANNER.parcels.length; i++) {
+      const p = MASTER_PLANNER.parcels[i];
+      const b = (p && p.building) ? p.building : p;
+      if (!b || !b.w || !b.d || !b.h) continue;
+      const dx = centerPos.x - b.x, dz = centerPos.z - b.z;
+      const halfSpan = Math.hypot(b.w * 0.5, b.d * 0.5);
+      const dist = Math.hypot(dx, dz) - halfSpan;
+      if (dist > reach) continue;
+      const lenXZ = Math.hypot(dx, dz) || 1;
+      const nx = dx / lenXZ, nz = dz / lenXZ;
+      const gy = typeof heightAt === 'function' ? heightAt(b.x, b.z) : 0;
+      const hitPt = _dbV1.set(
+        b.x + nx * Math.min(b.w, b.d) * 0.48,
+        Math.max(gy + 1.8, Math.min(gy + b.h - 1.5, centerPos.y)),
+        b.z + nz * Math.min(b.w, b.d) * 0.48
+      );
+      const hitNorm = _dbV2.set(nx, 0, nz);
+      const res = VORONOI_FRACTURE.fractureBuildingAt(b, hitPt, hitNorm, hitNorm, 14, { singleTear: true });
+      if (res) {
+        debrisBallState.structPulledCount++;
+        debrisBallState.bonusMass += 420;
+        _spawnVisualChipBurst(hitPt.x, hitPt.y, hitPt.z, 10, 6, 15, 1.35);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// ---------- Launch (Release Anytime — Zero Camera/Reticle Tug) ----------
+function releaseDebrisBall() {
+  if (!debrisBallState.charging) return false;
+  const cfg = _dbCfg();
+  const mod = debrisBallState.mod || 'burst';
+  const spec = _dbModSpec(mod);
+  const lv = typeof prog !== 'undefined' ? prog.level : 18;
+
+  const startPos = _computeBallHoverPos(debrisBallState.diameter, new THREE.Vector3());
+  // Launch strictly along player's current reticle aim direction (ZERO camera/reticle aim-assist tug)
+  const dir = new THREE.Vector3(0, 0, -1);
+  if (typeof camera !== 'undefined' && camera) {
+    camera.getWorldDirection(dir);
+  }
+  if (!Number.isFinite(dir.x) || !Number.isFinite(dir.y) || !Number.isFinite(dir.z) || dir.lengthSq() < 1e-6) {
+    dir.set(0, 0, -1);
+  } else {
+    dir.normalize();
+  }
+
+  const cf = Math.max(0, Math.min(1, debrisBallState.chargeFrac));
+  const lvBoost = Math.min(1, Math.max(0, (lv - 18) / 32));
+  const speed = (cfg.launchSpeedBase + (cfg.launchSpeedMax - cfg.launchSpeedBase) * (cf * 0.68 + lvBoost * 0.32)) * (spec.speedMult || 1.0);
+  const vel = dir.clone().multiplyScalar(speed);
+  vel.y += 1.2 + cf * 1.4; // subtle natural upward arc so heavy balls carry across city blocks
+
+  // Acquire a reusable composite visual from the 2-slot flight pool
+  let vis = null;
+  for (let i = 0; i < _dbFlightVisPool.length; i++) {
+    if (!_dbFlightVisPool[i].inUse) { vis = _dbFlightVisPool[i]; break; }
+  }
+  if (!vis && debrisBallState.flights.length > 0) {
+    // Recycle oldest flight gracefully if >2 simultaneous
+    const old = debrisBallState.flights.shift();
+    _detonateDebrisBall(old, old.pos, new THREE.Vector3(0, 1, 0));
+    vis = old.vis;
+  }
+  if (vis) vis.inUse = true;
+
+  const penBase = spec.penetrationsBase || 0;
+  // Heavy Mass: punches through cover, walls & 2-3 buildings at high charge/level; Burst: 0 (pops on first hit)
+  const penetrationsLeft = mod === 'heavy'
+    ? Math.min(5, penBase + Math.floor(cf * 2.2) + (lv >= 35 ? 1 : 0))
+    : 0;
+
+  const flight = {
+    pos: startPos.clone(),
+    prevPos: startPos.clone(),
+    vel,
+    dir: dir.clone(),
+    diameter: debrisBallState.diameter,
+    mass: debrisBallState.mass,
+    chargeFrac: cf,
+    mod,
+    level: lv,
+    age: 0,
+    maxAge: cfg.maxFlightSec || 6.5,
+    spinAngle: debrisBallState.spinAngle,
+    penetrationsLeft,
+    hitBuildings: new Set(),
+    hitEnemies: new Set(),
+    hitCars: new Set(),
+    toppledCount: 0,
+    attachedProps: debrisBallState.attachedProps.slice(),
+    vis,
+    done: false,
+  };
+
+  // Clear charging state cleanly
+  debrisBallState.attachedProps.length = 0;
+  debrisBallState.charging = false;
+  debrisBallState.chargeT = 0;
+  debrisBallState.chargeFrac = 0;
+  debrisBallState.energyDepletedT = 0;
+  if (_dbChargeVis) _dbChargeVis.group.visible = false;
+
+  debrisBallState.flights.push(flight);
+  tk.lastUseT = nowSec();
+
+  // Calm forward pointing flick on the right hand + audio whoosh
+  if (typeof fpTriggerImpulse === 'function') fpTriggerImpulse('debris_ball_release', 0.72 + cf * 0.45);
+  if (typeof audioDebrisBallRelease === 'function') audioDebrisBallRelease(cf, mod);
+  if (typeof shakeCamera === 'function') shakeCamera(0.04 + cf * 0.08);
+  if (typeof uiRefreshHotbar === 'function') uiRefreshHotbar();
+  return flight;
+}
+
+// ---------- Impact, Building Toppling & Detonation ----------
+function _applyDebrisBallBuildingHit(fl, buildingObj, kind, hitPt, hitNorm) {
+  const spec = _dbModSpec(fl.mod);
+  const spd = fl.vel.length();
+  const momentum = fl.mass * spd;
+  const isHeavy = fl.mod === 'heavy';
+  const pushDir = fl.vel.clone();
+  pushDir.y = 0;
+  if (pushDir.lengthSq() < 1e-4) pushDir.copy(fl.dir);
+  pushDir.y = 0;
+  if (pushDir.lengthSq() < 1e-4) pushDir.set(1, 0, 0);
+  pushDir.normalize();
+
+  const canTopple = momentum >= (spec.toppleMomentumMin || 36000) || (isHeavy && fl.mass >= 2800 && spd >= 14);
+  let toppled = false;
+
+  if (kind === 'struct_asm' && buildingObj) {
+    const asm = buildingObj;
+    const b = asm.building;
+    const gy = asm.gy || (typeof heightAt === 'function' ? heightAt(b.x, b.z) : 0);
+    const clipLower = hitPt.y <= gy + (b.h || 14) * 0.62;
+    if ((canTopple && (clipLower || fl.mass >= 8000)) && typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES.toppleBuildingRoot && !asm.collapsed) {
+      STRUCTURAL_ASSEMBLIES.toppleBuildingRoot(asm, pushDir, hitPt);
+      toppled = true;
+    } else if (typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES.damageComponent) {
+      const rad = Math.max(2.5, fl.diameter * 0.85);
+      const dmgAmt = 65 + Math.sqrt(fl.mass) * 3.2;
+      const impVec = pushDir.clone().multiplyScalar(Math.min(45, spd * 1.1));
+      for (let ci = 0; ci < asm.components.length; ci++) {
+        const comp = asm.components[ci];
+        if (!comp || comp.state === 'broken' || !comp.pos) continue;
+        if (comp.pos.distanceTo(hitPt) <= rad) {
+          STRUCTURAL_ASSEMBLIES.damageComponent(comp, dmgAmt, impVec, hitPt);
+        }
+      }
+      if (asm.collapsed) toppled = true;
+    }
+  } else if (kind === 'voronoi' && buildingObj) {
+    const b = buildingObj;
+    if (typeof VORONOI_FRACTURE !== 'undefined' && VORONOI_FRACTURE.fractureBuildingAt) {
+      const impStr = Math.min(48, 16 + Math.sqrt(fl.mass) * 0.25);
+      VORONOI_FRACTURE.fractureBuildingAt(b, hitPt, hitNorm || pushDir.clone().negate(), pushDir, impStr, { bypassCooldown: true });
+      if (canTopple) {
+        // Carve secondary lower-support breach on exit face to drive structural collapse/tilt
+        const gy = typeof heightAt === 'function' ? heightAt(b.x, b.z) : 0;
+        const exitPt = _dbV3.set(
+          b.x + pushDir.x * Math.min(b.w || 10, b.d || 10) * 0.42,
+          Math.max(gy + 1.8, hitPt.y - 1.0),
+          b.z + pushDir.z * Math.min(b.w || 10, b.d || 10) * 0.42
+        );
+        VORONOI_FRACTURE.fractureBuildingAt(b, exitPt, pushDir, pushDir, impStr * 1.15, { bypassCooldown: true });
+        toppled = true;
+      }
+    }
+  } else if (kind === 'env_building' && buildingObj) {
+    const rec = buildingObj;
+    const rad = Math.max(2.6, fl.diameter * 0.9);
+    const dmgImp = Math.max(30, Math.sqrt(fl.mass) * 1.8);
+    if (rec.blocks) {
+      let broke = 0;
+      for (let j = 0; j < rec.blocks.length; j++) {
+        const bl = rec.blocks[j];
+        if (!bl || bl.state === 'dead') continue;
+        const d = Math.hypot(bl.x - hitPt.x, bl.y - hitPt.y, bl.z - hitPt.z);
+        if (d <= rad || (canTopple && bl.y <= (rec.gy || 0) + 5.5 && d <= rad * 1.55)) {
+          if (typeof hitBuildingBlock === 'function') hitBuildingBlock(bl, dmgImp, hitPt);
+          else if (typeof activateBuildingBlock === 'function') activateBuildingBlock(bl, pushDir.x, 0.25, pushDir.z, Math.min(28, spd * 0.8));
+          broke++;
+        }
+      }
+      if (broke >= 2 && typeof updateBuildingSupport === 'function') {
+        updateBuildingSupport(rec);
+        toppled = true;
+      }
+    }
+  }
+
+  if (toppled) {
+    fl.toppledCount++;
+    debrisBallState.lastToppledBuildings = fl.toppledCount;
+    if (typeof awardTkXp === 'function') awardTkXp(25);
+  }
+  return toppled;
+}
+
+function _detonateDebrisBall(fl, hitPt, hitNorm) {
+  if (!fl || fl.done) return;
+  fl.done = true;
+  if (fl.vis) { fl.vis.group.visible = false; fl.vis.inUse = false; }
+
+  const spec = _dbModSpec(fl.mod);
+  const isHeavy = fl.mod === 'heavy';
+  const R = Math.max(0.45, fl.diameter * 0.5);
+  const novaR = Math.min(34, Math.max(3.6, R * (spec.novaRadiusMult || 3.0)));
+  const massFactor = Math.sqrt(Math.max(40, fl.mass));
+  const baseDmg = (34 + massFactor * 3.1) * (spec.novaDmgMult || 1.2);
+  const spd = fl.vel.length();
+
+  // 1) Release attached EXISTING world props cleanly — they stay displaced where they land!
+  _releaseAttachedProps(fl.attachedProps, hitPt, fl.vel, isHeavy ? 11.5 : 17.5);
+
+  // 2) Spawn newly created rubble/shrapnel fragments into the capped 32-body ring buffer
+  const shMin = spec.novaShrapnelMin || 8;
+  const shMax = spec.novaShrapnelMax || 14;
+  const shCount = Math.round(shMin + (shMax - shMin) * fl.chargeFrac);
+  const colors = [0x6e6a64, 0x595550, 0x7d766c, 0x4f4e4b, 0x867c6e];
+  for (let i = 0; i < shCount; i++) {
+    const theta = (i / shCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.4;
+    const elev = 0.25 + Math.random() * 0.85;
+    const outSpd = (isHeavy ? 8.5 : 14.5) + Math.random() * (isHeavy ? 9.5 : 16.0);
+    const sx = Math.cos(theta) * Math.cos(elev);
+    const sy = Math.sin(elev);
+    const sz = Math.sin(theta) * Math.cos(elev);
+    _spawnDebrisRubbleFragment(
+      hitPt.x + sx * Math.min(2.2, R * 0.55),
+      hitPt.y + Math.max(0.35, sy * Math.min(2.0, R * 0.55)),
+      hitPt.z + sz * Math.min(2.2, R * 0.55),
+      sx * outSpd + fl.vel.x * 0.22,
+      sy * outSpd + 3.2,
+      sz * outSpd + fl.vel.z * 0.22,
+      Math.min(1.05, 0.28 + R * 0.14 + Math.random() * 0.22),
+      colors[i % colors.length]
+    );
+  }
+
+  // 3) Visual physics-free dust/chip burst (0 physics bodies, fades in 1-3 s)
+  _spawnVisualChipBurst(hitPt.x, hitPt.y + 0.35, hitPt.z, isHeavy ? 18 : 28, 7, isHeavy ? 18 : 26, Math.min(2.4, 0.9 + R * 0.25));
+  if (typeof fxDebris === 'function') fxDebris(hitPt.x, hitPt.y, hitPt.z, 0x6f6960, Math.min(32, 12 + Math.round(R * 3)));
+  if (typeof fxSparks === 'function') fxSparks(hitPt.x, hitPt.y + 0.3, hitPt.z);
+
+  // 4) Crowd-control / blast damage to enemies, drones, sentries, vehicles, and loose props
+  if (typeof enemies !== 'undefined' && Array.isArray(enemies)) {
+    for (let i = 0; i < enemies.length; i++) {
+      const en = enemies[i];
+      if (!en || en.dead || !en.body || !en.body.position) continue;
+      const ep = en.body.position;
+      const dx = ep.x - hitPt.x, dy = ep.y - hitPt.y, dz = ep.z - hitPt.z;
+      const d = Math.hypot(dx, dy, dz);
+      if (d > novaR) continue;
+      const falloff = Math.max(0.22, 1 - d / novaR);
+      const dmg = baseDmg * falloff;
+      if (typeof damageEnemy === 'function') damageEnemy(en, dmg, hitPt, { x: dx / d, y: 0, z: dz / d });
+      const len = Math.max(0.4, Math.hypot(dx, dz));
+      const kb = Math.min(22, (isHeavy ? 10 : 16) * falloff + fl.chargeFrac * 6);
+      en.kbx = (en.kbx || 0) + (dx / len) * kb;
+      en.kbz = (en.kbz || 0) + (dz / len) * kb;
+      en.vy = Math.max(en.vy || 0, 4.5 + falloff * 5.5);
+      if (typeof uiHitMarker === 'function') uiHitMarker();
+    }
+  }
+  if (typeof drones !== 'undefined' && Array.isArray(drones)) {
+    for (let i = 0; i < drones.length; i++) {
+      const dr = drones[i];
+      if (!dr || !dr.body || (typeof droneAlive === 'function' && !droneAlive(dr))) continue;
+      const dp = dr.body.position;
+      const d = Math.hypot(dp.x - hitPt.x, dp.y - hitPt.y, dp.z - hitPt.z);
+      if (d <= novaR && typeof damageDrone === 'function') {
+        damageDrone(dr, baseDmg * Math.max(0.3, 1 - d / novaR));
+      }
+    }
+  }
+  if (typeof sentries !== 'undefined' && Array.isArray(sentries)) {
+    for (let i = 0; i < sentries.length; i++) {
+      const st = sentries[i];
+      if (!st || st.dead || !st.pos) continue;
+      const d = Math.hypot(st.pos.x - hitPt.x, st.pos.y - hitPt.y, st.pos.z - hitPt.z);
+      if (d <= novaR && typeof damageSentry === 'function') {
+        damageSentry(st, baseDmg * Math.max(0.3, 1 - d / novaR));
+      }
+    }
+  }
+  if (typeof cars !== 'undefined' && Array.isArray(cars)) {
+    for (let i = 0; i < cars.length; i++) {
+      const c = cars[i];
+      if (!c || c.dead || !c.body || !c.body.position) continue;
+      const cp = c.body.position;
+      const dx = cp.x - hitPt.x, dz = cp.z - hitPt.z;
+      const d = Math.hypot(dx, cp.y - hitPt.y, dz);
+      if (d > novaR * 1.15) continue;
+      const falloff = Math.max(0.25, 1 - d / (novaR * 1.15));
+      const len = Math.max(0.5, Math.hypot(dx, dz));
+      const push = Math.min(26, (7 + massFactor * 0.14) * falloff);
+      c.body.wakeUp && c.body.wakeUp();
+      c.body.velocity.x += (dx / len) * push + fl.vel.x * 0.25 * falloff;
+      c.body.velocity.y += Math.min(12, 3.5 + push * 0.32);
+      c.body.velocity.z += (dz / len) * push + fl.vel.z * 0.25 * falloff;
+      c.body.angularVelocity.set((Math.random() - 0.5) * 4, (Math.random() - 0.5) * 4, (Math.random() - 0.5) * 4);
+      if (typeof damageCar === 'function') damageCar(c, baseDmg * 0.9 * falloff, hitPt);
+      if (fl.mass * spd >= 65000 && d < R + 4.5 && typeof explodeCar === 'function') explodeCar(c);
+    }
+  }
+  if (typeof propBodies !== 'undefined' && Array.isArray(propBodies)) {
+    for (let i = 0; i < propBodies.length; i++) {
+      const p = propBodies[i];
+      if (!p || p.dead || !p.body || !p.body.position) continue;
+      const bp = p.body.position;
+      const dx = bp.x - hitPt.x, dy = bp.y - hitPt.y, dz = bp.z - hitPt.z;
+      const d = Math.hypot(dx, dy, dz);
+      if (d > novaR || d < 0.05) continue;
+      const falloff = 1 - d / novaR;
+      const kick = Math.min(24, (8 + fl.chargeFrac * 14) * falloff);
+      p.body.wakeUp && p.body.wakeUp();
+      p.body.velocity.x += (dx / d) * kick;
+      p.body.velocity.y += Math.max(2.0, (dy / d) * kick + 3.5 * falloff);
+      p.body.velocity.z += (dz / d) * kick;
+    }
+  }
+  if (typeof notifyHeavyImpactAt === 'function') {
+    notifyHeavyImpactAt(hitPt, fl.mass * Math.max(12, spd), fl.mass, Math.max(12, spd), {
+      radius: novaR,
+      explosive: fl.mass * spd >= 25000,
+      dir: fl.vel,
+    });
+  }
+
+  // 5) Radial structural shockwave onto nearby buildings (mutually exclusive: never spawn
+  //    static Voronoi void chambers on top of modular STRUCTURAL_ASSEMBLIES buildings)
+  const hasStructAsms = typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES &&
+    STRUCTURAL_ASSEMBLIES.getAssemblies && STRUCTURAL_ASSEMBLIES.getAssemblies().length > 0;
+  if (hasStructAsms && STRUCTURAL_ASSEMBLIES.applyRadialForce) {
+    STRUCTURAL_ASSEMBLIES.applyRadialForce(hitPt.x, hitPt.y, hitPt.z, novaR, novaR, 'push', 0.05, null);
+  } else if (typeof VORONOI_FRACTURE !== 'undefined' && VORONOI_FRACTURE.applyRadialForce) {
+    VORONOI_FRACTURE.applyRadialForce(hitPt.x, hitPt.y, hitPt.z, novaR, Math.min(44, 14 + massFactor * 0.16));
+  }
+
+  // 6) Audio boom + camera shake + Stealth Pass 1 distraction noise ring
+  const distToPlayer = (typeof player !== 'undefined' && player && player.pos)
+    ? Math.hypot(hitPt.x - player.pos.x, hitPt.y - player.pos.y, hitPt.z - player.pos.z)
+    : 12;
+  if (typeof audioDebrisBallImpact === 'function') {
+    audioDebrisBallImpact(0.65 + fl.chargeFrac * 0.35, fl.mass, fl.mod, distToPlayer);
+  } else if (typeof audioExplode === 'function') {
+    audioExplode();
+  }
+  if (typeof shakeCamera === 'function') {
+    const shk = Math.min(0.65, (0.14 + fl.chargeFrac * 0.38) * Math.max(0.2, 1 - distToPlayer / 75));
+    shakeCamera(shk);
+  }
+  if (typeof emitStealthNoise === 'function') {
+    emitStealthNoise(hitPt.x, hitPt.y, hitPt.z, Math.min(48, 18 + R * 4.5), 'debris_ball');
+  }
+}
+
+function _stepDebrisBallFlight(fl, dt, time) {
+  if (!fl || fl.done) return;
+  const cfg = _dbCfg();
+  const spec = _dbModSpec(fl.mod);
+  const isHeavy = fl.mod === 'heavy';
+  const R = Math.max(0.42, fl.diameter * 0.5);
+
+  fl.age += dt;
+  if (fl.age >= fl.maxAge) {
+    _detonateDebrisBall(fl, fl.pos, new THREE.Vector3(0, 1, 0));
+    return;
+  }
+
+  fl.prevPos.copy(fl.pos);
+  fl.vel.y -= (cfg.gravity || 7.4) * (spec.gravityMult || 1.0) * dt;
+  fl.pos.addScaledVector(fl.vel, dt);
+  fl.spinAngle += dt * (2.6 + fl.vel.length() * 0.12);
+
+  // Sync flying composite visual + attached world props
+  if (fl.vis) {
+    _syncDebrisBallVisual(fl.vis, fl.pos, fl.diameter, fl.mod, fl.spinAngle, fl.chargeFrac, time, false);
+  }
+  for (let i = 0; i < fl.attachedProps.length; i++) {
+    const a = fl.attachedProps[i];
+    if (!a || !a.body) continue;
+    const ang = fl.spinAngle * 0.9;
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    const rx = a.ox * ca - a.oz * sa;
+    const rz = a.ox * sa + a.oz * ca;
+    a.body.position.set(fl.pos.x + rx * R * 0.88, fl.pos.y + a.oy * R * 0.88, fl.pos.z + rz * R * 0.88);
+    if (a.rec && typeof writeInstanceMatrix === 'function' && a.kind === 'prop') writeInstanceMatrix(a.rec);
+  }
+
+  // Wake & scatter enemies, cars, and loose props swept by the moving sphere
+  const spd = fl.vel.length();
+  const directDmg = (28 + Math.sqrt(Math.max(40, fl.mass)) * 3.6) * (spec.novaDmgMult || 1.2);
+  if (typeof enemies !== 'undefined' && Array.isArray(enemies)) {
+    for (let i = 0; i < enemies.length; i++) {
+      const en = enemies[i];
+      if (!en || en.dead || !en.body || !en.body.position || fl.hitEnemies.has(en)) continue;
+      const ep = en.body.position;
+      if (Math.hypot(ep.x - fl.pos.x, ep.y - fl.pos.y, ep.z - fl.pos.z) <= R + 0.9) {
+        fl.hitEnemies.add(en);
+        if (typeof damageEnemy === 'function') damageEnemy(en, directDmg, fl.pos, fl.dir);
+        const invS = 1 / Math.max(1, spd);
+        const kb = Math.min(24, 9 + spd * 0.35);
+        en.kbx = (en.kbx || 0) + fl.vel.x * invS * kb;
+        en.kbz = (en.kbz || 0) + fl.vel.z * invS * kb;
+        en.vy = Math.max(en.vy || 0, 5.5);
+        if (typeof uiHitMarker === 'function') uiHitMarker();
+        if (!isHeavy && fl.penetrationsLeft <= 0) {
+          _detonateDebrisBall(fl, fl.pos, fl.dir.clone().negate());
+          return;
+        }
+      }
+    }
+  }
+  if (typeof cars !== 'undefined' && Array.isArray(cars)) {
+    for (let i = 0; i < cars.length; i++) {
+      const c = cars[i];
+      if (!c || c.dead || !c.body || !c.body.position || fl.hitCars.has(c)) continue;
+      const cp = c.body.position;
+      if (Math.hypot(cp.x - fl.pos.x, cp.y - fl.pos.y, cp.z - fl.pos.z) <= R + 2.3) {
+        fl.hitCars.add(c);
+        c.body.wakeUp && c.body.wakeUp();
+        c.body.velocity.set(
+          Math.max(-35, Math.min(35, fl.vel.x * 0.82)),
+          Math.min(14, 4.5 + fl.chargeFrac * 6),
+          Math.max(-35, Math.min(35, fl.vel.z * 0.82))
+        );
+        c.body.angularVelocity.set((Math.random() - 0.5) * 5, (Math.random() - 0.5) * 5, (Math.random() - 0.5) * 5);
+        if (typeof damageCar === 'function') damageCar(c, directDmg, fl.pos);
+        if (fl.mass * spd >= 42000 && typeof explodeCar === 'function') explodeCar(c);
+        if (!isHeavy && fl.penetrationsLeft <= 0) {
+          _detonateDebrisBall(fl, fl.pos, fl.dir.clone().negate());
+          return;
+        }
+      }
+    }
+  }
+
+  // Check collisions against all 3 building systems:
+  // 1) STRUCTURAL_ASSEMBLIES (modular city towers)
+  let hitBuilding = null, hitKind = null, hitId = null;
+  const hasStructAsms = typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES &&
+    STRUCTURAL_ASSEMBLIES.getAssemblies && STRUCTURAL_ASSEMBLIES.getAssemblies().length > 0;
+  if (hasStructAsms) {
+    const asms = STRUCTURAL_ASSEMBLIES.getAssemblies();
+    for (let a = 0; a < asms.length; a++) {
+      const asm = asms[a];
+      if (!asm || !asm.building || asm.collapsed) continue;
+      const b = asm.building;
+      const id = 'sa_' + (b.id !== undefined ? b.id : a);
+      if (fl.hitBuildings.has(id)) continue;
+      const gy = asm.gy || (typeof heightAt === 'function' ? heightAt(b.x, b.z) : 0);
+      const hw = (b.w || 10) * 0.5 + R * 0.82;
+      const hd = (b.d || 10) * 0.5 + R * 0.82;
+      if (Math.abs(fl.pos.x - b.x) <= hw && Math.abs(fl.pos.z - b.z) <= hd &&
+          fl.pos.y + R * 0.7 >= gy && fl.pos.y - R * 0.7 <= gy + (b.h || 14)) {
+        hitBuilding = asm; hitKind = 'struct_asm'; hitId = id;
+        break;
+      }
+    }
+  }
+  // 2) Master Planner / Voronoi buildings (fallback only when STRUCTURAL_ASSEMBLIES is inactive)
+  if (!hitBuilding && !hasStructAsms &&
+      typeof MASTER_PLANNER !== 'undefined' && MASTER_PLANNER && Array.isArray(MASTER_PLANNER.parcels)) {
+    for (let i = 0; i < MASTER_PLANNER.parcels.length; i++) {
+      const p = MASTER_PLANNER.parcels[i];
+      const b = (p && p.building) ? p.building : p;
+      if (!b || !b.w || !b.d || !b.h) continue;
+      const id = 'mp_' + (b.id !== undefined ? b.id : i);
+      if (fl.hitBuildings.has(id)) continue;
+      const gy = typeof heightAt === 'function' ? heightAt(b.x, b.z) : 0;
+      const hw = b.w * 0.5 + R * 0.82;
+      const hd = b.d * 0.5 + R * 0.82;
+      if (Math.abs(fl.pos.x - b.x) <= hw && Math.abs(fl.pos.z - b.z) <= hd &&
+          fl.pos.y + R * 0.7 >= gy && fl.pos.y - R * 0.7 <= gy + (b.builtRoofY || b.h)) {
+        hitBuilding = b; hitKind = 'voronoi'; hitId = id;
+        break;
+      }
+    }
+  }
+  // 3) Legacy block buildings (env_buildings.js)
+  if (!hitBuilding && typeof buildings !== 'undefined' && Array.isArray(buildings)) {
+    for (let i = 0; i < buildings.length; i++) {
+      const rec = buildings[i];
+      if (!rec) continue;
+      const id = 'eb_' + i;
+      if (fl.hitBuildings.has(id)) continue;
+      const gy = rec.gy || (typeof heightAt === 'function' ? heightAt(rec.x, rec.z) : 0);
+      const hw = (rec.w || 8) * 0.5 + R * 0.82;
+      const hd = (rec.d || 8) * 0.5 + R * 0.82;
+      if (Math.abs(fl.pos.x - rec.x) <= hw && Math.abs(fl.pos.z - rec.z) <= hd &&
+          fl.pos.y + R * 0.7 >= gy && fl.pos.y - R * 0.7 <= gy + (rec.h || 10)) {
+        hitBuilding = rec; hitKind = 'env_building'; hitId = id;
+        break;
+      }
+    }
+  }
+
+  if (hitBuilding) {
+    fl.hitBuildings.add(hitId);
+    const hitNorm = fl.vel.clone().normalize().negate();
+    _applyDebrisBallBuildingHit(fl, hitBuilding, hitKind, fl.pos, hitNorm);
+
+    if (isHeavy && fl.penetrationsLeft > 0 && spd > 9.5) {
+      // Heavy Mass punches straight through walls & lower supports to topple 2-3 buildings!
+      fl.penetrationsLeft--;
+      fl.vel.multiplyScalar(0.80);
+      fl.vel.y = Math.max(fl.vel.y, -1.2); // keep wrecking momentum forward across the block
+      for (let k = 0; k < 3; k++) {
+        _spawnDebrisRubbleFragment(
+          fl.pos.x + (Math.random() - 0.5) * R,
+          fl.pos.y + (Math.random() - 0.5) * R * 0.6,
+          fl.pos.z + (Math.random() - 0.5) * R,
+          fl.vel.x * 0.45 + (Math.random() - 0.5) * 10,
+          3.5 + Math.random() * 5,
+          fl.vel.z * 0.45 + (Math.random() - 0.5) * 10,
+          Math.min(0.95, 0.35 + R * 0.12),
+          0x6a655e
+        );
+      }
+      _spawnVisualChipBurst(fl.pos.x, fl.pos.y, fl.pos.z, 12, 6, 16, Math.min(2.0, 0.9 + R * 0.2));
+      const distP = (typeof player !== 'undefined' && player && player.pos) ? fl.pos.distanceTo(player.pos) : 14;
+      if (typeof audioDebrisBallImpact === 'function') audioDebrisBallImpact(0.75, fl.mass, fl.mod, distP);
+      if (typeof shakeCamera === 'function') shakeCamera(0.24);
+      if (typeof emitStealthNoise === 'function') emitStealthNoise(fl.pos.x, fl.pos.y, fl.pos.z, 36, 'debris_ball_breach');
+      return;
+    }
+    _detonateDebrisBall(fl, fl.pos, hitNorm);
+    return;
+  }
+
+  // Terrain impact
+  const gy = typeof heightAt === 'function' ? heightAt(fl.pos.x, fl.pos.z) : 0;
+  if (fl.pos.y - R * 0.72 <= gy) {
+    fl.pos.y = gy + R * 0.72;
+    const hSpd = Math.hypot(fl.vel.x, fl.vel.z);
+    if (isHeavy && fl.penetrationsLeft > 0 && hSpd > 11.5 && fl.vel.y > -spd * 0.52) {
+      // Heavy Mass skims/plows forward along the street so it can still clip lower building supports
+      fl.penetrationsLeft--;
+      fl.vel.y = Math.max(1.8, Math.abs(fl.vel.y) * 0.32);
+      fl.vel.x *= 0.84;
+      fl.vel.z *= 0.84;
+      _spawnVisualChipBurst(fl.pos.x, gy + 0.25, fl.pos.z, 10, 5, 14, 1.15);
+      const distP = (typeof player !== 'undefined' && player && player.pos) ? fl.pos.distanceTo(player.pos) : 14;
+      if (typeof audioDebrisBallImpact === 'function') audioDebrisBallImpact(0.55, fl.mass * 0.6, fl.mod, distP);
+      return;
+    }
+    _detonateDebrisBall(fl, fl.pos, new THREE.Vector3(0, 1, 0));
+  }
+}
+
+// ---------- Per-frame Update ----------
+function updateDebrisBall(dt, time) {
+  initDebrisBall();
+  const h = Math.min(Math.max(dt || 0.016, 0.001), 0.05);
+  const cfg = _dbCfg();
+  const centerPos = _dbV0;
+
+  if (debrisBallState.charging) {
+    const lv = typeof prog !== 'undefined' ? prog.level : 18;
+    const mod = typeof tkActiveMod === 'function' ? tkActiveMod('debrisBall') : (debrisBallState.mod || 'burst');
+    debrisBallState.mod = mod;
+    const spec = _dbModSpec(mod);
+    const fullDur = typeof tkDebrisBallChargeDuration === 'function'
+      ? tkDebrisBallChargeDuration(lv) : 12.0;
+    const maxDiam = typeof tkDebrisBallMaxDiameter === 'function'
+      ? tkDebrisBallMaxDiameter(lv, mod) : 4.0;
+    const maxMass = typeof tkDebrisBallMaxMass === 'function'
+      ? tkDebrisBallMaxMass(lv, mod) : 4000;
+    debrisBallState.maxDiameter = maxDiam;
+    debrisBallState.maxMass = maxMass;
+
+    // Drain TK energy continuously proportional to current charge fraction — natural energy cap!
+    const drainRate = typeof tkDebrisBallDrainRate === 'function'
+      ? tkDebrisBallDrainRate(debrisBallState.chargeFrac, lv) : 40;
+    const cost = drainRate * h;
+    const hasEnergy = tk.energy > 0.05;
+    if (hasEnergy) {
+      const availFrac = Math.min(1, tk.energy / Math.max(0.001, cost));
+      tk.energy = Math.max(0, tk.energy - cost);
+      tk.lastUseT = nowSec();
+      // Advance slow unmistakable growth over 10-20s (strictly clamped at 1.0 — never infinite!)
+      debrisBallState.chargeT = Math.min(fullDur, debrisBallState.chargeT + h * availFrac);
+      debrisBallState.energyDepletedT = 0;
+    } else {
+      // Energy cap reached: ball stops growing and trembles briefly before releasing automatically
+      debrisBallState.energyDepletedT += h;
+      if (debrisBallState.energyDepletedT >= (cfg.energyOverloadGrace || 0.85)) {
+        releaseDebrisBall();
+        return;
+      }
+    }
+
+    const cf = Math.max(0, Math.min(1, debrisBallState.chargeT / Math.max(1, fullDur)));
+    debrisBallState.chargeFrac = cf;
+
+    // Smooth nonlinear mass curve + absorbed prop/chunk bonus, strictly capped at maxMass
+    const seedMass = cfg.seedMass || 45;
+    const growthCurve = Math.pow(cf, 1.55);
+    const rawMass = seedMass + (maxMass - seedMass) * growthCurve + debrisBallState.bonusMass;
+    debrisBallState.mass = Math.min(maxMass, rawMass);
+
+    // Compute visible diameter from accumulated mass & mod density (never exceeds maxDiam)
+    const densityK = (cfg.massDensityK || 62.5) * (spec.massMult || 1.0);
+    const massBaseDiam = Math.cbrt(Math.max(1, debrisBallState.mass) / Math.max(1, densityK));
+    const minDiam = 0.85 * (spec.radiusMult || 1.0);
+    debrisBallState.diameter = Math.max(minDiam, Math.min(maxDiam, massBaseDiam * (spec.radiusMult || 1.0)));
+
+    debrisBallState.spinAngle += h * (1.25 + cf * 2.1);
+    _computeBallHoverPos(debrisBallState.diameter, centerPos);
+    _syncDebrisBallVisual(_dbChargeVis, centerPos, debrisBallState.diameter, mod, debrisBallState.spinAngle, cf, time, true);
+
+    // Pull & orbit attached real world props onto the sphere surface
+    const R = Math.max(0.4, debrisBallState.diameter * 0.5);
+    for (let i = debrisBallState.attachedProps.length - 1; i >= 0; i--) {
+      const a = debrisBallState.attachedProps[i];
+      if (!a || !a.body || (a.rec && a.rec.dead)) { debrisBallState.attachedProps.splice(i, 1); continue; }
+      a.pullFrac = Math.min(1, a.pullFrac + h * 2.4);
+      const ang = debrisBallState.spinAngle * 0.85 + i * 0.7;
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      const rx = a.ox * ca - a.oz * sa;
+      const rz = a.ox * sa + a.oz * ca;
+      const tx = centerPos.x + rx * R * 0.88;
+      const ty = centerPos.y + a.oy * R * 0.88;
+      const tz = centerPos.z + rz * R * 0.88;
+      const pf = a.pullFrac * a.pullFrac * (3 - 2 * a.pullFrac);
+      a.body.position.set(
+        a.startX + (tx - a.startX) * pf,
+        a.startY + (ty - a.startY) * pf,
+        a.startZ + (tz - a.startZ) * pf
+      );
+      if (a.rec && typeof writeInstanceMatrix === 'function' && a.kind === 'prop') writeInstanceMatrix(a.rec);
+    }
+
+    // Spawn physics-free visual dust/pebble chips streaming from nearby ground into the sphere
+    if (Math.random() < (0.35 + cf * 0.55)) {
+      const ang = Math.random() * Math.PI * 2;
+      const rad = R + 2.5 + Math.random() * (4.5 + R * 1.4);
+      const sx = centerPos.x + Math.cos(ang) * rad;
+      const sz = centerPos.z + Math.sin(ang) * rad;
+      const sy = (typeof heightAt === 'function' ? heightAt(sx, sz) : 0) + 0.25 + Math.random() * 1.2;
+      _spawnVisualChip('intake', sx, sy, sz, 0, 0, 0, 0.7 + Math.random() * (0.9 + cf * 0.9), 1.4);
+    }
+
+    // Throttled scans for loose props & Lv 21+ structural chunks
+    debrisBallState.pullScanCd -= h;
+    if (debrisBallState.pullScanCd <= 0) {
+      debrisBallState.pullScanCd = cfg.pullScanInterval || 0.18;
+      _scanAndPullNearbyDebris(centerPos);
+    }
+    debrisBallState.structScanCd -= h;
+    if (debrisBallState.structScanCd <= 0) {
+      debrisBallState.structScanCd = cfg.structScanInterval || 0.85;
+      _scanAndPullStructuralChunks(centerPos);
+    }
+
+    if (typeof uiRefreshHotbar === 'function') uiRefreshHotbar();
+  }
+
+  // Step active launched balls
+  for (let i = debrisBallState.flights.length - 1; i >= 0; i--) {
+    const fl = debrisBallState.flights[i];
+    _stepDebrisBallFlight(fl, h, time);
+    if (fl.done) debrisBallState.flights.splice(i, 1);
+  }
+
+  // Step capped 32-body rubble ring buffer (15s linger + 2.2s fade/sink + dispose)
+  _updateDebrisRubbleRing(h);
+
+  // Step physics-free visual chips (1-3s fade)
+  _updateDebrisChips(h, debrisBallState.charging ? centerPos : null, debrisBallState.charging);
+}
+
+window.debrisBallState = debrisBallState;
+window.initDebrisBall = initDebrisBall;
+window.isDebrisBallCharging = isDebrisBallCharging;
+window.getDebrisBallState = getDebrisBallState;
+window.setDebrisBallEquipped = setDebrisBallEquipped;
+window.startDebrisBallCharge = startDebrisBallCharge;
+window.releaseDebrisBall = releaseDebrisBall;
+window.resetDebrisBall = resetDebrisBall;
+window.updateDebrisBall = updateDebrisBall;
+
 
 

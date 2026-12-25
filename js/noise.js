@@ -81,11 +81,11 @@ function baseHeight(x, z) {
   // Cap maximum upslope outward from the urban plateau to keep horizon open and natural
   const maxRise = (r - rInner) * 0.14;
   let hill = Math.min(maxRise, raw * blend);
-  // Keep the widened south river-town (z=210..346) and shifted river/lake basin
-  // (z=334..500) on a level valley datum before smoothly meeting the southern foothills.
+  // Keep the 486m south town-to-city transition (z=210..696), shifted river/lake basin
+  // (z=684..850), and east forest clearing on a level valley datum before smoothly meeting foothills.
   if (z > 210.0 && hill > 0) {
-    const vz = 1.0 - ss(455.0, 545.0, z);
-    const vx = 1.0 - ss(225.0, 315.0, Math.abs(x));
+    const vz = 1.0 - ss(805.0, 895.0, z);
+    const vx = 1.0 - ss(245.0, 345.0, Math.abs(x));
     const valleyFlat = vz * vx;
     hill *= (1.0 - valleyFlat);
   }

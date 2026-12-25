@@ -538,6 +538,9 @@ function onPropCollide(rec, e) {
   if (hitBlock && typeof hitBuildingBlock === 'function') {
     hitBuildingBlock(hitBlock, impact, p);
   }
+  if (typeof notifyHeavyImpactAt === 'function') {
+    notifyHeavyImpactAt(p, (rec.mass || 1) * impact, rec.mass || 1, impact, { body: rec.body });
+  }
   if (impact > 13 && rec.explosive) explodeProp(rec);
 }
 
@@ -560,6 +563,9 @@ function explodeProp(rec) {
     }
   }
   if (typeof onExplosion === 'function') onExplosion(p.x, p.y, p.z, R);
+  if (typeof notifyHeavyImpactAt === 'function') {
+    notifyHeavyImpactAt(p, 16000, rec.mass || 40, 18, { explosive: true, radius: R });
+  }
   if (typeof enemyBlastFear === 'function') enemyBlastFear(p.x, p.y, p.z, R);
   fxExplosion(p.x, p.y, p.z);
   audioExplode();

@@ -73,18 +73,30 @@
 
     function addBox(matKey, parentMat, cx, cy, cz, w, h, d, rx, ry, rz) {
       const g = new THREE.BoxGeometry(w, h, d);
-      // Scale UVs proportionally to world meters (~3m per repeat) so textures never stretch
+      // Scale UVs proportionally to world meters (~3.6m per repeat) so textures never stretch;
+      // window panes fit cleanly to pane bounds so mullions & sills never clip.
       const uv = g.attributes.uv;
       const norm = g.attributes.normal;
       const pos = g.attributes.position;
-      const uvScale = 0.28;
+      const isGlass = matKey === 'glassWarm' || matKey === 'glassCool';
+      const uvScale = matKey === 'metalGalv' ? 0.45 : 0.28;
       for (let i = 0; i < uv.count; i++) {
         const nx = Math.abs(norm.getX(i));
         const ny = Math.abs(norm.getY(i));
         const px = pos.getX(i), py = pos.getY(i), pz = pos.getZ(i);
-        if (ny > 0.5) uv.setXY(i, (px + w * 0.5) * uvScale, (pz + d * 0.5) * uvScale);
-        else if (nx > 0.5) uv.setXY(i, (pz + d * 0.5) * uvScale, (py + h * 0.5) * uvScale);
-        else uv.setXY(i, (px + w * 0.5) * uvScale, (py + h * 0.5) * uvScale);
+        if (isGlass) {
+          const spanU = nx > 0.5 ? d : w;
+          const repU = Math.max(1, Math.round(spanU / 1.85));
+          const uCoord = nx > 0.5 ? (pz + d * 0.5) / Math.max(0.01, d) : (px + w * 0.5) / Math.max(0.01, w);
+          const vCoord = ny > 0.5 ? (pz + d * 0.5) / Math.max(0.01, d) : (py + h * 0.5) / Math.max(0.01, h);
+          uv.setXY(i, uCoord * repU, vCoord);
+        } else if (ny > 0.5) {
+          uv.setXY(i, (px + w * 0.5) * uvScale, (pz + d * 0.5) * uvScale);
+        } else if (nx > 0.5) {
+          uv.setXY(i, (pz + d * 0.5) * uvScale, (py + h * 0.5) * uvScale);
+        } else {
+          uv.setXY(i, (px + w * 0.5) * uvScale, (py + h * 0.5) * uvScale);
+        }
       }
       _p.set(cx, cy, cz);
       if (rx || ry || rz) {
@@ -138,8 +150,11 @@
           sgn * slopeAng, 0, 0
         );
       }
-      // Ridge cap beam
+      // Ridge cap beam & crisp roofline eave fascia boards
       addBox('trimDark', worldRoof, 0, rise + 0.08, 0, length + 0.06, 0.14, 0.22);
+      for (const sgn of [-1, 1]) {
+        addBox('trimWood', worldRoof, 0, -0.02, sgn * (halfSpan + 0.02), length + 0.04, 0.17, 0.08);
+      }
 
       // Triangular gable wall infill at both ends
       const gShape = new THREE.Shape();
@@ -197,109 +212,452 @@
     return { pushGeo, addBox, addCyl, addGableRoof, addShedRoof, finalize };
   }
 
-  // ---- Weathered 512px Procedural Town Materials ----
+  // =========================================================================
+  // SHARED CACHED 512x512 PROCEDURAL FACADE TEXTURES (Bands 1-3)
+  // Reused across both js/south_town.js and js/band_fill.js with zero cloning
+  // and anisotropy capped to match js/material_pipeline.js (<= 4x).
+  // =========================================================================
+  let _bandFacadeTexCache = null;
+
+  function _bfHash(x, z) {
+    let h = (Math.imul(x | 0, 374761393) + Math.imul(z | 0, 668265263)) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+
+  function _bfMaxAniso() {
+    try {
+      if (typeof renderer !== 'undefined' && renderer && renderer.capabilities && renderer.capabilities.getMaxAnisotropy) {
+        return Math.min(4, renderer.capabilities.getMaxAnisotropy() || 4);
+      }
+    } catch (_) {}
+    return 4;
+  }
+
+  function _bfApplyGrit(g, s, amp, seed) {
+    if (!g || !g.getImageData || !g.putImageData) return;
+    let img;
+    try { img = g.getImageData(0, 0, s, s); } catch (_) { return; }
+    const d = img && img.data;
+    if (!d || d.length < s * s * 4) return;
+    const half = amp * 0.5;
+    for (let y = 0; y < s; y++) {
+      for (let x = 0; x < s; x++) {
+        const delta = _bfHash(x + seed, y * 3 + seed) * amp - half;
+        const i = (y * s + x) * 4;
+        d[i]     = Math.max(0, Math.min(255, d[i] + delta));
+        d[i + 1] = Math.max(0, Math.min(255, d[i + 1] + delta));
+        d[i + 2] = Math.max(0, Math.min(255, d[i + 2] + delta));
+      }
+    }
+    g.putImageData(img, 0, 0);
+  }
+
+  function _bfDrawRainAndDirt(c, s, seed, rainCount, dirtAlpha) {
+    // Subtle vertical rain streaks (canvas y=0 is top, y=s is bottom)
+    for (let i = 0; i < rainCount; i++) {
+      const rx = _bfHash(i, seed + 19) * s;
+      const ry = _bfHash(i, seed + 37) * s * 0.65;
+      const rw = 2 + _bfHash(i, seed + 53) * 6;
+      const rh = 24 + _bfHash(i, seed + 71) * 72;
+      c.fillStyle = `rgba(30,28,24,${(0.04 + _bfHash(i, seed + 89) * 0.05).toFixed(3)})`;
+      c.fillRect(rx, ry, rw, rh);
+    }
+    // Gentle bottom splashback/dirt darkening (kept subtle so multi-story tiles stay seamless)
+    if (c.createLinearGradient && dirtAlpha > 0) {
+      const dg = c.createLinearGradient(0, s * 0.72, 0, s);
+      dg.addColorStop(0, 'rgba(26,24,20,0)');
+      dg.addColorStop(1, `rgba(26,24,20,${dirtAlpha.toFixed(3)})`);
+      c.fillStyle = dg;
+      c.fillRect(0, s * 0.72, s, s * 0.28);
+    }
+  }
+
+  function _makeShared512Tex(drawFn, isColor, ctx) {
+    if (typeof THREE === 'undefined') return null;
+    const size = 512;
+    const maxAniso = _bfMaxAniso();
+    if (typeof document !== 'undefined' && document.createElement) {
+      const cv = document.createElement('canvas');
+      cv.width = cv.height = size;
+      const g = cv.getContext && cv.getContext('2d');
+      if (g) drawFn(g, size);
+      const tex = new THREE.CanvasTexture(cv);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(1, 1);
+      tex.anisotropy = maxAniso;
+      if (isColor) {
+        if (THREE.SRGBColorSpace) tex.colorSpace = THREE.SRGBColorSpace;
+        else if (THREE.sRGBEncoding) tex.encoding = THREE.sRGBEncoding;
+      }
+      tex.needsUpdate = true;
+      return tex;
+    }
+    if (ctx && typeof ctx.makeCanvasTex === 'function') {
+      const tex = ctx.makeCanvasTex(size, drawFn, isColor, 1, 1);
+      if (tex) tex.anisotropy = Math.min(maxAniso, tex.anisotropy || maxAniso);
+      return tex;
+    }
+    return null;
+  }
+
+  function getBandFacadeTextures(ctx) {
+    if (_bandFacadeTexCache) return _bandFacadeTexCache;
+    if (typeof THREE === 'undefined') return null;
+
+    // 1. Painted wood siding / clapboard (neutral light base for rich tinting)
+    const wallClapboard = _makeShared512Tex((c, s) => {
+      c.fillStyle = '#dddad2';
+      c.fillRect(0, 0, s, s);
+      const plankH = 32;
+      for (let y = 0; y < s; y += plankH) {
+        const v = Math.round(218 + (_bfHash(y, 101) - 0.5) * 20);
+        c.fillStyle = `rgb(${v},${v - 1},${v - 3})`;
+        c.fillRect(0, y, s, plankH);
+        // Subtle horizontal wood grain streaks along each board
+        for (let k = 0; k < 5; k++) {
+          const gy = y + 4 + _bfHash(y + k * 7, 113) * (plankH - 10);
+          c.fillStyle = k % 2 === 0 ? 'rgba(255,252,244,0.06)' : 'rgba(42,38,32,0.06)';
+          c.fillRect(0, gy, s, 1.5);
+        }
+        // Subtle top bevel catch-light
+        c.fillStyle = 'rgba(255,253,246,0.16)';
+        c.fillRect(0, y, s, 2);
+        // Crisp bottom clapboard lap shadow
+        if (c.createLinearGradient) {
+          const lg = c.createLinearGradient(0, y + plankH - 8, 0, y + plankH);
+          lg.addColorStop(0, 'rgba(24,26,28,0)');
+          lg.addColorStop(1, 'rgba(24,26,28,0.34)');
+          c.fillStyle = lg;
+          c.fillRect(0, y + plankH - 8, s, 8);
+        } else {
+          c.fillStyle = 'rgba(24,26,28,0.28)';
+          c.fillRect(0, y + plankH - 4, s, 4);
+        }
+        // Staggered vertical plank butt-joint
+        const jx = Math.floor(_bfHash(y * 3, 127) * s);
+        c.fillStyle = 'rgba(28,30,32,0.26)';
+        c.fillRect(jx, y, 2, plankH);
+      }
+      _bfDrawRainAndDirt(c, s, 139, 55, 0.10);
+      _bfApplyGrit(c, s, 15, 149);
+    }, true, ctx);
+
+    // 2. Weathered warm brick (subtle mortar lines + brick-to-brick tone/hue shift)
+    const wallBrick = _makeShared512Tex((c, s) => {
+      c.fillStyle = '#97938a'; // weathered recessed mortar bed
+      c.fillRect(0, 0, s, s);
+      const rowH = 24, colW = 64, gap = 3;
+      for (let r = 0; r < Math.ceil(s / rowH); r++) {
+        const y = r * rowH;
+        const off = (r % 2) * (colW * 0.5);
+        for (let col = -1; col <= Math.ceil(s / colW); col++) {
+          const x = col * colW + off;
+          const h1 = _bfHash(col + r * 19, 211);
+          const h2 = _bfHash(col * 3 + r * 29, 223);
+          const lum = 208 + (h1 - 0.5) * 34;
+          const warm = (h2 - 0.5) * 14;
+          const rr = Math.max(120, Math.min(246, Math.round(lum + warm)));
+          const gg = Math.max(115, Math.min(242, Math.round(lum - 4 + warm * 0.35)));
+          const bb = Math.max(110, Math.min(238, Math.round(lum - 10 - warm * 0.45)));
+          c.fillStyle = `rgb(${rr},${gg},${bb})`;
+          c.fillRect(x + gap * 0.5, y + gap * 0.5, colW - gap, rowH - gap);
+          // Subtle fired-brick top edge light & bottom shadow lip
+          c.fillStyle = 'rgba(255,250,242,0.10)';
+          c.fillRect(x + gap * 0.5, y + gap * 0.5, colW - gap, 2);
+          c.fillStyle = 'rgba(26,20,18,0.16)';
+          c.fillRect(x + gap * 0.5, y + rowH - gap * 0.5 - 2, colW - gap, 2);
+        }
+      }
+      _bfDrawRainAndDirt(c, s, 239, 50, 0.11);
+      _bfApplyGrit(c, s, 20, 251);
+    }, true, ctx);
+
+    // 3. Muted stucco / plaster (trowel mottling, hairline cracks, rain streaks)
+    const wallStucco = _makeShared512Tex((c, s) => {
+      c.fillStyle = '#dad6cd';
+      c.fillRect(0, 0, s, s);
+      for (let i = 0; i < 260; i++) {
+        const sx = _bfHash(i, 307) * s;
+        const sy = _bfHash(i, 313) * s;
+        const sr = 8 + _bfHash(i, 331) * 30;
+        c.fillStyle = _bfHash(i, 347) > 0.5 ? 'rgba(255,252,244,0.06)' : 'rgba(54,48,40,0.07)';
+        if (c.beginPath && c.arc) {
+          c.beginPath(); c.arc(sx, sy, sr, 0, Math.PI * 2); c.fill();
+        } else {
+          c.fillRect(sx - sr * 0.5, sy - sr * 0.5, sr, sr);
+        }
+      }
+      // Subtle plaster hairline cracks
+      if (c.beginPath && c.moveTo && c.lineTo && c.stroke) {
+        c.strokeStyle = 'rgba(46,42,38,0.16)';
+        c.lineWidth = 1.4;
+        for (let i = 0; i < 9; i++) {
+          const x0 = _bfHash(i, 359) * s, y0 = _bfHash(i, 367) * s;
+          c.beginPath(); c.moveTo(x0, y0);
+          c.lineTo(x0 + (_bfHash(i, 373) - 0.5) * 36, y0 + 22 + _bfHash(i, 379) * 48);
+          c.stroke();
+        }
+      }
+      _bfDrawRainAndDirt(c, s, 389, 55, 0.11);
+      _bfApplyGrit(c, s, 22, 397);
+    }, true, ctx);
+
+    // 4. Utilitarian cinderblock / CMU concrete (Band 3 warehouses/garages & foundation plinths)
+    const wallCinderblock = _makeShared512Tex((c, s) => {
+      c.fillStyle = '#828588'; // recessed concrete mortar joint
+      c.fillRect(0, 0, s, s);
+      const rowH = 32, colW = 64, gap = 3;
+      for (let r = 0; r < Math.ceil(s / rowH); r++) {
+        const y = r * rowH;
+        const off = (r % 2) * (colW * 0.5);
+        for (let col = -1; col <= Math.ceil(s / colW); col++) {
+          const x = col * colW + off;
+          const v = Math.round(202 + (_bfHash(col + r * 23, 419) - 0.5) * 24);
+          c.fillStyle = `rgb(${v},${v + 1},${v + 2})`;
+          c.fillRect(x + gap * 0.5, y + gap * 0.5, colW - gap, rowH - gap);
+          // Subtle aggregate mottling & top/bottom relief
+          c.fillStyle = 'rgba(255,255,255,0.08)';
+          c.fillRect(x + gap * 0.5, y + gap * 0.5, colW - gap, 2);
+          c.fillStyle = 'rgba(24,26,28,0.14)';
+          c.fillRect(x + gap * 0.5, y + rowH - gap * 0.5 - 2, colW - gap, 2);
+        }
+      }
+      // Subtle industrial vertical control seam
+      c.fillStyle = 'rgba(30,33,36,0.34)';
+      c.fillRect(255, 0, 3, s);
+      _bfDrawRainAndDirt(c, s, 439, 65, 0.13);
+      _bfApplyGrit(c, s, 24, 449);
+    }, true, ctx);
+
+    // 5. Dark tar-and-gravel flat roof membrane (with patched seams & drainage rings)
+    const roofTarGravel = _makeShared512Tex((c, s) => {
+      c.fillStyle = '#b4b7ba'; // neutral mid-light so dark roofCol tints stay rich & matte
+      c.fillRect(0, 0, s, s);
+      // Rolled bitumen membrane lap seams
+      for (let y = 0; y < s; y += 128) {
+        const dv = Math.round((_bfHash(y, 503) - 0.5) * 14);
+        c.fillStyle = `rgb(${176 + dv},${178 + dv},${181 + dv})`;
+        c.fillRect(0, y, s, 128);
+        c.fillStyle = 'rgba(22,24,28,0.34)';
+        c.fillRect(0, y, s, 4);
+        c.fillStyle = 'rgba(255,255,255,0.08)';
+        c.fillRect(0, y + 4, s, 2);
+      }
+      // Subtle rectangular tar repair patches
+      const patches = [[64, 44, 92, 68], [296, 176, 118, 84], [148, 344, 104, 72]];
+      for (let i = 0; i < patches.length; i++) {
+        const [px, py, pw, ph] = patches[i];
+        c.fillStyle = 'rgba(30,32,36,0.22)';
+        c.fillRect(px - 3, py - 3, pw + 6, ph + 6);
+        c.fillStyle = 'rgba(138,142,146,0.52)';
+        c.fillRect(px, py, pw, ph);
+      }
+      // Subtle standing-water drainage rings
+      if (c.createRadialGradient && c.beginPath && c.arc) {
+        for (let i = 0; i < 5; i++) {
+          const rx = _bfHash(i, 521) * s, ry = _bfHash(i, 541) * s;
+          const rad = 28 + _bfHash(i, 547) * 38;
+          const gr = c.createRadialGradient(rx, ry, 4, rx, ry, rad);
+          gr.addColorStop(0, 'rgba(24,26,28,0.22)');
+          gr.addColorStop(1, 'rgba(24,26,28,0)');
+          c.fillStyle = gr;
+          c.beginPath(); c.arc(rx, ry, rad, 0, Math.PI * 2); c.fill();
+        }
+      }
+      // Fine gravel ballast pebbles
+      for (let i = 0; i < 900; i++) {
+        const gx = _bfHash(i, 557) * s, gy = _bfHash(i, 563) * s;
+        const bright = _bfHash(i, 569) > 0.5;
+        c.fillStyle = bright ? 'rgba(235,236,238,0.16)' : 'rgba(24,26,28,0.22)';
+        c.fillRect(gx, gy, 2, 2);
+      }
+      _bfApplyGrit(c, s, 28, 577);
+    }, true, ctx);
+
+    // 6. Muted matte 3-tab architectural asphalt shingles (for pitched roofs)
+    const roofShingle = _makeShared512Tex((c, s) => {
+      c.fillStyle = '#aeb3b8';
+      c.fillRect(0, 0, s, s);
+      const rowH = 32, tabW = 64;
+      for (let r = 0; r < Math.ceil(s / rowH); r++) {
+        const y = r * rowH;
+        const off = (r % 2) * (tabW * 0.5);
+        for (let col = -1; col <= Math.ceil(s / tabW); col++) {
+          const x = col * tabW + off;
+          const v = Math.round(186 + (_bfHash(col + r * 17, 607) - 0.5) * 32);
+          c.fillStyle = `rgb(${v},${v + 1},${v + 3})`;
+          c.fillRect(x, y, tabW - 2, rowH - 3);
+          // Subtle mineral-granule horizontal streak across shingle tab
+          c.fillStyle = 'rgba(255,255,255,0.06)';
+          c.fillRect(x, y + 6, tabW - 2, 6);
+          // Vertical tab slot cutout
+          c.fillStyle = 'rgba(18,20,24,0.48)';
+          c.fillRect(x + tabW - 2, y + 8, 2, rowH - 8);
+        }
+        // Crisp dark shadow lip beneath each shingle course
+        c.fillStyle = 'rgba(16,18,22,0.44)';
+        c.fillRect(0, y + rowH - 3, s, 3);
+      }
+      _bfDrawRainAndDirt(c, s, 619, 40, 0.06);
+      _bfApplyGrit(c, s, 22, 631);
+    }, true, ctx);
+
+    // Shared window pane drawer (2x2 framed glazing with mullions, sky tint, and subtle blinds/curtains)
+    function _drawWindowAtlas(c, s, warmInterior) {
+      // Dark architectural window frame perimeter
+      c.fillStyle = '#24292e';
+      c.fillRect(0, 0, s, s);
+      const pad = 16, mid = 12;
+      const paneW = (s - pad * 2 - mid) * 0.5;
+      const paneH = (s - pad * 2 - mid) * 0.5;
+      const panes = [
+        [pad, pad, 0],
+        [pad + paneW + mid, pad, 1],
+        [pad, pad + paneH + mid, 2],
+        [pad + paneW + mid, pad + paneH + mid, 3],
+      ];
+      for (let i = 0; i < panes.length; i++) {
+        const [px, py, idx] = panes[i];
+        // Base glass with subtle top-to-bottom sky reflection tint
+        if (c.createLinearGradient) {
+          const gg = c.createLinearGradient(px, py, px, py + paneH);
+          if (warmInterior) {
+            gg.addColorStop(0.0, '#445966'); // subtle cool sky glaze at top
+            gg.addColorStop(0.36, '#3b3730');
+            gg.addColorStop(1.0, idx === 1 ? '#5b462e' : '#705536'); // subdued lived-in interior warmth
+          } else {
+            gg.addColorStop(0.0, '#4d6678'); // crisp overcast sky reflection tint
+            gg.addColorStop(0.45, '#2b3d4a');
+            gg.addColorStop(1.0, '#1a252e'); // dark interior depth
+          }
+          c.fillStyle = gg;
+        } else {
+          c.fillStyle = warmInterior ? '#5c4932' : '#263642';
+        }
+        c.fillRect(px, py, paneW, paneH);
+
+        // Subtle interior curtain / venetian blind variation per pane
+        if (idx === 0 || idx === 3) {
+          // Venetian blind slats pulled partway down
+          const blindH = paneH * (idx === 0 ? 0.42 : 0.28);
+          c.fillStyle = warmInterior ? 'rgba(182,164,132,0.22)' : 'rgba(148,162,172,0.16)';
+          for (let by = py + 4; by < py + blindH; by += 10) {
+            c.fillRect(px + 2, by, paneW - 4, 4);
+          }
+        } else if (idx === 1) {
+          // Soft fabric curtain panel tucked to right edge
+          c.fillStyle = warmInterior ? 'rgba(156,134,104,0.24)' : 'rgba(102,118,128,0.18)';
+          c.fillRect(px + paneW * 0.72, py, paneW * 0.28, paneH);
+          c.fillStyle = 'rgba(18,22,26,0.24)';
+          c.fillRect(px + paneW * 0.72, py, 3, paneH);
+        } else {
+          // Subtle interior shadow shelf / curtain at left edge
+          c.fillStyle = warmInterior ? 'rgba(140,118,90,0.20)' : 'rgba(90,104,114,0.14)';
+          c.fillRect(px, py, paneW * 0.24, paneH);
+        }
+
+        // Subtle diagonal sky reflection sheen across glass
+        if (c.beginPath && c.moveTo && c.lineTo && c.closePath) {
+          c.fillStyle = 'rgba(196,218,232,0.09)';
+          c.beginPath();
+          c.moveTo(px + paneW * 0.12, py);
+          c.lineTo(px + paneW * 0.48, py);
+          c.lineTo(px + paneW * 0.18, py + paneH);
+          c.lineTo(px, py + paneH);
+          c.closePath();
+          c.fill();
+        }
+
+        // Inner sash bevel highlight & shadow
+        c.strokeStyle = 'rgba(18,22,26,0.55)';
+        c.lineWidth = 3;
+        if (c.strokeRect) c.strokeRect(px + 1.5, py + 1.5, paneW - 3, paneH - 3);
+      }
+      // Thin metallic highlight along outer frame & center mullions
+      c.fillStyle = 'rgba(150,162,170,0.24)';
+      c.fillRect(pad - 2, pad + paneH, s - pad * 2 + 4, 2);
+      c.fillRect(pad + paneW, pad - 2, 2, s - pad * 2 + 4);
+      _bfApplyGrit(c, s, 8, warmInterior ? 719 : 709);
+    }
+
+    // 7. Crisp dark reflective architectural window panes (filler & cool town windows)
+    const windowFacade = _makeShared512Tex((c, s) => _drawWindowAtlas(c, s, false), true, ctx);
+    // 8. Subdued warm lived-in storefront/cottage glazing (same dark frames + sky tint)
+    const windowWarm = _makeShared512Tex((c, s) => _drawWindowAtlas(c, s, true), true, ctx);
+
+    // 9. Muted galvanized / brushed metal (rooftop AC units, vents, parapet flashing)
+    const metalGalvanized = _makeShared512Tex((c, s) => {
+      c.fillStyle = '#c2c8cc';
+      c.fillRect(0, 0, s, s);
+      // Galvanized zinc spangle patches
+      for (let i = 0; i < 180; i++) {
+        const sx = _bfHash(i, 809) * s, sy = _bfHash(i, 821) * s;
+        const sw = 10 + _bfHash(i, 827) * 28, sh = 8 + _bfHash(i, 839) * 24;
+        c.fillStyle = _bfHash(i, 853) > 0.5 ? 'rgba(244,248,252,0.08)' : 'rgba(54,60,66,0.09)';
+        c.fillRect(sx, sy, sw, sh);
+      }
+      // Fine horizontal brushed streaks
+      for (let y = 0; y < s; y += 3) {
+        c.fillStyle = _bfHash(y, 863) > 0.5 ? 'rgba(255,255,255,0.05)' : 'rgba(40,46,52,0.05)';
+        c.fillRect(0, y, s, 1.5);
+      }
+      // Sheet-metal panel seams & corner rivets
+      c.fillStyle = 'rgba(34,38,42,0.34)';
+      c.fillRect(0, 255, s, 3);
+      c.fillRect(255, 0, 3, s);
+      c.fillStyle = 'rgba(240,244,248,0.22)';
+      c.fillRect(0, 258, s, 2);
+      c.fillRect(258, 0, 2, s);
+      for (const rx of [16, 240, 272, 496]) {
+        for (const ry of [16, 240, 272, 496]) {
+          c.fillStyle = 'rgba(36,40,44,0.45)';
+          c.fillRect(rx - 2, ry - 2, 4, 4);
+        }
+      }
+      // Subtle louvered HVAC intake slats in lower panel
+      for (let ly = 310; ly < 460; ly += 14) {
+        c.fillStyle = 'rgba(24,28,32,0.42)';
+        c.fillRect(42, ly, 172, 5);
+        c.fillStyle = 'rgba(235,240,244,0.16)';
+        c.fillRect(42, ly + 5, 172, 2);
+      }
+      _bfApplyGrit(c, s, 14, 877);
+    }, true, ctx);
+
+    _bandFacadeTexCache = {
+      wallClapboard,
+      wallBrick,
+      wallStucco,
+      wallCinderblock,
+      roofTarGravel,
+      roofShingle,
+      windowFacade,
+      windowWarm,
+      metalGalvanized,
+    };
+    return _bandFacadeTexCache;
+  }
+
+  function disposeBandFacadeTextures() {
+    if (!_bandFacadeTexCache) return;
+    const keys = Object.keys(_bandFacadeTexCache);
+    for (let i = 0; i < keys.length; i++) {
+      const tex = _bandFacadeTexCache[keys[i]];
+      if (tex && typeof tex.dispose === 'function') {
+        try { tex.dispose(); } catch (_) {}
+      }
+    }
+    _bandFacadeTexCache = null;
+  }
+
+  // ---- Weathered 512px Procedural Town Materials (reusing shared cached textures) ----
   function _buildTownMaterials(sharedMats, ctx) {
     const makeTex = ctx.makeCanvasTex;
     const grit = ctx.applyGrit;
     const hash = ctx.hash;
     const track = m => { ctx.materials.push(m); return m; };
-
-    function _makeSidingMat(baseHex, lineHex, seed, tintHex) {
-      const map = makeTex(512, (c, s) => {
-        c.fillStyle = baseHex;
-        c.fillRect(0, 0, s, s);
-        const plankH = 32;
-        for (let y = 0; y < s; y += plankH) {
-          const v = (hash(y, seed) - 0.5) * 14;
-          c.fillStyle = v > 0 ? `rgba(255,252,244,${v / 255})` : `rgba(22,26,30,${-v / 255})`;
-          c.fillRect(0, y, s, plankH);
-          // Lap shadow along bottom edge of each clapboard
-          const grad = c.createLinearGradient(0, y + plankH - 8, 0, y + plankH);
-          grad.addColorStop(0, 'rgba(0,0,0,0)');
-          grad.addColorStop(1, lineHex);
-          c.fillStyle = grad;
-          c.fillRect(0, y + plankH - 8, s, 8);
-          // Subtle vertical butt-joint seam
-          const jx = Math.floor(hash(y * 3, seed + 11) * s);
-          c.fillStyle = 'rgba(20,22,24,0.28)';
-          c.fillRect(jx, y, 2, plankH);
-        }
-        // Mild weathering streaks
-        for (let i = 0; i < 80; i++) {
-          const wx = hash(i, seed + 31) * s;
-          const wy = hash(i, seed + 47) * s;
-          c.fillStyle = 'rgba(38,36,30,0.08)';
-          c.fillRect(wx, wy, 3 + hash(i, seed + 53) * 8, 18 + hash(i, seed + 61) * 44);
-        }
-        grit(c, s, 18, seed);
-      }, true, 1, 1);
-      return track(new THREE.MeshStandardMaterial({
-        map, bumpMap: map, bumpScale: 0.022,
-        color: tintHex || 0xffffff, roughness: 0.90, metalness: 0.02,
-      }));
-    }
-
-    function _makeBrickMat(baseRGB, mortarHex, seed) {
-      const map = makeTex(512, (c, s) => {
-        c.fillStyle = mortarHex;
-        c.fillRect(0, 0, s, s);
-        const rowH = 24, colW = 64, gap = 3;
-        for (let r = 0; r < Math.ceil(s / rowH); r++) {
-          const y = r * rowH;
-          const off = (r % 2) * (colW * 0.5);
-          for (let col = -1; col <= Math.ceil(s / colW); col++) {
-            const x = col * colW + off;
-            const h = hash(col + r * 17, seed);
-            const dv = Math.floor((h - 0.5) * 32);
-            const rr = Math.max(0, Math.min(255, baseRGB[0] + dv));
-            const gg = Math.max(0, Math.min(255, baseRGB[1] + Math.floor(dv * 0.78)));
-            const bb = Math.max(0, Math.min(255, baseRGB[2] + Math.floor(dv * 0.65)));
-            c.fillStyle = `rgb(${rr},${gg},${bb})`;
-            c.fillRect(x + gap * 0.5, y + gap * 0.5, colW - gap, rowH - gap);
-          }
-        }
-        // Subtle rainwater stain patches
-        for (let i = 0; i < 60; i++) {
-          const wx = hash(i, seed + 13) * s;
-          const wy = hash(i, seed + 29) * s;
-          c.fillStyle = 'rgba(28,24,22,0.11)';
-          c.fillRect(wx, wy, 10 + hash(i, seed + 41) * 28, 22 + hash(i, seed + 59) * 55);
-        }
-        grit(c, s, 22, seed + 7);
-      }, true, 1, 1);
-      return track(new THREE.MeshStandardMaterial({
-        map, bumpMap: map, bumpScale: 0.028,
-        color: 0xffffff, roughness: 0.93, metalness: 0.02,
-      }));
-    }
-
-    function _makeStuccoMat(baseHex, seed) {
-      const map = makeTex(512, (c, s) => {
-        c.fillStyle = baseHex;
-        c.fillRect(0, 0, s, s);
-        for (let i = 0; i < 240; i++) {
-          const sx = hash(i, seed + 3) * s;
-          const sy = hash(i, seed + 17) * s;
-          const sr = 8 + hash(i, seed + 31) * 28;
-          c.fillStyle = hash(i, seed + 43) > 0.5 ? 'rgba(255,250,240,0.05)' : 'rgba(54,48,40,0.07)';
-          c.beginPath(); c.arc(sx, sy, sr, 0, Math.PI * 2); c.fill();
-        }
-        // Subtle hairline cracks & drip weathering
-        c.strokeStyle = 'rgba(42,38,34,0.18)';
-        c.lineWidth = 1.5;
-        for (let i = 0; i < 8; i++) {
-          const x0 = hash(i, seed + 71) * s, y0 = hash(i, seed + 83) * s;
-          c.beginPath(); c.moveTo(x0, y0);
-          c.lineTo(x0 + (hash(i, seed + 89) - 0.5) * 40, y0 + 25 + hash(i, seed + 97) * 50);
-          c.stroke();
-        }
-        grit(c, s, 24, seed);
-      }, true, 1, 1);
-      return track(new THREE.MeshStandardMaterial({
-        map, bumpMap: map, bumpScale: 0.018,
-        color: 0xffffff, roughness: 0.94, metalness: 0.0,
-      }));
-    }
+    const shared = getBandFacadeTextures(ctx) || {};
 
     function _makeAwningMat(colA, colB, seed) {
       const map = makeTex(256, (c, s) => {
@@ -348,48 +706,6 @@
       grit(c, s, 16, 839);
     }, true, 1, 1);
 
-    // Precast industrial concrete panels (visual bridge to brutalist city at z = 210)
-    const precastMap = makeTex(512, (c, s) => {
-      c.fillStyle = '#7e8284';
-      c.fillRect(0, 0, s, s);
-      for (let x = 0; x < s; x += 128) {
-        const shade = (hash(x, 907) - 0.5) * 14;
-        c.fillStyle = shade > 0 ? `rgba(255,255,255,${shade / 255})` : `rgba(0,0,0,${-shade / 255})`;
-        c.fillRect(x, 0, 128, s);
-        c.fillStyle = 'rgba(34,37,40,0.52)';
-        c.fillRect(x, 0, 3, s);
-      }
-      for (let y = 0; y < s; y += 256) {
-        c.fillStyle = 'rgba(34,37,40,0.44)';
-        c.fillRect(0, y, s, 3);
-      }
-      // Subtle soot brow streak at top
-      const sg = c.createLinearGradient(0, 0, 0, 96);
-      sg.addColorStop(0, 'rgba(32,34,36,0.22)');
-      sg.addColorStop(1, 'rgba(32,34,36,0)');
-      c.fillStyle = sg;
-      c.fillRect(0, 0, s, 96);
-      grit(c, s, 24, 919);
-    }, true, 1, 1);
-
-    // Weathered dark shingle / standing-seam roof
-    const roofMap = makeTex(512, (c, s) => {
-      c.fillStyle = '#3a3f44';
-      c.fillRect(0, 0, s, s);
-      for (let y = 0; y < s; y += 32) {
-        const dv = Math.floor((hash(y, 941) - 0.5) * 14);
-        c.fillStyle = `rgb(${58 + dv},${62 + dv},${66 + dv})`;
-        c.fillRect(0, y, s, 30);
-        c.fillStyle = 'rgba(18,20,22,0.55)';
-        c.fillRect(0, y + 30, s, 2);
-        for (let x = (y % 64 === 0 ? 0 : 24); x < s; x += 48) {
-          c.fillStyle = 'rgba(20,22,25,0.42)';
-          c.fillRect(x, y, 2, 32);
-        }
-      }
-      grit(c, s, 16, 953);
-    }, true, 1, 1);
-
     // Procedural chain-link fence alpha mesh
     const chainTex = makeTex(128, (c, s) => {
       c.clearRect(0, 0, s, s);
@@ -402,57 +718,81 @@
       }
     }, true, 1, 1);
 
+    const _clapMat = (hex) => track(new THREE.MeshStandardMaterial({
+      map: shared.wallClapboard, bumpMap: shared.wallClapboard, bumpScale: 0.022,
+      color: hex, roughness: 0.89, metalness: 0.02,
+    }));
+    const _brickMat = (hex) => track(new THREE.MeshStandardMaterial({
+      map: shared.wallBrick, bumpMap: shared.wallBrick, bumpScale: 0.028,
+      color: hex, roughness: 0.92, metalness: 0.02,
+    }));
+    const _stuccoMat = (hex) => track(new THREE.MeshStandardMaterial({
+      map: shared.wallStucco, bumpMap: shared.wallStucco, bumpScale: 0.020,
+      color: hex, roughness: 0.93, metalness: 0.01,
+    }));
+
     return {
-      clapboardCream: _makeSidingMat('#c8c1b0', 'rgba(34,32,28,0.34)', 101),
-      clapboardSlate: _makeSidingMat('#8a98a0', 'rgba(24,30,36,0.36)', 131),
-      clapboardCedar: _makeSidingMat('#8f755a', 'rgba(32,22,14,0.38)', 157),
-      clapboardOlive: _makeSidingMat('#7b8270', 'rgba(26,30,22,0.36)', 179),
-      brickRed:       _makeBrickMat([140, 82, 66], '#8f8b82', 211),
-      brickBuff:      _makeBrickMat([164, 148, 122], '#9b968c', 239),
-      stuccoWarm:     _makeStuccoMat('#c4b79e', 269),
-      stuccoSage:     _makeStuccoMat('#8c9888', 293),
-      stuccoOchre:    _makeStuccoMat('#bfa984', 317),
+      clapboardCream: _clapMat(0xd4cdc0),
+      clapboardSlate: _clapMat(0x98a6ae),
+      clapboardCedar: _clapMat(0x9e8266),
+      clapboardOlive: _clapMat(0x888f7c),
+      brickRed:       _brickMat(0xbe6d56),
+      brickBuff:      _brickMat(0xd4c2a4),
+      stuccoWarm:     _stuccoMat(0xd0c4ac),
+      stuccoSage:     _stuccoMat(0x98a494),
+      stuccoOchre:    _stuccoMat(0xccba96),
       concretePrecast: track(new THREE.MeshStandardMaterial({
-        map: precastMap, bumpMap: precastMap, bumpScale: 0.022,
-        color: 0xd0d4d6, roughness: 0.94, metalness: 0.02,
+        map: shared.wallCinderblock, bumpMap: shared.wallCinderblock, bumpScale: 0.024,
+        color: 0xa4a9ad, roughness: 0.93, metalness: 0.02,
+      })),
+      foundationConc: track(new THREE.MeshStandardMaterial({
+        map: shared.wallCinderblock, bumpMap: shared.wallCinderblock, bumpScale: 0.026,
+        color: 0x565a5e, roughness: 0.94, metalness: 0.02,
       })),
       corrugatedMetal: track(new THREE.MeshStandardMaterial({
         map: corrMap, bumpMap: corrMap, bumpScale: 0.024,
-        color: 0xbac2c6, roughness: 0.66, metalness: 0.54,
+        color: 0xbac2c6, roughness: 0.62, metalness: 0.56,
       })),
       corrugatedDoor: track(new THREE.MeshStandardMaterial({
         map: corrMap, bumpMap: corrMap, bumpScale: 0.020,
-        color: 0x7b8388, roughness: 0.62, metalness: 0.48,
+        color: 0x7b8388, roughness: 0.60, metalness: 0.48,
+      })),
+      metalGalv: track(new THREE.MeshStandardMaterial({
+        map: shared.metalGalvanized, bumpMap: shared.metalGalvanized, bumpScale: 0.014,
+        color: 0xbac2c6, roughness: 0.46, metalness: 0.60, envMapIntensity: 1.12,
       })),
       roofShingle: track(new THREE.MeshStandardMaterial({
-        map: roofMap, bumpMap: roofMap, bumpScale: 0.024,
-        color: 0xd0d4d8, roughness: 0.92, metalness: 0.04,
+        map: shared.roofShingle, bumpMap: shared.roofShingle, bumpScale: 0.026,
+        color: 0x60666c, roughness: 0.91, metalness: 0.03,
       })),
       roofFlat: track(new THREE.MeshStandardMaterial({
-        color: 0x484d50, roughness: 0.95, metalness: 0.03,
+        map: shared.roofTarGravel, bumpMap: shared.roofTarGravel, bumpScale: 0.020,
+        color: 0x5a5f64, roughness: 0.94, metalness: 0.03,
       })),
       plinthConc: sharedMats.concreteMat,
       timber:     sharedMats.timberMat,
       steel:      sharedMats.steelMat,
       trimWood: track(new THREE.MeshStandardMaterial({
-        color: 0xb8b2a4, roughness: 0.86, metalness: 0.02,
+        color: 0xb8b2a4, roughness: 0.87, metalness: 0.02,
       })),
       trimDark: track(new THREE.MeshStandardMaterial({
-        color: 0x2e3439, roughness: 0.68, metalness: 0.44,
+        color: 0x2e3439, roughness: 0.66, metalness: 0.42,
       })),
       doorWood: track(new THREE.MeshStandardMaterial({
-        color: 0x5c4332, roughness: 0.82, metalness: 0.05,
+        color: 0x5c4332, roughness: 0.84, metalness: 0.04,
       })),
       dinerTeal: track(new THREE.MeshStandardMaterial({
-        color: 0x4a7578, roughness: 0.62, metalness: 0.24,
+        color: 0x4a7578, roughness: 0.58, metalness: 0.24,
       })),
       glassWarm: track(new THREE.MeshStandardMaterial({
-        color: 0xd8a866, emissive: 0x6e461d, emissiveIntensity: 0.72,
-        roughness: 0.18, metalness: 0.16,
+        map: shared.windowWarm, color: 0xe6d8c4,
+        emissive: 0x4d341a, emissiveIntensity: 0.24,
+        roughness: 0.18, metalness: 0.22, envMapIntensity: 1.28,
       })),
       glassCool: track(new THREE.MeshStandardMaterial({
-        color: 0x556873, emissive: 0x1e2c35, emissiveIntensity: 0.34,
-        roughness: 0.16, metalness: 0.30,
+        map: shared.windowFacade, color: 0xbacbd6,
+        emissive: 0x16222a, emissiveIntensity: 0.10,
+        roughness: 0.16, metalness: 0.28, envMapIntensity: 1.38,
       })),
       awningRust:     _makeAwningMat('#8c4538', '#c6beb0', 401),
       awningSage:     _makeAwningMat('#496352', '#c0bcb0', 419),
@@ -529,7 +869,8 @@
     if (w >= 1.5) {
       B.addBox(frameKey, pMat, x, y, zFace + dir * 0.045, 0.06, h - t * 2, 0.08);
     }
-    // Window sill projecting cleanly
+    // Thin projecting header/lintel strip above frame + window sill below
+    B.addBox(sillKey || 'trimWood', pMat, x, y + h * 0.5 + 0.03, zFace + dir * 0.075, w + 0.14, 0.075, 0.16);
     B.addBox(sillKey || 'trimWood', pMat, x, y - h * 0.5 - 0.04, zFace + dir * 0.09, w + 0.18, 0.09, 0.22);
     // Glass pane tucked behind outer frame edge
     B.addBox(glassKey, pMat, x, y, zFace + dir * 0.012, w - t * 1.8, h - t * 1.8, 0.03);
@@ -581,14 +922,14 @@
   }
 
   function _addRooftopHVAC(B, pMat, x, roofY, z, w, h, d) {
-    B.addBox('corrugatedMetal', pMat, x, roofY + h * 0.5, z, w, h, d);
+    B.addBox('metalGalv', pMat, x, roofY + h * 0.5, z, w, h, d);
     B.addBox('trimDark', pMat, x, roofY + h + 0.05, z, w * 0.88, 0.10, d * 0.88);
-    B.addCyl('steel', pMat, x + w * 0.25, roofY + h + 0.22, z, 0.22, 0.24, 0.34, 8);
+    B.addCyl('metalGalv', pMat, x + w * 0.25, roofY + h + 0.22, z, 0.22, 0.24, 0.34, 8);
   }
 
   function _addPorch(B, pMat, x, baseY, zFace, w, proj, deckH, roofH, roofKey) {
-    // Timber deck & grounded footing skirt
-    B.addBox('plinthConc', pMat, x, baseY + deckH * 0.5 - 0.12, zFace + proj * 0.5, w + 0.06, deckH + 0.24, proj + 0.06);
+    // Timber deck & darker grounded concrete footing skirt
+    B.addBox('foundationConc', pMat, x, baseY + deckH * 0.5 - 0.12, zFace + proj * 0.5, w + 0.06, deckH + 0.24, proj + 0.06);
     B.addBox('timber', pMat, x, baseY + deckH + 0.04, zFace + proj * 0.5, w + 0.12, 0.08, proj + 0.12);
     // Front wooden step
     B.addBox('timber', pMat, x, baseY + deckH * 0.45, zFace + proj + 0.24, Math.min(2.2, w * 0.55), 0.12, 0.42);
@@ -676,13 +1017,149 @@
   // ---- Add building collider in parcel-local space ----
   function _addLocalCollider(parcelMat, yaw, cx, cy, cz, w, h, d, ctx) {
     const wp = new THREE.Vector3(cx, cy, cz).applyMatrix4(parcelMat);
-    ctx.addYawColliderBox(wp.x, wp.y, wp.z, w * 0.5, h * 0.5, d * 0.5, yaw);
+    return ctx.addYawColliderBox(wp.x, wp.y, wp.z, w * 0.5, h * 0.5, d * 0.5, yaw);
+  }
+
+  // ---- Interactive 3-Tier Support-Collapsible Canopy / Porch / Gantry ----
+  function _addCollapsibleCanopy(townGroup, townMats, pMat, yaw, ctx, spec) {
+    const lx = spec.cx || 0, lz = spec.cz || 0;
+    const w = spec.w || 6, d = spec.d || 4;
+    const roofY = spec.roofY || 3.8, roofH = spec.roofH || 0.42;
+    const baseY = spec.baseY || 0;
+    const colH = Math.max(1.4, roofY - baseY - roofH * 0.5);
+    const colW = spec.colW || 0.24;
+    const roofMat = townMats[spec.roofMatKey || 'trimDark'] || townMats.plinthConc;
+    const fasciaMat = townMats[spec.fasciaMatKey || 'dinerTeal'] || roofMat;
+    const colMat = townMats[spec.colMatKey || 'steel'] || townMats.trimDark;
+
+    // World-space roof group so dynamic collapse moves it natively
+    const roofWorldPos = new THREE.Vector3(lx, roofY, lz).applyMatrix4(pMat);
+    const roofQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, 0, 'YXZ'));
+    const roofGroup = new THREE.Group();
+    roofGroup.name = 'COLLAPSIBLE_ROOF_' + spec.id;
+    roofGroup.position.copy(roofWorldPos);
+    roofGroup.quaternion.copy(roofQuat);
+
+    const deck = new THREE.Mesh(new THREE.BoxGeometry(w, roofH, d), roofMat);
+    deck.castShadow = true; deck.receiveShadow = true;
+    roofGroup.add(deck);
+
+    if (spec.fasciaMatKey) {
+      const fascia = new THREE.Mesh(new THREE.BoxGeometry(w + 0.14, roofH * 0.52, d + 0.14), fasciaMat);
+      fascia.position.y = roofH * 0.14;
+      fascia.castShadow = true;
+      roofGroup.add(fascia);
+    }
+    if (spec.underGlow) {
+      const glow = new THREE.Mesh(new THREE.BoxGeometry(w * 0.72, 0.05, d * 0.14), townMats.lampGlow);
+      glow.position.y = -roofH * 0.52;
+      roofGroup.add(glow);
+    }
+    townGroup.add(roofGroup);
+
+    const roofCol = ctx.addYawColliderBox(roofWorldPos.x, roofWorldPos.y, roofWorldPos.z, w * 0.5, roofH * 0.5, d * 0.5, yaw);
+
+    const colOffsets = spec.cols || [
+      [-w * 0.42, -d * 0.40], [w * 0.42, -d * 0.40],
+      [-w * 0.42,  d * 0.40], [w * 0.42,  d * 0.40],
+    ];
+    const supports = [];
+    for (let i = 0; i < colOffsets.length; i++) {
+      const cx = lx + colOffsets[i][0], cz = lz + colOffsets[i][1];
+      const colWP = new THREE.Vector3(cx, baseY + colH * 0.5, cz).applyMatrix4(pMat);
+      const colMesh = new THREE.Mesh(new THREE.BoxGeometry(colW, colH, colW), colMat);
+      colMesh.position.copy(colWP);
+      colMesh.quaternion.copy(roofQuat);
+      colMesh.castShadow = true; colMesh.receiveShadow = true;
+      townGroup.add(colMesh);
+
+      const cb = ctx.addColliderBox(colWP.x, colWP.y, colWP.z, Math.max(0.16, colW * 0.65), colH * 0.5, Math.max(0.16, colW * 0.65), 0, true);
+      supports.push({
+        id: spec.id + '_col_' + i,
+        mesh: colMesh,
+        worldPos: colWP,
+        halfExtents: new THREE.Vector3(Math.max(0.18, colW * 0.7), colH * 0.5, Math.max(0.18, colW * 0.7)),
+        yaw,
+        colliderBody: cb,
+        mass: spec.colMass || 55,
+        hp: spec.colHp || 40,
+      });
+    }
+
+    if (typeof registerSupportStructure === 'function') {
+      registerSupportStructure({
+        id: spec.id,
+        parcelId: spec.parcelId,
+        label: spec.label || spec.id,
+        collapseRatio: spec.collapseRatio !== undefined ? spec.collapseRatio : 0.5,
+        roofGroup,
+        roofPos: roofWorldPos,
+        roofQuat,
+        roofHalfExtents: new THREE.Vector3(w * 0.5, roofH * 0.5, d * 0.5),
+        roofMass: spec.roofMass || 680,
+        roofYaw: yaw,
+        roofColliderBody: roofCol,
+        supports,
+      });
+    }
+  }
+
+  // ---- Interactive Explosive Gas Pump Island (Band 2 & Band 3 stations) ----
+  function _addExplosiveGasPump(townGroup, townMats, pMat, yaw, ctx, id, parcelId, lx, lz) {
+    const wp = new THREE.Vector3(lx, 0.92, lz).applyMatrix4(pMat);
+    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, 0, 'YXZ'));
+    const g = new THREE.Group();
+    g.name = 'GAS_PUMP_' + id;
+    g.position.copy(wp);
+    g.quaternion.copy(q);
+
+    const body = new THREE.Mesh(new THREE.BoxGeometry(0.76, 1.56, 0.54), townMats.awningRust);
+    body.position.y = -0.06;
+    body.castShadow = true; body.receiveShadow = true;
+    const cap = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.22, 0.60), townMats.trimDark);
+    cap.position.y = 0.78;
+    const screen = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.36, 0.56), townMats.glassWarm);
+    screen.position.y = 0.36;
+    const plinth = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.22, 0.96), townMats.plinthConc);
+    plinth.position.y = -0.82;
+    g.add(body, cap, screen, plinth);
+    townGroup.add(g);
+
+    const cb = ctx.addColliderBox(wp.x, wp.y, wp.z, 0.48, 0.92, 0.42, 0, true);
+    if (typeof registerBreakableSurface === 'function') {
+      registerBreakableSurface({
+        id,
+        parcelId,
+        label: 'Fuel Pump',
+        kind: 'gas_pump',
+        mesh: g,
+        worldPos: wp,
+        halfExtents: new THREE.Vector3(0.46, 0.92, 0.40),
+        yaw,
+        colliderBody: cb,
+        hp: 30,
+        mass: 90,
+      });
+    }
+  }
+
+  // ---- Low waist-high brick/concrete cover wall (Band 2 parks & Band 3 utility edge) ----
+  function _addLowCoverWall(B, pMat, yaw, x0, z0, x1, z1, h, matKey, ctx) {
+    const dx = x1 - x0, dz = z1 - z0;
+    const len = Math.hypot(dx, dz);
+    if (len < 0.5) return;
+    const cx = (x0 + x1) * 0.5, cz = (z0 + z1) * 0.5;
+    const ang = -Math.atan2(dz, dx);
+    B.addBox(matKey || 'plinthConc', pMat, cx, h * 0.5, cz, len, h, 0.36, 0, ang, 0);
+    B.addBox('plinthConc', pMat, cx, h + 0.05, cz, len + 0.08, 0.10, 0.44, 0, ang, 0);
+    const wp = new THREE.Vector3(cx, h * 0.5, cz).applyMatrix4(pMat);
+    ctx.addYawColliderBox(wp.x, wp.y, wp.z, len * 0.5, h * 0.5, 0.22, yaw + ang);
   }
 
   // =========================================================================
-  // BESPOKE ARCHITECTURAL BUILDERS FOR ALL 13 PARCELS (ZERO CLONE BOXES)
+  // BESPOKE ARCHITECTURAL BUILDERS FOR ALL BAND 1-3 PARCELS (ZERO CLONE BOXES)
   // =========================================================================
-  function _populateParcels(townGroup, B, signGroup, ctx) {
+  function _populateParcels(townGroup, B, signGroup, ctx, townMats) {
     if (typeof SOUTH_RIVER_TOWN_PARCELS === 'undefined') return { summary: [], foundationShrubs: [] };
     const builtSummary = [];
     const foundationShrubs = [];
@@ -721,7 +1198,7 @@
           // Set toward east-front of lot with wooden porch & fenced backyard
           const bx = -2.2, bz = 0.2, bw = 10.6, bd = 7.4, bh = 3.7;
           const plinth = 0.34;
-          B.addBox('plinthConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.18, plinth + 0.28, bd + 0.18);
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.18, plinth + 0.28, bd + 0.18);
           B.addBox('clapboardCream', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
           // Modest boomtown false-front wooden parapet + pitched tin roof behind it
           B.addBox('clapboardCream', pMat, bx, plinth + bh + 0.55, bz + bd * 0.5 - 0.18, bw + 0.12, 1.10, 0.36);
@@ -746,10 +1223,14 @@
 
           _addLocalCollider(pMat, yaw, bx, plinth + bh * 0.5, bz, bw, bh + plinth + 1.1, bd, ctx);
           _addLocalCollider(pMat, yaw, 6.8, 1.3, -2.0, 3.6, 2.6, 2.8, ctx);
+          if (typeof registerStoryProtectedZone === 'function') {
+            const wp = new THREE.Vector3(bx, plinth + bh * 0.5, bz).applyMatrix4(pMat);
+            registerStoryProtectedZone({ id: 'story_RF-01', parcelId: 'RF-01', label: 'Riverbend Provisions', x: wp.x, y: wp.y, z: wp.z, w: bw, h: bh + 1.2, d: bd, yaw });
+          }
           _addFoundationSoil(pMat, bx, bz, bw, bd);
           _addFoundationSoil(pMat, 6.8, -2.0, 3.6, 2.8);
           for (const [sx, sz, sc] of [[-7.9, 1.8, 0.72], [-7.9, -1.6, 0.65], [-5.2, -4.0, 0.78], [2.4, -4.0, 0.68], [9.2, -3.2, 0.75], [9.6, -5.2, 0.85], [-9.4, -5.2, 0.80]]) _addShrub(pMat, sx, sz, sc);
-          builtSummary.push('RF-01: Riverbend Provisions (1-story clapboard neighborhood shop + porch, yard shed, wood fence)');
+          builtSummary.push('RF-01: Riverbend Provisions [story_protected] (1F clapboard shop + surface havoc)');
           break;
         }
 
@@ -757,14 +1238,21 @@
           // Modest pale-slate gabled cottage + brick chimney + wooden porch + backyard shed
           const bx = -2.4, bz = 0.0, bw = 9.6, bd = 7.0, bh = 3.25;
           const plinth = 0.36;
-          B.addBox('plinthConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.16, plinth + 0.28, bd + 0.16);
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.16, plinth + 0.28, bd + 0.16);
           B.addBox('clapboardSlate', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
           B.addGableRoof('roofShingle', 'clapboardSlate', pMat, bx, plinth + bh, bz, bw, bd, 2.05, 0.48, false);
           // Brick chimney rising cleanly on west gable
           B.addBox('brickRed', pMat, bx - bw * 0.5 + 0.35, plinth + bh * 0.5 + 1.25, bz - 0.8, 0.82, bh + 2.65, 0.82);
           B.addBox('plinthConc', pMat, bx - bw * 0.5 + 0.35, plinth + bh + 2.62, bz - 0.8, 0.94, 0.14, 0.94);
-          // Covered front porch
-          _addPorch(B, pMat, bx + 0.4, 0, bz + bd * 0.5, 6.8, 2.0, plinth, 2.75, 'roofShingle');
+          // Covered front porch deck + support-collapsible porch roof
+          _addPorch(B, pMat, bx + 0.4, 0, bz + bd * 0.5, 6.8, 2.0, plinth, 0);
+          _addCollapsibleCanopy(townGroup, townMats, pMat, yaw, ctx, {
+            id: 'sup_RF-02_porch', parcelId: 'RF-02', label: 'Cottage Porch Roof',
+            cx: bx + 0.4, cz: bz + bd * 0.5 + 1.0, w: 7.0, d: 2.1,
+            baseY: plinth, roofY: plinth + 2.82, roofH: 0.22, colW: 0.16,
+            roofMatKey: 'roofShingle', colMatKey: 'trimWood', roofMass: 290, colHp: 32,
+            cols: [[-3.1, 0.82], [-1.0, 0.82], [1.0, 0.82], [3.1, 0.82]],
+          });
           _addEntryDoor(B, pMat, bx + 0.4, plinth, bz + bd * 0.5, 1.12, 2.15, 'doorWood', false, false);
           _addRecessedWindow(B, pMat, bx - 2.6, plinth + 1.60, bz + bd * 0.5, 1.55, 1.35, 'trimWood', 'glassWarm', 'trimWood');
           _addRecessedWindow(B, pMat, bx + 2.8, plinth + 1.60, bz + bd * 0.5, 1.55, 1.35, 'trimWood', 'glassWarm', 'trimWood');
@@ -791,7 +1279,7 @@
           // Quiet weathered cedar riverfront cottage on 22x10m overlook lot (no fishing clutter)
           const bx = -1.6, bz = -0.3, bw = 9.4, bd = 5.8, bh = 3.15;
           const plinth = 0.34;
-          B.addBox('plinthConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.16, plinth + 0.28, bd + 0.16);
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.16, plinth + 0.28, bd + 0.16);
           B.addBox('clapboardCedar', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
           B.addGableRoof('roofShingle', 'clapboardCedar', pMat, bx, plinth + bh, bz, bw, bd, 1.85, 0.42, false);
           // Front modest timber porch facing Main Street + rear wooden river-overlook deck
@@ -802,7 +1290,7 @@
           _addRecessedWindow(B, pMat, bx + 2.2, plinth + 1.55, bz - bd * 0.5, 1.85, 1.35, 'trimWood', 'glassCool', 'trimWood', true);
           // Low rear deck overlooking the river (no fishing rods/signage)
           B.addBox('timber', pMat, bx + 1.2, plinth + 0.04, bz - bd * 0.5 - 0.85, 5.4, 0.10, 1.7);
-          B.addBox('plinthConc', pMat, bx + 1.2, plinth * 0.5 - 0.10, bz - bd * 0.5 - 0.85, 5.2, plinth + 0.20, 1.55);
+          B.addBox('foundationConc', pMat, bx + 1.2, plinth * 0.5 - 0.10, bz - bd * 0.5 - 0.85, 5.2, plinth + 0.20, 1.55);
           // Low chain-link side yard fence framing east garden pocket
           _addChainLinkFence(B, pMat, 3.6, -4.4, 9.8, -4.4, 0, 1.25, ctx, pMat);
           _addChainLinkFence(B, pMat, 9.8, -4.4, 9.8, 3.6, 0, 1.25, ctx, pMat);
@@ -820,7 +1308,7 @@
           const wx = 4.6, wz = -0.3, ww = 5.6, wd = 5.2, wh = 3.6;
           const plinth = 0.30;
           // Cabin volume
-          B.addBox('plinthConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.16, plinth + 0.28, bd + 0.16);
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.16, plinth + 0.28, bd + 0.16);
           B.addBox('clapboardOlive', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
           B.addGableRoof('corrugatedMetal', 'clapboardOlive', pMat, bx, plinth + bh, bz, bw, bd, 1.65, 0.40, false);
           _addPorch(B, pMat, bx - 0.6, 0, bz + bd * 0.5, 4.2, 1.35, plinth, 2.55, 'corrugatedMetal');
@@ -828,7 +1316,7 @@
           _addRecessedWindow(B, pMat, bx + 2.2, plinth + 1.55, bz + bd * 0.5, 1.65, 1.30, 'trimWood', 'glassWarm', 'trimWood');
           _addRecessedWindow(B, pMat, bx, plinth + 1.55, bz - bd * 0.5, 2.20, 1.35, 'trimWood', 'glassWarm', 'trimWood', true);
           // Attached timber workshop / boat-storage bay (transverse gable)
-          B.addBox('plinthConc', pMat, wx, plinth * 0.5 - 0.14, wz, ww + 0.14, plinth + 0.28, wd + 0.14);
+          B.addBox('foundationConc', pMat, wx, plinth * 0.5 - 0.14, wz, ww + 0.14, plinth + 0.28, wd + 0.14);
           B.addBox('clapboardCedar', pMat, wx, plinth + wh * 0.5, wz, ww, wh, wd);
           B.addGableRoof('corrugatedMetal', 'clapboardCedar', pMat, wx, plinth + wh, wz, ww, wd, 1.45, 0.35, true);
           // Double timber barn doors facing Main Street
@@ -855,12 +1343,13 @@
           // Anchor 1-Story "VALLEY DINER" terminating the north bridge sightline
           const bx = 0.0, bz = -1.8, bw = 13.4, bd = 9.4, bh = 4.15;
           const plinth = 0.24;
-          B.addBox('plinthConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.20, plinth + 0.28, bd + 0.20);
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.20, plinth + 0.28, bd + 0.20);
           B.addBox('stuccoWarm', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
           // Iconic teal enamel mid-band & cantilevered flat diner canopy overhang
           B.addBox('dinerTeal', pMat, bx, plinth + 3.28, bz, bw + 0.14, 0.52, bd + 0.14);
           B.addBox('roofFlat', pMat, bx, plinth + bh + 0.10, bz, bw + 0.16, 0.20, bd + 0.16);
           B.addBox('trimDark', pMat, bx, plinth + bh + 0.22, bz, bw + 0.30, 0.16, bd + 0.30);
+          B.addBox('metalGalv', pMat, bx, plinth + bh + 0.31, bz, bw + 0.34, 0.05, bd + 0.34);
           // Cantilevered front soffit overhang + warm strip glow
           B.addBox('trimWood', pMat, bx, plinth + 3.55, bz + bd * 0.5 + 0.95, bw + 0.50, 0.24, 1.95);
           B.addBox('dinerTeal', pMat, bx, plinth + 3.68, bz + bd * 0.5 + 1.88, bw + 0.56, 0.18, 0.12);
@@ -879,9 +1368,13 @@
           _placeSign(pMat, _makeSignMesh('VALLEY DINER', 'COFFEE · HOT PLATES · OPEN', '#2f4e52', '#c88c52', '#ece4d0', 7.0, 1.20, ctx), bx + 0.8, plinth + bh + 0.86, bz + bd * 0.5 - 0.22);
 
           _addLocalCollider(pMat, yaw, bx, plinth + bh * 0.5, bz, bw, bh + plinth + 0.3, bd, ctx);
+          if (typeof registerStoryProtectedZone === 'function') {
+            const wp = new THREE.Vector3(bx, plinth + bh * 0.5, bz).applyMatrix4(pMat);
+            registerStoryProtectedZone({ id: 'story_TM-01', parcelId: 'TM-01', label: 'Valley Diner', x: wp.x, y: wp.y, z: wp.z, w: bw, h: bh + 0.6, d: bd, yaw });
+          }
           _addFoundationSoil(pMat, bx, bz, bw, bd);
           for (const [sx, sz, sc] of [[-7.3, -1.2, 0.62], [-7.2, -5.8, 0.68], [7.3, -5.8, 0.65], [7.3, -2.0, 0.60]]) _addShrub(pMat, sx, sz, sc);
-          builtSummary.push('TM-01: Valley Diner (1-story weathered stucco & teal-trim anchor diner, panoramic warm windows, rooftop sign)');
+          builtSummary.push('TM-01: Valley Diner [story_protected] (1F stucco anchor diner + full surface havoc)');
           break;
         }
 
@@ -889,12 +1382,13 @@
           // 2-Story Brick "PINE ST. MARKET" + Walk-Up Apartment
           const bx = 0.0, bz = -1.6, bw = 12.6, bd = 9.4, bh = 7.3;
           const plinth = 0.24;
-          B.addBox('plinthConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.18, plinth + 0.28, bd + 0.18);
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.18, plinth + 0.28, bd + 0.18);
           B.addBox('brickRed', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
-          // Stepped brick parapet + precast concrete stone coping & mid-story belt course
+          // Stepped brick parapet + precast concrete stone coping, metal flashing & mid-story belt course
           B.addBox('brickRed', pMat, bx, plinth + bh + 0.45, bz + bd * 0.5 - 0.22, bw, 0.90, 0.44);
           B.addBox('brickRed', pMat, bx, plinth + bh + 0.72, bz + bd * 0.5 - 0.22, 6.4, 0.52, 0.48);
           B.addBox('plinthConc', pMat, bx, plinth + bh + 0.95, bz + bd * 0.5 - 0.22, bw + 0.24, 0.14, 0.54);
+          B.addBox('metalGalv', pMat, bx, plinth + bh + 1.03, bz + bd * 0.5 - 0.22, bw + 0.28, 0.05, 0.56);
           B.addBox('plinthConc', pMat, bx, plinth + 3.65, bz, bw + 0.22, 0.18, bd + 0.22);
           B.addBox('roofFlat', pMat, bx, plinth + bh + 0.08, bz, bw - 0.2, 0.16, bd - 0.2);
           // Ground floor storefront + burgundy striped awning
@@ -923,13 +1417,14 @@
           // 1-Story Warm-Ochre Stucco "EAST MILL LAUNDRY" with stepped Art-Deco-lite parapet
           const bx = 0.0, bz = -1.7, bw = 14.2, bd = 9.4, bh = 4.35;
           const plinth = 0.24;
-          B.addBox('plinthConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.18, plinth + 0.28, bd + 0.18);
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.18, plinth + 0.28, bd + 0.18);
           B.addBox('stuccoOchre', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
-          // Stepped parapet front & concrete cornice trim
+          // Stepped parapet front & concrete cornice trim + galvanized cap flashing
           B.addBox('stuccoOchre', pMat, bx, plinth + bh + 0.40, bz + bd * 0.5 - 0.20, bw, 0.80, 0.40);
           B.addBox('stuccoOchre', pMat, bx, plinth + bh + 0.95, bz + bd * 0.5 - 0.20, 7.6, 0.55, 0.42);
           B.addBox('plinthConc', pMat, bx, plinth + bh + 0.84, bz + bd * 0.5 - 0.20, bw + 0.24, 0.12, 0.48);
           B.addBox('plinthConc', pMat, bx, plinth + bh + 1.25, bz + bd * 0.5 - 0.20, 7.8, 0.12, 0.48);
+          B.addBox('metalGalv', pMat, bx, plinth + bh + 1.32, bz + bd * 0.5 - 0.20, 7.86, 0.05, 0.52);
           B.addBox('roofFlat', pMat, bx, plinth + bh + 0.08, bz, bw - 0.2, 0.16, bd - 0.2);
           // Slate-blue awning + bright laundromat storefront plate-glass bays
           _addSlopedAwning(B, pMat, bx, plinth + 3.22, bz + bd * 0.5, 13.0, 1.75, 0.55, 'awningBlue');
@@ -955,13 +1450,20 @@
           // 2-Story Mixed Brick + Slate-Clapboard "MILLWARD HARDWARE" with timber porch canopy
           const bx = 0.0, bz = -1.8, bw = 13.6, bd = 10.2, h1 = 3.85, h2 = 3.35, bh = h1 + h2;
           const plinth = 0.24;
-          B.addBox('plinthConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.18, plinth + 0.28, bd + 0.18);
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.18, plinth + 0.28, bd + 0.18);
           // Brick ground story + clapboard upper story
           B.addBox('brickRed', pMat, bx, plinth + h1 * 0.5, bz, bw, h1, bd);
           B.addBox('clapboardSlate', pMat, bx, plinth + h1 + h2 * 0.5, bz, bw - 0.12, h2, bd - 0.12);
           B.addGableRoof('corrugatedMetal', 'clapboardSlate', pMat, bx, plinth + bh, bz, bw - 0.12, bd - 0.12, 1.95, 0.44, false);
-          // Front covered timber-post hardware walkway canopy
-          _addPorch(B, pMat, bx, 0, bz + bd * 0.5, 13.2, 2.0, plinth, 3.25, 'corrugatedMetal');
+          // Front covered timber-post hardware walkway canopy (load-bearing collapsible)
+          _addPorch(B, pMat, bx, 0, bz + bd * 0.5, 13.2, 2.0, plinth, 0);
+          _addCollapsibleCanopy(townGroup, townMats, pMat, yaw, ctx, {
+            id: 'sup_TM-04_canopy', parcelId: 'TM-04', label: 'Hardware Timber Canopy',
+            cx: bx, cz: bz + bd * 0.5 + 1.0, w: 13.4, d: 2.15,
+            baseY: plinth, roofY: plinth + 3.32, roofH: 0.24, colW: 0.18,
+            roofMatKey: 'corrugatedMetal', colMatKey: 'timber', roofMass: 460, colHp: 38,
+            cols: [[-6.1, 0.85], [-2.1, 0.85], [2.1, 0.85], [6.1, 0.85]],
+          });
           _addEntryDoor(B, pMat, bx, plinth, bz + bd * 0.5, 1.85, 2.40, 'doorWood', true, true);
           _addRecessedWindow(B, pMat, bx - 4.1, plinth + 1.60, bz + bd * 0.5, 3.6, 1.90, 'trimDark', 'glassWarm', 'trimWood');
           _addRecessedWindow(B, pMat, bx + 4.1, plinth + 1.60, bz + bd * 0.5, 3.6, 1.90, 'trimDark', 'glassWarm', 'trimWood');
@@ -985,10 +1487,11 @@
           // 1.5-Story Dignified Buff-Brick "POST & CIVIC OFFICE" + blue mail dropbox
           const bx = 0.0, bz = -1.6, bw = 12.6, bd = 9.2, bh = 5.35;
           const plinth = 0.42;
-          B.addBox('plinthConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.24, plinth + 0.28, bd + 0.24);
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.24, plinth + 0.28, bd + 0.24);
           B.addBox('brickBuff', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
-          // Heavy concrete civic cornice, pilasters & entry pediment
+          // Heavy concrete civic cornice, galvanized cap flashing, pilasters & entry pediment
           B.addBox('plinthConc', pMat, bx, plinth + bh + 0.18, bz, bw + 0.48, 0.36, bd + 0.48);
+          B.addBox('metalGalv', pMat, bx, plinth + bh + 0.38, bz, bw + 0.52, 0.05, bd + 0.52);
           B.addBox('roofFlat', pMat, bx, plinth + bh + 0.38, bz, bw - 0.1, 0.14, bd - 0.1);
           for (const px of [-5.8, -2.0, 2.0, 5.8]) {
             B.addBox('plinthConc', pMat, px, plinth + bh * 0.5, bz + bd * 0.5 + 0.08, 0.48, bh, 0.22);
@@ -1020,11 +1523,12 @@
           // 2-Story Sage-Stucco & Brick-Base "WEST CREEK CAFE" + Walk-Up Apartments
           const bx = 0.0, bz = -1.7, bw = 14.4, bd = 9.4, h1 = 3.9, h2 = 3.7, bh = h1 + h2;
           const plinth = 0.24;
-          B.addBox('plinthConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.18, plinth + 0.28, bd + 0.18);
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.18, plinth + 0.28, bd + 0.18);
           B.addBox('brickBuff', pMat, bx, plinth + h1 * 0.5, bz, bw, h1, bd);
           B.addBox('stuccoSage', pMat, bx, plinth + h1 + h2 * 0.5, bz, bw - 0.10, h2, bd - 0.10);
           B.addBox('plinthConc', pMat, bx, plinth + h1, bz, bw + 0.24, 0.20, bd + 0.24);
           B.addBox('plinthConc', pMat, bx, plinth + bh + 0.14, bz, bw + 0.26, 0.28, bd + 0.26);
+          B.addBox('metalGalv', pMat, bx, plinth + bh + 0.30, bz, bw + 0.30, 0.05, bd + 0.30);
           B.addShedRoof('roofFlat', pMat, bx, plinth + bh + 0.12, bz, bw - 0.4, bd - 0.4, 0.55, true);
           // Ground floor corner cafe + sage awning + warm interior windows
           _addSlopedAwning(B, pMat, bx - 1.6, plinth + 3.20, bz + bd * 0.5, 9.6, 1.85, 0.58, 'awningSage');
@@ -1059,15 +1563,22 @@
           // East City-Fringe Concrete Freight Warehouse (3 loading bays + clerestory monitor)
           const bx = 0.0, bz = -2.2, bw = 21.4, bd = 14.8, bh = 7.4;
           const plinth = 0.30;
-          B.addBox('plinthConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.24, plinth + 0.28, bd + 0.24);
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.24, plinth + 0.28, bd + 0.24);
           B.addBox('concretePrecast', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
           B.addBox('plinthConc', pMat, bx, plinth + bh + 0.16, bz, bw + 0.34, 0.32, bd + 0.34);
+          B.addBox('metalGalv', pMat, bx, plinth + bh + 0.34, bz, bw + 0.38, 0.05, bd + 0.38);
           // Raised corrugated clerestory monitor roof running E-W
           B.addBox('corrugatedMetal', pMat, bx, plinth + bh + 1.10, bz - 1.0, bw - 3.6, 1.75, 5.4);
           B.addBox('glassCool', pMat, bx, plinth + bh + 1.15, bz + 1.72, bw - 5.2, 0.92, 0.06);
           B.addShedRoof('roofFlat', pMat, bx, plinth + bh + 1.92, bz - 1.0, bw - 3.6, 5.4, 0.42, true);
-          // Heavy cantilevered steel loading canopy over 3 roll-up freight bay doors
-          B.addBox('steel', pMat, bx - 1.6, plinth + 4.45, bz + bd * 0.5 + 1.35, 16.4, 0.24, 2.75);
+          // Support-collapsible steel loading canopy over 3 roll-up freight bay doors
+          _addCollapsibleCanopy(townGroup, townMats, pMat, yaw, ctx, {
+            id: 'sup_CF-01_dock', parcelId: 'CF-01', label: 'Freight Loading Canopy',
+            cx: bx - 1.6, cz: bz + bd * 0.5 + 1.45, w: 16.4, d: 2.9,
+            baseY: plinth, roofY: plinth + 4.45, roofH: 0.26, colW: 0.22,
+            roofMatKey: 'steel', colMatKey: 'steel', roofMass: 720, colHp: 46,
+            cols: [[-7.6, 1.15], [-2.4, 1.15], [2.8, 1.15], [7.4, 1.15]],
+          });
           for (const rx of [-7.6, -2.4, 2.8]) {
             _addRollupBay(B, pMat, rx, plinth, bz + bd * 0.5, 3.8, 3.9);
           }
@@ -1076,10 +1587,11 @@
           _addRecessedWindow(B, pMat, 7.6, plinth + 5.65, bz + bd * 0.5, 3.6, 1.15, 'trimDark', 'glassCool', 'plinthConc');
           _addRecessedWindow(B, pMat, -3.5, plinth + 5.65, bz + bd * 0.5, 8.4, 1.15, 'trimDark', 'glassCool', 'plinthConc');
           _addRooftopHVAC(B, pMat, 6.2, plinth + bh + 0.32, bz - 3.8, 2.8, 1.15, 2.4);
+          _addLowCoverWall(B, pMat, yaw, -11.8, 9.6, -3.6, 9.6, 1.15, 'plinthConc', ctx);
           _placeSign(pMat, _makeSignMesh('FREIGHT DEPOT 01', 'LOCAL TRANSFER & STORAGE', '#363c42', '#9da4aa', '#d8dcde', 7.8, 1.05, ctx), bx - 2.4, plinth + 5.65, bz + bd * 0.5 + 0.14);
 
           _addLocalCollider(pMat, yaw, bx, plinth + bh * 0.5, bz, bw, bh + plinth + 0.4, bd, ctx);
-          builtSummary.push('CF-01: Freight Depot 01 (concrete precast & clerestory warehouse, 3 roll-up loading bays, steel dock canopy)');
+          builtSummary.push('CF-01: Freight Depot 01 (Band 3 precast warehouse, collapsible dock canopy, low cover wall)');
           break;
         }
 
@@ -1089,7 +1601,7 @@
           const ox = 7.4, oz = -4.6, ow = 6.8, od = 8.4, oh = 4.1;
           const plinth = 0.28;
           // Main concrete garage bay building
-          B.addBox('plinthConc', pMat, gx, plinth * 0.5 - 0.14, gz, gw + 0.22, plinth + 0.28, gd + 0.22);
+          B.addBox('foundationConc', pMat, gx, plinth * 0.5 - 0.14, gz, gw + 0.22, plinth + 0.28, gd + 0.22);
           B.addBox('concretePrecast', pMat, gx, plinth + gh * 0.5, gz, gw, gh, gd);
           B.addBox('plinthConc', pMat, gx, plinth + gh + 0.16, gz, gw + 0.30, 0.32, gd + 0.30);
           B.addShedRoof('corrugatedMetal', pMat, gx, plinth + gh + 0.14, gz, gw - 0.3, gd - 0.3, 0.72, true);
@@ -1099,9 +1611,10 @@
           _addEntryDoor(B, pMat, gx + 6.4, plinth, gz + gd * 0.5, 1.25, 2.25, 'trimDark', false, false);
           _addRecessedWindow(B, pMat, gx - 1.5, plinth + 5.05, gz + gd * 0.5, 9.2, 1.05, 'trimDark', 'glassCool', 'plinthConc');
           // Attached dispatch office wing on NE side
-          B.addBox('plinthConc', pMat, ox, plinth * 0.5 - 0.14, oz, ow + 0.18, plinth + 0.28, od + 0.18);
+          B.addBox('foundationConc', pMat, ox, plinth * 0.5 - 0.14, oz, ow + 0.18, plinth + 0.28, od + 0.18);
           B.addBox('brickBuff', pMat, ox, plinth + oh * 0.5, oz, ow, oh, od);
           B.addBox('plinthConc', pMat, ox, plinth + oh + 0.12, oz, ow + 0.24, 0.24, od + 0.24);
+          B.addBox('metalGalv', pMat, ox, plinth + oh + 0.26, oz, ow + 0.28, 0.05, od + 0.28);
           _addRecessedWindow(B, pMat, ox, plinth + 2.05, oz + od * 0.5, 3.6, 1.50, 'trimDark', 'glassWarm', 'plinthConc');
           // Fenced municipal utility storage yard on SE corner (neat pallets, steel conduit reels, utility cabinet)
           _addChainLinkFence(B, pMat, 4.2, -0.2, 14.2, -0.2, 0, 2.35, ctx, pMat);
@@ -1128,7 +1641,7 @@
           // Far-East Fringe Corrugated Storage Depot + Fenced Electrical Substation
           const bx = -2.4, bz = -3.4, bw = 14.6, bd = 10.2, bh = 5.4;
           const plinth = 0.24;
-          B.addBox('plinthConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.18, plinth + 0.28, bd + 0.18);
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.14, bz, bw + 0.18, plinth + 0.28, bd + 0.18);
           B.addBox('concretePrecast', pMat, bx, plinth + 1.15, bz, bw, 2.30, bd);
           B.addBox('corrugatedMetal', pMat, bx, plinth + 2.30 + (bh - 2.30) * 0.5, bz, bw - 0.08, bh - 2.30, bd - 0.08);
           B.addGableRoof('corrugatedMetal', 'corrugatedMetal', pMat, bx, plinth + bh, bz, bw, bd, 1.55, 0.36, false);
@@ -1148,15 +1661,278 @@
               B.addCyl('plinthConc', pMat, tx + ix, 3.10, 5.4, 0.11, 0.14, 0.85, 8);
             }
           }
-          B.addBox('steel', pMat, 4.6, 4.25, 5.4, 7.6, 0.16, 0.16);
-          for (const gx2 of [0.8, 8.4]) {
-            B.addBox('steel', pMat, gx2, 2.25, 5.4, 0.18, 4.3, 0.18);
-          }
+          // Support-collapsible steel busbar gantry
+          _addCollapsibleCanopy(townGroup, townMats, pMat, yaw, ctx, {
+            id: 'sup_CF-03_gantry', parcelId: 'CF-03', label: 'Substation Steel Gantry',
+            cx: 4.6, cz: 5.4, w: 7.8, d: 0.48,
+            baseY: 0.2, roofY: 4.35, roofH: 0.24, colW: 0.20,
+            roofMatKey: 'steel', colMatKey: 'steel', roofMass: 360, colHp: 42,
+            collapseRatio: 0.5,
+            cols: [[-3.7, 0], [3.7, 0]],
+          });
+          _addLowCoverWall(B, pMat, yaw, -11.6, 8.8, -3.2, 8.8, 1.10, 'plinthConc', ctx);
           _placeSign(pMat, _makeSignMesh('GRID SUBSTATION 04', 'STORAGE & POWER TRANSFER', '#343a40', '#c09a44', '#e0e0da', 6.8, 0.96, ctx), bx - 1.5, plinth + 4.55, bz + bd * 0.5 + 0.12);
 
           _addLocalCollider(pMat, yaw, bx, plinth + bh * 0.5 + 0.3, bz, bw, bh + plinth + 1.0, bd, ctx);
           _addLocalCollider(pMat, yaw, 4.6, 1.5, 5.4, 8.0, 3.0, 2.6, ctx);
-          builtSummary.push('CF-03: Grid Substation 04 & Storage Depot (corrugated metal/concrete depot + fenced transformer yard)');
+          builtSummary.push('CF-03: Grid Substation 04 (Band 3 depot + collapsible gantry + cover wall)');
+          break;
+        }
+
+        // ===================================================================
+        // BAND 1 EXTRA HOMES & SIDE SHOPS (z ~ 540..605, 1-2F, quiet)
+        // ===================================================================
+        case 'B1-01': {
+          const bx = -1.2, bz = -0.4, bw = 9.4, bd = 6.8, bh = 3.2;
+          const plinth = 0.32;
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.12, bz, bw + 0.16, plinth + 0.24, bd + 0.16);
+          B.addBox('clapboardCream', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
+          B.addGableRoof('roofShingle', 'clapboardCream', pMat, bx, plinth + bh, bz, bw, bd, 1.85, 0.44, false);
+          _addPorch(B, pMat, bx, 0, bz + bd * 0.5, 6.2, 1.8, plinth, 0);
+          _addCollapsibleCanopy(townGroup, townMats, pMat, yaw, ctx, {
+            id: 'sup_B1-01_porch', parcelId: 'B1-01', label: 'North Pine Porch',
+            cx: bx, cz: bz + bd * 0.5 + 0.9, w: 6.4, d: 1.9,
+            baseY: plinth, roofY: plinth + 2.75, roofH: 0.20, colW: 0.15,
+            roofMatKey: 'roofShingle', colMatKey: 'trimWood', roofMass: 260, colHp: 30,
+            cols: [[-2.8, 0.72], [0, 0.72], [2.8, 0.72]],
+          });
+          _addEntryDoor(B, pMat, bx, plinth, bz + bd * 0.5, 1.12, 2.15, 'doorWood', false, false);
+          _addRecessedWindow(B, pMat, bx - 2.6, plinth + 1.55, bz + bd * 0.5, 1.5, 1.3, 'trimWood', 'glassWarm', 'trimWood');
+          _addRecessedWindow(B, pMat, bx + 2.6, plinth + 1.55, bz + bd * 0.5, 1.5, 1.3, 'trimWood', 'glassWarm', 'trimWood');
+          _addWoodFence(B, pMat, -9.2, -6.2, 9.2, -6.2, 0, 1.15, ctx, pMat);
+          _addWoodFence(B, pMat, -9.2, -6.2, -9.2, 3.2, 0, 1.15, ctx, pMat);
+          _addLocalCollider(pMat, yaw, bx, plinth + bh * 0.5 + 0.3, bz, bw, bh + plinth + 1.2, bd, ctx);
+          _addFoundationSoil(pMat, bx, bz, bw, bd);
+          for (const [sx, sz, sc] of [[-6.2, 1.2, 0.68], [4.4, -3.2, 0.72]]) _addShrub(pMat, sx, sz, sc);
+          builtSummary.push('B1-01: North Pine West Cottage (1F clapboard home + collapsible porch)');
+          break;
+        }
+
+        case 'B1-02': {
+          const bx = -1.0, bz = -0.8, bw = 11.4, bd = 7.6, bh = 4.5;
+          const plinth = 0.28;
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.12, bz, bw + 0.18, plinth + 0.24, bd + 0.18);
+          B.addBox('clapboardCedar', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
+          B.addGableRoof('corrugatedMetal', 'clapboardCedar', pMat, bx, plinth + bh, bz, bw, bd, 1.75, 0.42, false);
+          _addCollapsibleCanopy(townGroup, townMats, pMat, yaw, ctx, {
+            id: 'sup_B1-02_awning', parcelId: 'B1-02', label: 'Feed Shop Loading Canopy',
+            cx: bx, cz: bz + bd * 0.5 + 1.35, w: 10.6, d: 2.7,
+            baseY: plinth, roofY: plinth + 3.25, roofH: 0.22, colW: 0.18,
+            roofMatKey: 'corrugatedMetal', colMatKey: 'timber', roofMass: 420, colHp: 35,
+            cols: [[-4.8, 1.1], [-1.6, 1.1], [1.6, 1.1], [4.8, 1.1]],
+          });
+          _addEntryDoor(B, pMat, bx - 1.2, plinth, bz + bd * 0.5, 1.4, 2.25, 'doorWood', true, false);
+          _addRecessedWindow(B, pMat, bx + 2.8, plinth + 1.55, bz + bd * 0.5, 2.6, 1.65, 'trimWood', 'glassWarm', 'trimWood');
+          _placeSign(pMat, _makeSignMesh('VALLEY FEED & SEED', 'GRAIN · HARDWARE · GARDEN', '#3a3228', '#b89656', '#eae2d0', 6.8, 0.96, ctx), bx, plinth + 3.92, bz + bd * 0.5 + 0.12);
+          _addLocalCollider(pMat, yaw, bx, plinth + bh * 0.5 + 0.3, bz, bw, bh + plinth + 1.2, bd, ctx);
+          _addFoundationSoil(pMat, bx, bz, bw, bd);
+          builtSummary.push('B1-02: Valley Feed & Seed (1.5F side shop + collapsible loading canopy)');
+          break;
+        }
+
+        case 'B1-03': {
+          const bx = -1.4, bz = -0.6, bw = 9.8, bd = 7.4, bh = 6.2;
+          const plinth = 0.34;
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.12, bz, bw + 0.18, plinth + 0.24, bd + 0.18);
+          B.addBox('clapboardSlate', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
+          B.addGableRoof('roofShingle', 'clapboardSlate', pMat, bx, plinth + bh, bz, bw, bd, 2.0, 0.44, false);
+          _addPorch(B, pMat, bx, 0, bz + bd * 0.5, 6.6, 1.85, plinth, 0);
+          _addCollapsibleCanopy(townGroup, townMats, pMat, yaw, ctx, {
+            id: 'sup_B1-03_porch', parcelId: 'B1-03', label: 'Two-Story House Porch',
+            cx: bx, cz: bz + bd * 0.5 + 0.92, w: 6.8, d: 1.95,
+            baseY: plinth, roofY: plinth + 2.82, roofH: 0.20, colW: 0.16,
+            roofMatKey: 'roofShingle', colMatKey: 'trimWood', roofMass: 290, colHp: 32,
+            cols: [[-3.0, 0.78], [0, 0.78], [3.0, 0.78]],
+          });
+          _addEntryDoor(B, pMat, bx, plinth, bz + bd * 0.5, 1.15, 2.15, 'doorWood', false, false);
+          for (const wx of [-2.8, 2.8]) {
+            _addRecessedWindow(B, pMat, bx + wx, plinth + 1.55, bz + bd * 0.5, 1.5, 1.35, 'trimWood', 'glassWarm', 'trimWood');
+            _addRecessedWindow(B, pMat, bx + wx, plinth + 4.45, bz + bd * 0.5, 1.45, 1.35, 'trimWood', 'glassCool', 'trimWood');
+          }
+          _addWoodFence(B, pMat, -8.8, -6.2, 8.8, -6.2, 0, 1.15, ctx, pMat);
+          _addLocalCollider(pMat, yaw, bx, plinth + bh * 0.5 + 0.3, bz, bw, bh + plinth + 1.2, bd, ctx);
+          _addFoundationSoil(pMat, bx, bz, bw, bd);
+          builtSummary.push('B1-03: North Pine Two-Story House (2F slate clapboard + collapsible porch)');
+          break;
+        }
+
+        case 'B1-04': {
+          const bx = -2.2, bz = -0.4, bw = 8.8, bd = 6.6, bh = 3.2;
+          const plinth = 0.30;
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.12, bz, bw + 0.16, plinth + 0.24, bd + 0.16);
+          B.addBox('clapboardOlive', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
+          B.addGableRoof('roofShingle', 'clapboardOlive', pMat, bx, plinth + bh, bz, bw, bd, 1.7, 0.42, false);
+          _addEntryDoor(B, pMat, bx - 0.8, plinth, bz + bd * 0.5, 1.1, 2.1, 'doorWood', false, false);
+          _addRecessedWindow(B, pMat, bx + 2.1, plinth + 1.55, bz + bd * 0.5, 1.7, 1.3, 'trimWood', 'glassWarm', 'trimWood');
+          // Side collapsible timber carport
+          _addCollapsibleCanopy(townGroup, townMats, pMat, yaw, ctx, {
+            id: 'sup_B1-04_carport', parcelId: 'B1-04', label: 'Cottage Carport',
+            cx: 5.4, cz: -0.2, w: 5.2, d: 6.0,
+            baseY: 0, roofY: 3.15, roofH: 0.24, colW: 0.18,
+            roofMatKey: 'corrugatedMetal', colMatKey: 'timber', roofMass: 360, colHp: 32,
+            cols: [[-2.2, -2.5], [2.2, -2.5], [-2.2, 2.5], [2.2, 2.5]],
+          });
+          _addLocalCollider(pMat, yaw, bx, plinth + bh * 0.5 + 0.3, bz, bw, bh + plinth + 1.1, bd, ctx);
+          _addFoundationSoil(pMat, bx, bz, bw, bd);
+          builtSummary.push('B1-04: East Lane Cottage & Carport (1F timber cottage + collapsible carport)');
+          break;
+        }
+
+        // ===================================================================
+        // BAND 2: COMMERCIAL STRIP & GREENBELT GAP (z ~ 415..540, 1-2F)
+        // ===================================================================
+        case 'B2-GAS1': {
+          // Convenience Store + 4-Leg Collapsible Fuel Canopy + 4 Explosive Gas Pumps
+          const bx = 0.0, bz = -7.6, bw = 16.0, bd = 7.8, bh = 3.9;
+          const plinth = 0.22;
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.12, bz, bw + 0.2, plinth + 0.24, bd + 0.2);
+          B.addBox('stuccoWarm', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
+          B.addBox('dinerTeal', pMat, bx, plinth + bh - 0.28, bz, bw + 0.16, 0.56, bd + 0.16);
+          B.addBox('roofFlat', pMat, bx, plinth + bh + 0.10, bz, bw + 0.1, 0.20, bd + 0.1);
+          B.addBox('metalGalv', pMat, bx, plinth + bh + 0.21, bz, bw + 0.22, 0.05, bd + 0.22);
+          _addEntryDoor(B, pMat, bx - 1.2, plinth, bz + bd * 0.5, 1.8, 2.35, 'trimDark', true, true);
+          _addRecessedWindow(B, pMat, bx - 5.2, plinth + 1.6, bz + bd * 0.5, 3.6, 1.95, 'trimDark', 'glassWarm', 'dinerTeal');
+          _addRecessedWindow(B, pMat, bx + 4.4, plinth + 1.6, bz + bd * 0.5, 4.4, 1.95, 'trimDark', 'glassWarm', 'dinerTeal');
+          _placeSign(pMat, _makeSignMesh('VALLEY FUEL & MART', 'UNLEADED · DIESEL · 24 HR', '#294549', '#d2934b', '#f0ead8', 8.4, 1.08, ctx), bx, plinth + bh + 0.55, bz + bd * 0.5 + 0.08);
+          _addLocalCollider(pMat, yaw, bx, plinth + bh * 0.5, bz, bw, bh + plinth + 0.3, bd, ctx);
+
+          // 4-leg load-bearing gas station canopy (knock out 2 legs or blow pumps -> canopy crashes!)
+          _addCollapsibleCanopy(townGroup, townMats, pMat, yaw, ctx, {
+            id: 'sup_B2-GAS1_canopy', parcelId: 'B2-GAS1', label: 'Valley Fuel Canopy',
+            cx: 0.0, cz: 4.8, w: 16.8, d: 9.2,
+            baseY: 0, roofY: 4.95, roofH: 0.72, colW: 0.42,
+            roofMatKey: 'trimWood', fasciaMatKey: 'dinerTeal', colMatKey: 'steel',
+            underGlow: true, roofMass: 1150, colMass: 85, colHp: 45, collapseRatio: 0.5,
+            cols: [[-6.0, -2.2], [6.0, -2.2], [-6.0, 2.2], [6.0, 2.2]],
+          });
+
+          // 4 Explosive Gas Pumps beneath the canopy (2 islands x 2 pumps)
+          _addExplosiveGasPump(townGroup, townMats, pMat, yaw, ctx, 'pump_B2_1', 'B2-GAS1', -3.2, 2.6);
+          _addExplosiveGasPump(townGroup, townMats, pMat, yaw, ctx, 'pump_B2_2', 'B2-GAS1',  3.2, 2.6);
+          _addExplosiveGasPump(townGroup, townMats, pMat, yaw, ctx, 'pump_B2_3', 'B2-GAS1', -3.2, 7.0);
+          _addExplosiveGasPump(townGroup, townMats, pMat, yaw, ctx, 'pump_B2_4', 'B2-GAS1',  3.2, 7.0);
+
+          // Roadside price totem sign (breakable surface)
+          const totemWP = new THREE.Vector3(12.2, 2.4, 9.5).applyMatrix4(pMat);
+          const totemG = new THREE.Group();
+          totemG.position.copy(totemWP);
+          totemG.quaternion.setFromEuler(new THREE.Euler(0, yaw, 0, 'YXZ'));
+          totemG.add(new THREE.Mesh(new THREE.BoxGeometry(0.28, 4.8, 0.28), townMats.steel));
+          const board = new THREE.Mesh(new THREE.BoxGeometry(2.1, 2.2, 0.36), townMats.dinerTeal);
+          board.position.y = 1.25;
+          totemG.add(board);
+          townGroup.add(totemG);
+          const totemCol = ctx.addColliderBox(totemWP.x, totemWP.y, totemWP.z, 0.9, 2.4, 0.3, 0, true);
+          if (typeof registerBreakableSurface === 'function') {
+            registerBreakableSurface({ id: 'sign_B2_GAS1_totem', parcelId: 'B2-GAS1', label: 'Fuel Price Sign', kind: 'sign', mesh: totemG, worldPos: totemWP, halfExtents: new THREE.Vector3(1.0, 2.4, 0.3), yaw, colliderBody: totemCol, hp: 28, mass: 60 });
+          }
+          builtSummary.push('B2-GAS1: Valley Fuel Gas Station (Band 2 shop + 4-leg collapsible canopy + 4 explosive pumps)');
+          break;
+        }
+
+        case 'B2-STRIP': {
+          // 3-Unit 1F Small Strip Plaza + Collapsible Walkway Canopy
+          const bx = 0.0, bz = -3.8, bw = 24.4, bd = 9.2, bh = 4.25;
+          const plinth = 0.24;
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.12, bz, bw + 0.24, plinth + 0.24, bd + 0.24);
+          B.addBox('brickBuff', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
+          B.addBox('plinthConc', pMat, bx, plinth + bh + 0.35, bz + bd * 0.5 - 0.2, bw + 0.2, 0.72, 0.42);
+          B.addBox('metalGalv', pMat, bx, plinth + bh + 0.73, bz + bd * 0.5 - 0.2, bw + 0.26, 0.05, 0.48);
+          B.addBox('roofFlat', pMat, bx, plinth + bh + 0.10, bz, bw - 0.1, 0.20, bd - 0.1);
+          for (const ux of [-8.0, 0.0, 8.0]) {
+            _addEntryDoor(B, pMat, ux - 2.1, plinth, bz + bd * 0.5, 1.45, 2.30, 'trimDark', true, false);
+            _addRecessedWindow(B, pMat, ux + 1.3, plinth + 1.6, bz + bd * 0.5, 3.8, 1.95, 'trimDark', ux === 0 ? 'glassWarm' : 'glassCool', 'plinthConc');
+          }
+          _placeSign(pMat, _makeSignMesh('PINE VALLEY PLAZA', 'PHARMACY · CLEANERS · PAWN', '#363b40', '#c4a462', '#ebe4d4', 10.6, 1.05, ctx), bx, plinth + bh + 0.42, bz + bd * 0.5 + 0.06);
+          _addLocalCollider(pMat, yaw, bx, plinth + bh * 0.5, bz, bw, bh + plinth + 0.5, bd, ctx);
+
+          _addCollapsibleCanopy(townGroup, townMats, pMat, yaw, ctx, {
+            id: 'sup_B2-STRIP_canopy', parcelId: 'B2-STRIP', label: 'Strip Plaza Canopy',
+            cx: 0.0, cz: bz + bd * 0.5 + 1.65, w: 23.6, d: 3.3,
+            baseY: 0, roofY: 3.55, roofH: 0.32, colW: 0.22,
+            roofMatKey: 'trimDark', fasciaMatKey: 'awningRust', colMatKey: 'steel',
+            underGlow: true, roofMass: 880, colMass: 60, colHp: 40, collapseRatio: 0.5,
+            cols: [[-10.4, 1.3], [-3.5, 1.3], [3.5, 1.3], [10.4, 1.3]],
+          });
+          _addLowCoverWall(B, pMat, yaw, -11.5, 8.6, -4.5, 8.6, 0.92, 'brickBuff', ctx);
+          _addLowCoverWall(B, pMat, yaw, 4.5, 8.6, 11.5, 8.6, 0.92, 'brickBuff', ctx);
+          builtSummary.push('B2-STRIP: Pine Valley Strip Plaza (Band 2 3-unit strip + collapsible walkway canopy)');
+          break;
+        }
+
+        case 'B2-PARK-W': {
+          // Open Greenbelt Park — low wooden picnic pergola (4 collapsible posts) preserving wide north skyline!
+          _addCollapsibleCanopy(townGroup, townMats, pMat, yaw, ctx, {
+            id: 'sup_B2-PARK_pergola', parcelId: 'B2-PARK-W', label: 'Greenbelt Park Pergola',
+            cx: -4.0, cz: 0.0, w: 7.4, d: 5.4,
+            baseY: 0, roofY: 3.05, roofH: 0.24, colW: 0.20,
+            roofMatKey: 'timber', colMatKey: 'timber', roofMass: 340, colHp: 30, collapseRatio: 0.5,
+            cols: [[-3.3, -2.3], [3.3, -2.3], [-3.3, 2.3], [3.3, 2.3]],
+          });
+          // Picnic tables + low decorative park walls (<= 0.9m tall so city skyline stays completely open)
+          for (const px of [-5.2, -2.8]) {
+            B.addBox('timber', pMat, px, 0.74, 0, 1.6, 0.09, 0.85);
+            B.addBox('timber', pMat, px, 0.42, -0.66, 1.6, 0.07, 0.28);
+            B.addBox('timber', pMat, px, 0.42,  0.66, 1.6, 0.07, 0.28);
+          }
+          _addLowCoverWall(B, pMat, yaw, -14.0, 9.2, -4.0, 9.2, 0.82, 'brickRed', ctx);
+          _addLowCoverWall(B, pMat, yaw, 4.0, 9.2, 14.0, 9.2, 0.82, 'brickRed', ctx);
+          for (const [sx, sz, sc] of [[-14.5, -7.2, 0.95], [12.5, -6.8, 0.88], [13.5, 6.2, 0.82]]) _addShrub(pMat, sx, sz, sc);
+          builtSummary.push('B2-PARK-W: West Greenbelt Park (open lawn + collapsible pergola + clear north skyline)');
+          break;
+        }
+
+        case 'B2-PARK-E': {
+          // Open Greenbelt Lawn & Low Brick Seating Wall (wide open north skyline)
+          _addLowCoverWall(B, pMat, yaw, -12.0, -7.2, 12.0, -7.2, 0.78, 'brickBuff', ctx);
+          _addLowCoverWall(B, pMat, yaw, -12.0, 6.8, -2.5, 6.8, 0.72, 'brickBuff', ctx);
+          _addLowCoverWall(B, pMat, yaw, 2.5, 6.8, 12.0, 6.8, 0.72, 'brickBuff', ctx);
+          for (const bx of [-6.0, 0.0, 6.0]) {
+            B.addBox('timber', pMat, bx, 0.46, 0.0, 2.0, 0.08, 0.55);
+            B.addBox('trimDark', pMat, bx - 0.8, 0.23, 0.0, 0.12, 0.46, 0.52);
+            B.addBox('trimDark', pMat, bx + 0.8, 0.23, 0.0, 0.12, 0.46, 0.52);
+          }
+          for (const [sx, sz, sc] of [[-13.2, -5.0, 0.88], [13.2, -5.0, 0.92], [13.2, 4.8, 0.84]]) _addShrub(pMat, sx, sz, sc);
+          builtSummary.push('B2-PARK-E: East Greenbelt Lawn (open breathing space + low cover walls)');
+          break;
+        }
+
+        // ===================================================================
+        // BAND 3: UTILITY & AUTO EDGE (z ~ 315..415, 1-3F, patrol cars only)
+        // ===================================================================
+        case 'B3-AUTO': {
+          // 2-Bay Auto Repair Garage + 4-Leg Collapsible Fuel Canopy + 2 Explosive Pumps
+          const bx = -1.2, bz = -6.2, bw = 18.4, bd = 9.4, bh = 5.4;
+          const plinth = 0.26;
+          B.addBox('foundationConc', pMat, bx, plinth * 0.5 - 0.12, bz, bw + 0.22, plinth + 0.24, bd + 0.22);
+          B.addBox('brickRed', pMat, bx, plinth + bh * 0.5, bz, bw, bh, bd);
+          B.addBox('plinthConc', pMat, bx, plinth + bh + 0.22, bz, bw + 0.3, 0.42, bd + 0.3);
+          B.addBox('metalGalv', pMat, bx, plinth + bh + 0.45, bz, bw + 0.34, 0.05, bd + 0.34);
+          B.addBox('roofFlat', pMat, bx, plinth + bh + 0.12, bz, bw - 0.2, 0.20, bd - 0.2);
+          _addRollupBay(B, pMat, bx - 4.4, plinth, bz + bd * 0.5, 4.0, 3.8);
+          _addRollupBay(B, pMat, bx + 1.2, plinth, bz + bd * 0.5, 4.0, 3.8);
+          _addEntryDoor(B, pMat, bx + 6.4, plinth, bz + bd * 0.5, 1.35, 2.3, 'trimDark', true, false);
+          _addRecessedWindow(B, pMat, bx + 6.4, plinth + 3.65, bz + bd * 0.5, 3.2, 1.15, 'trimDark', 'glassWarm', 'plinthConc');
+          _addRooftopHVAC(B, pMat, bx - 3.6, plinth + bh + 0.42, bz - 2.0, 2.4, 1.0, 2.0);
+          _placeSign(pMat, _makeSignMesh('NORTHSIDE AUTO & FUEL', 'SERVICE BAYS · TIRES · GAS', '#332e2c', '#c88d42', '#ede5d4', 9.2, 1.08, ctx), bx - 0.8, plinth + 4.55, bz + bd * 0.5 + 0.14);
+          _addLocalCollider(pMat, yaw, bx, plinth + bh * 0.5, bz, bw, bh + plinth + 0.4, bd, ctx);
+
+          // Collapsible Fuel Canopy + 2 Explosive Gas Pumps on front apron
+          _addCollapsibleCanopy(townGroup, townMats, pMat, yaw, ctx, {
+            id: 'sup_B3-AUTO_canopy', parcelId: 'B3-AUTO', label: 'Northside Fuel Canopy',
+            cx: 1.5, cz: 5.4, w: 12.6, d: 6.4,
+            baseY: 0, roofY: 4.75, roofH: 0.60, colW: 0.38,
+            roofMatKey: 'corrugatedMetal', fasciaMatKey: 'awningRust', colMatKey: 'steel',
+            underGlow: true, roofMass: 920, colMass: 75, colHp: 45, collapseRatio: 0.5,
+            cols: [[-4.8, -1.7], [4.8, -1.7], [-4.8, 1.7], [4.8, 1.7]],
+          });
+          _addExplosiveGasPump(townGroup, townMats, pMat, yaw, ctx, 'pump_B3_1', 'B3-AUTO', -1.4, 5.4);
+          _addExplosiveGasPump(townGroup, townMats, pMat, yaw, ctx, 'pump_B3_2', 'B3-AUTO',  4.4, 5.4);
+
+          // Low cover walls & fence framing service lot
+          _addLowCoverWall(B, pMat, yaw, -13.2, 8.8, -6.0, 8.8, 1.12, 'plinthConc', ctx);
+          _addChainLinkFence(B, pMat, -13.6, -11.0, -13.6, 8.6, 0, 2.2, ctx, pMat);
+          builtSummary.push('B3-AUTO: Northside Auto & Fuel (Band 3 2-bay garage + collapsible canopy + 2 explosive pumps)');
           break;
         }
       }
@@ -1203,13 +1979,18 @@
       const lz = f.z + f.nz * (side * curbOff);
       lampSpots.push({ x: lx, y: ctx.groundY(lx, lz), z: lz, ry: f.yaw + Math.PI * 0.5 });
     }
-    for (const [z, side] of [[236, -1], [274, 1], [292, -1]]) {
+    // Band 1-3 connector/avenue warm lamps (shifted +350m + extended across transition)
+    for (const [z, side] of [
+      [344, -1], [372, 1], [404, -1],
+      [448, 1], [486, -1], [534, 1],
+      [564, -1], [596, 1], [628, -1],
+    ]) {
       const cx = townConnectorX(z);
       const dx = townConnectorX(z + 0.5) - townConnectorX(z - 0.5);
       const len = Math.hypot(dx, 1.0) || 1;
       const nx = -1.0 / len, nz = dx / len; // points west (-X)
-      const hw = 5.5 + 1.5 * (1.0 - Math.max(0, Math.min(1, (z - 210) / 38)));
-      const off = side * (hw + 0.55);
+      const hw = (typeof townConnectorRoadHW === 'function') ? townConnectorRoadHW(z) : 5.5;
+      const off = side * (hw + 0.58);
       const lx = cx + nx * off, lz = z + nz * off;
       const yaw = Math.atan2(nx * (-side), nz * (-side));
       lampSpots.push({ x: lx, y: ctx.groundY(lx, lz), z: lz, ry: yaw });
@@ -1253,6 +2034,90 @@
       headIM.instanceMatrix.needsUpdate = true;
       lensIM.instanceMatrix.needsUpdate = true;
       townGroup.add(poleIM, armIM, headIM, lensIM);
+    }
+
+    // 1b. Band 4 Outer Mid-Rise Ring (z = 216..312): Tall urban metal streetlights (7.2 m) + concrete sidewalk planters
+    {
+      const b4Lamps = [];
+      for (const lz of [224, 248, 280, 306]) {
+        for (const side of [-1, 1]) {
+          const lx = side * 8.15;
+          b4Lamps.push({ x: lx, y: ctx.groundY(lx, lz), z: lz, ry: side > 0 ? -Math.PI * 0.5 : Math.PI * 0.5 });
+        }
+      }
+      for (const lx of [-48, -18, 18, 48]) {
+        for (const side of [-1, 1]) {
+          const lz = 264 + side * 5.85;
+          b4Lamps.push({ x: lx, y: ctx.groundY(lx, lz), z: lz, ry: side > 0 ? Math.PI : 0 });
+        }
+      }
+      const uPoleGeo = new THREE.CylinderGeometry(0.08, 0.12, 7.2, 8);
+      uPoleGeo.translate(0, 3.6, 0);
+      const uArmGeo = new THREE.BoxGeometry(0.11, 0.11, 1.85);
+      uArmGeo.translate(0, 7.12, 0.85);
+      const uHeadGeo = new THREE.BoxGeometry(0.36, 0.14, 0.56);
+      uHeadGeo.translate(0, 7.05, 1.72);
+      const uLensGeo = new THREE.BoxGeometry(0.28, 0.06, 0.44);
+      uLensGeo.translate(0, 6.96, 1.72);
+
+      const uPoleIM = new THREE.InstancedMesh(uPoleGeo, sharedMats.steelMat, b4Lamps.length);
+      const uArmIM  = new THREE.InstancedMesh(uArmGeo, sharedMats.steelMat, b4Lamps.length);
+      const uHeadIM = new THREE.InstancedMesh(uHeadGeo, townMats.trimDark, b4Lamps.length);
+      const uLensIM = new THREE.InstancedMesh(uLensGeo, townMats.lampGlow, b4Lamps.length);
+      uPoleIM.name = 'BAND4_URBAN_LAMP_POLES';
+      uArmIM.name  = 'BAND4_URBAN_LAMP_ARMS';
+      uHeadIM.name = 'BAND4_URBAN_LAMP_HEADS';
+      uLensIM.name = 'BAND4_URBAN_LAMP_LENSES';
+      uPoleIM.castShadow = uPoleIM.receiveShadow = true;
+      uPoleIM.frustumCulled = uArmIM.frustumCulled = uHeadIM.frustumCulled = uLensIM.frustumCulled = false;
+
+      for (let i = 0; i < b4Lamps.length; i++) {
+        const s = b4Lamps[i];
+        dummy.position.set(s.x, s.y, s.z);
+        dummy.rotation.set(0, s.ry, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        uPoleIM.setMatrixAt(i, dummy.matrix);
+        uArmIM.setMatrixAt(i, dummy.matrix);
+        uHeadIM.setMatrixAt(i, dummy.matrix);
+        uLensIM.setMatrixAt(i, dummy.matrix);
+        ctx.addColliderBox(s.x, s.y + 1.8, s.z, 0.14, 1.8, 0.14, 0, true);
+      }
+      uPoleIM.instanceMatrix.needsUpdate = true;
+      uArmIM.instanceMatrix.needsUpdate = true;
+      uHeadIM.instanceMatrix.needsUpdate = true;
+      uLensIM.instanceMatrix.needsUpdate = true;
+      townGroup.add(uPoleIM, uArmIM, uHeadIM, uLensIM);
+
+      // Concrete sidewalk planters framing Band 4 mid-rise ring
+      const planterSpots = [];
+      for (const pz of [230, 246, 282, 298]) {
+        planterSpots.push({ x: -9.8, z: pz }, { x: 9.8, z: pz });
+      }
+      const plBoxGeo = new THREE.BoxGeometry(1.35, 0.62, 1.35);
+      plBoxGeo.translate(0, 0.31, 0);
+      const plSoilGeo = new THREE.BoxGeometry(1.12, 0.10, 1.12);
+      plSoilGeo.translate(0, 0.60, 0);
+      const plBoxIM = new THREE.InstancedMesh(plBoxGeo, sharedMats.concreteMat, planterSpots.length);
+      const plSoilIM = new THREE.InstancedMesh(plSoilGeo, townMats.soilMulch, planterSpots.length);
+      plBoxIM.name = 'BAND4_CONCRETE_PLANTERS';
+      plSoilIM.name = 'BAND4_PLANTER_SOIL';
+      plBoxIM.castShadow = plBoxIM.receiveShadow = true;
+      plBoxIM.frustumCulled = plSoilIM.frustumCulled = false;
+      for (let i = 0; i < planterSpots.length; i++) {
+        const ps = planterSpots[i];
+        const py = ctx.groundY(ps.x, ps.z);
+        dummy.position.set(ps.x, py, ps.z);
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        plBoxIM.setMatrixAt(i, dummy.matrix);
+        plSoilIM.setMatrixAt(i, dummy.matrix);
+        ctx.addColliderBox(ps.x, py + 0.31, ps.z, 0.68, 0.31, 0.68, 0, true);
+      }
+      plBoxIM.instanceMatrix.needsUpdate = true;
+      plSoilIM.instanceMatrix.needsUpdate = true;
+      townGroup.add(plBoxIM, plSoilIM);
     }
 
     // 2. Wooden & iron sidewalk benches (anchored strictly to Main Street sidewalk outer half)
@@ -1448,11 +2313,11 @@
       return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
 
-    // Strict clearance check against every road, sidewalk, parcel pad, parking cutout, and service alley
+    // Strict clearance check against every road, sidewalk, parcel pad, Band 4 building, parking cutout, and service alley
     function isClear(x, z, pad) {
       const m = pad || 2.0;
-      if (z < 214.0) return false;
-      if (Math.abs(x) < 11.5 + m && z > 302.0) return false;
+      if (z < 318.0) return false; // Band 4 (z=210..315) is urban mid-rise streetscape, no woodland trees
+      if (Math.abs(x) < 12.0 + m && z > 650.0) return false;
       if (typeof southRiverSurfaceY === 'function') {
         const offsets = [[0, 0], [m, 0], [-m, 0], [0, m], [0, -m]];
         for (let i = 0; i < offsets.length; i++) {
@@ -1463,27 +2328,26 @@
       if (typeof SOUTH_RIVER_TOWN_PARCELS !== 'undefined') {
         for (let i = 0; i < SOUTH_RIVER_TOWN_PARCELS.length; i++) {
           const p = SOUTH_RIVER_TOWN_PARCELS[i];
+          // Allow sparse perimeter park pines on greenbelt outer edges only when pad <= 1.6
+          const isGreenbelt = p.zone === 'greenbelt_park';
           const extraS = (p.frontDir === 'south' && p.parkingCutout) ? p.parkingCutout.d : 0;
           const extraN = (p.frontDir === 'north' && p.parkingCutout) ? p.parkingCutout.d : 0;
           const dx = x - p.x, dz = z - p.z;
           const cy = Math.cos(-(p.rotY || 0)), sy = Math.sin(-(p.rotY || 0));
           const lx = dx * cy - dz * sy;
           const lz = dx * sy + dz * cy;
-          if (Math.abs(lx) < p.width * 0.5 + m &&
-              lz > -(p.depth * 0.5 + extraN + m) &&
-              lz <  (p.depth * 0.5 + extraS + m)) {
+          const margin = isGreenbelt ? -3.0 : m;
+          if (Math.abs(lx) < p.width * 0.5 + margin &&
+              lz > -(p.depth * 0.5 + extraN + margin) &&
+              lz <  (p.depth * 0.5 + extraS + margin)) {
             return false;
           }
         }
       }
-      // Keep driveway access stubs for CF-01..CF-03 clear of trees/bushes
-      if (x > 4 && x < 20 && z > 231 && z < 241) return false;
-      if (x > 22 && x < 33 && z > 238 && z < 254) return false;
-      if (x > -22 && x < -6 && z > 233 && z < 243) return false;
-      if (x > -41 && x < -30 && z > 239 && z < 261) return false;
-      if (x > 42 && x < 62 && z > 232 && z < 259) return false;
-      if (Math.abs(x - 12.0) < 2.2 + m && Math.abs(z - 295.0) < 9.5 + m) return false;
-      if (Math.abs(x - 73.4) < 2.4 + m && Math.abs(z - 297.2) < 9.5 + m) return false;
+      // Keep Band 1 service alleys clear of trees/bushes (shifted +350m)
+      if (Math.abs(x - 12.0) < 2.2 + m && Math.abs(z - 645.0) < 9.5 + m) return false;
+      if (Math.abs(x - 73.4) < 2.4 + m && Math.abs(z - 647.2) < 9.5 + m) return false;
+      if (typeof bandFillOccupies === 'function' && bandFillOccupies(x, z, m)) return false;
       return true;
     }
 
@@ -1518,17 +2382,22 @@
     });
     ctx.materials.push(patchMat);
 
+    // Band 1 River Town woodland pockets (shifted +350m) + Band 2 Greenbelt perimeter pines (open central sightline!)
     const pocketZones = [
-      { x0:   -6, x1:  40, z0: 256, z1: 286, nP:  7, nT: 14, nB: 20 },
-      { x0:  -54, x1: -22, z0: 263, z1: 284, nP:  5, nT: 10, nB: 16 },
-      { x0: -138, x1: -56, z0: 218, z1: 302, nP:  9, nT: 24, nB: 26 },
-      { x0: -138, x1: -82, z0: 314, z1: 342, nP:  4, nT: 12, nB: 14 },
-      { x0:   88, x1: 148, z0: 218, z1: 306, nP:  9, nT: 24, nB: 26 },
-      { x0:   76, x1: 142, z0: 320, z1: 344, nP:  4, nT: 12, nB: 14 },
-      { x0:   44, x1:  86, z0: 250, z1: 284, nP:  5, nT: 12, nB: 16 },
-      { x0:  -54, x1: -46, z0: 320, z1: 339, nP:  2, nT:  4, nB:  8 },
-      { x0:   39, x1:  48, z0: 326, z1: 340, nP:  2, nT:  4, nB:  8 },
-      { x0:  -12, x1:  16, z0: 238, z1: 250, nP:  2, nT:  4, nB:  6 },
+      { x0:   -6, x1:  40, z0: 606, z1: 636, nP:  6, nT: 12, nB: 16 },
+      { x0:  -54, x1: -22, z0: 613, z1: 634, nP:  5, nT:  9, nB: 14 },
+      { x0: -138, x1: -66, z0: 550, z1: 652, nP:  8, nT: 20, nB: 22 },
+      { x0: -138, x1: -82, z0: 664, z1: 692, nP:  4, nT: 12, nB: 14 },
+      { x0:   88, x1: 148, z0: 552, z1: 656, nP:  8, nT: 20, nB: 22 },
+      { x0:   76, x1: 142, z0: 670, z1: 694, nP:  4, nT: 12, nB: 14 },
+      { x0:   44, x1:  86, z0: 600, z1: 634, nP:  5, nT: 10, nB: 14 },
+      { x0:  -54, x1: -46, z0: 670, z1: 689, nP:  2, nT:  4, nB:  8 },
+      { x0:   39, x1:  48, z0: 676, z1: 690, nP:  2, nT:  4, nB:  8 },
+      // Band 2 Greenbelt flank groves (framing |x| > 58 so center skyline sightline stays wide open)
+      { x0: -128, x1: -64, z0: 432, z1: 510, nP:  6, nT: 16, nB: 18 },
+      { x0:   62, x1: 132, z0: 432, z1: 510, nP:  6, nT: 16, nB: 18 },
+      { x0:  -60, x1: -24, z0: 428, z1: 438, nP:  2, nT:  5, nB:  8 },
+      { x0:   24, x1:  60, z0: 498, z1: 510, nP:  2, nT:  5, nB:  8 },
     ];
 
     const patchSpots = [];
@@ -1627,6 +2496,7 @@
       canopyIM.castShadow = canopyIM.receiveShadow = true;
       trunkIM.frustumCulled = canopyIM.frustumCulled = false;
 
+      const treeEntries = [];
       for (let i = 0; i < treeSpots.length; i++) {
         const s = treeSpots[i];
         const sc = 0.78 + rnd() * 0.56;
@@ -1644,13 +2514,22 @@
         color.setRGB(0.15 * gv, 0.27 * gv, 0.14 * gv);
         canopyIM.setColorAt(i, color);
 
-        ctx.addColliderBox(s.x, s.y + 1.8 * sc, s.z, 0.30 * sc, 1.8 * sc, 0.30 * sc, 0, true);
+        const cb = ctx.addColliderBox(s.x, s.y + 1.8 * sc, s.z, 0.30 * sc, 1.8 * sc, 0.30 * sc, 0, true);
+        treeEntries.push({
+          idx: i, x: s.x, y: s.y, z: s.z, sc,
+          matrix: dummy.matrix.clone(),
+          colliderBody: cb,
+          mass: Math.round(180 + sc * 60),
+        });
       }
       trunkIM.instanceMatrix.needsUpdate = true;
       canopyIM.instanceMatrix.needsUpdate = true;
       if (trunkIM.instanceColor) trunkIM.instanceColor.needsUpdate = true;
       if (canopyIM.instanceColor) canopyIM.instanceColor.needsUpdate = true;
       townGroup.add(trunkIM, canopyIM);
+      if (typeof registerBreakableTreePool === 'function') {
+        registerBreakableTreePool('town_pocket_pines', trunkIM, canopyIM, treeEntries);
+      }
     }
 
     // ---- 3. Low Woodland Bushes / Shrubs (1 InstancedMesh, parent-anchored near tree trunks & pocket edges) ----
@@ -1740,7 +2619,7 @@
     const signGroup = new THREE.Group();
     signGroup.name = 'SOUTH_TOWN_SIGNS';
 
-    const popResult = _populateParcels(townGroup, merger, signGroup, ctx);
+    const popResult = _populateParcels(townGroup, merger, signGroup, ctx, townMats);
     const summary = popResult.summary || [];
     const batchDrawCalls = merger.finalize(townGroup, 'SOUTH_TOWN_BATCH_');
     townGroup.add(signGroup);
@@ -1755,7 +2634,11 @@
   }
 
   global.buildSouthTown = buildSouthTown;
+  global.getBandFacadeTextures = getBandFacadeTextures;
+  global.disposeBandFacadeTextures = disposeBandFacadeTextures;
   if (typeof globalThis !== 'undefined') {
     globalThis.buildSouthTown = buildSouthTown;
+    globalThis.getBandFacadeTextures = getBandFacadeTextures;
+    globalThis.disposeBandFacadeTextures = disposeBandFacadeTextures;
   }
 })(typeof window !== 'undefined' ? window : globalThis);

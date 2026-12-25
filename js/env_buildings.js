@@ -658,12 +658,32 @@ function onBuildingBlockCollide(block, e) {
   const contact = e.contact;
   if (!contact || !contact.getImpactVelocityAlongNormal) return;
   const impact = Math.abs(contact.getImpactVelocityAlongNormal());
+  const other = contact.bi === block.body ? contact.bj : contact.bi;
+  const bv = block.body && block.body.velocity;
+  const bSpd = (bv && Number.isFinite(bv.x + bv.y + bv.z)) ? Math.sqrt(bv.x * bv.x + bv.y * bv.y + bv.z * bv.z) : 0;
+  const effSpd = Math.max(impact, bSpd);
+  const falling = !!(bv && bv.y < -0.5);
+  // Direct crush handoff for enemies and vehicles before building-vs-building minImpact gate
+  if (other && other.__enemy && typeof applyCrushToEnemy === 'function') {
+    const hitDir = bSpd > 0.35 ? { x: bv.x / bSpd, y: bv.y / bSpd, z: bv.z / bSpd } : { x: 0, y: -1, z: 0 };
+    const overhead = !!(block.body.position && other.position && block.body.position.y > other.position.y + 0.15);
+    applyCrushToEnemy(other.__enemy, block.body, block.mass || 400, effSpd, other.position, hitDir, {
+      isStruct: true, isHeavy: true, falling, overhead,
+    });
+    return;
+  }
+  if (other && other.__car && typeof applyCrushToCar === 'function') {
+    const overhead = !!(block.body.position && other.position && block.body.position.y >= other.position.y);
+    applyCrushToCar(other.__car, block.body, block.mass || 400, effSpd, other.position, {
+      isStruct: true, isHeavy: true, falling, overhead,
+    });
+    return;
+  }
   // collapse debris loses energy fast — it should pancake, not act like
   // a wrecking ball. Only genuinely fast hits (long falls, thrown
   // blocks) knock loose intact neighbors.
   const minImpact = block.collapse ? 14 : 6;
   if (impact < minImpact) return;
-  const other = contact.bi === block.body ? contact.bj : contact.bi;
   const target = other && other.__buildingBlock;
   if (target && target.state === 'static') hitBuildingBlock(target, impact, block.body.position);
 }
@@ -1134,6 +1154,11 @@ function detonateTearFlight(f) {
         touchedRecs.add(blk.rec);
       }
       activeBuildingRubble++;
+      if (typeof sweepHeavyCrush === 'function') {
+        sweepHeavyCrush(bb, blk.hx, blk.hy, blk.hz, {
+          mass: blk.mass || 400, isStruct: true, isHeavy: true, falling: f.svy < -0.5, overhead: true,
+        });
+      }
     } else {
       // Excess interior blocks shatter on impact into throttled debris bursts
       if (fxCount < 10 && bb && bb.position) {
@@ -1294,13 +1319,31 @@ function buildingBlockColliders(px, pz) {
 // Wake nearby sleepers (cannon then knocks them physically) and manually
 // plow the kinematic/parked ones.
 function heldPlowCollide(h) {
-  if (!h || (h.mass || 10) > 85) return; // Restrict CCD sweeps to <= 85 kg
+  if (!h) return;
   const b = h.body, p = b ? b.position : null;
   if (!p) return;
+  const mass = h.mass || (typeof getImpactBodyMass === 'function' ? getImpactBodyMass(b) : 10);
+  const isHeavyHeld = mass > 85 || (typeof isStructuralCrushBody === 'function' && isStructuralCrushBody(b, { mass }));
   const sp = Math.sqrt(b.velocity.x * b.velocity.x + b.velocity.y * b.velocity.y + b.velocity.z * b.velocity.z);
+
+  // Heavy/structural held slabs skip light-prop push-off & 50-dmg cap, and instead crush NPCs & cars directly
+  if (isHeavyHeld) {
+    if (sp >= 0.6 || b.velocity.y < -0.5) {
+      if (typeof sweepHeavyCrush === 'function') {
+        const rec = h.rec;
+        const hx = (rec && rec.hx) || (rec && rec.halfExtents && rec.halfExtents.x) || (h.dims && h.dims[0] * 0.5) || 1.2;
+        const hy = (rec && rec.hy) || (rec && rec.halfExtents && rec.halfExtents.y) || (h.dims && h.dims[1] * 0.5) || 1.2;
+        const hz = (rec && rec.hz) || (rec && rec.halfExtents && rec.halfExtents.z) || (h.dims && h.dims[2] * 0.5) || 1.2;
+        sweepHeavyCrush(b, hx, hy, hz, {
+          mass, isHeavy: true, isStruct: true, falling: b.velocity.y < -0.5, overhead: true,
+        });
+      }
+    }
+    return;
+  }
+
   if (sp < 1) return;
   const dirx = b.velocity.x / sp, diry = b.velocity.y / sp, dirz = b.velocity.z / sp;
-  const mass = h.mass || 10;
 
   // wake sleeping dynamics near the held object — cannon collisions engage
   for (const body of PHYS_WORLD.bodies) {
@@ -1311,7 +1354,7 @@ function heldPlowCollide(h) {
     if (dx * dx + dy * dy + dz * dz < 16) body.wakeUp();
   }
 
-  // enemies (always kinematic) — damage + knockback on contact
+  // enemies (always kinematic) — speed-driven hit + knockback for light held objects
   if (typeof enemies !== 'undefined' && typeof damageEnemy === 'function') {
     const nowMs = performance.now();
     for (const e of enemies) {
@@ -1321,10 +1364,6 @@ function heldPlowCollide(h) {
       const dx = ep.x - p.x, dy = ep.y - p.y, dz = ep.z - p.z;
       if (dx * dx + dy * dy + dz * dz > 2.6) continue;
       const impact = sp * mass * 0.35;
-      // TK-held blocks outweigh props by orders of magnitude — raw
-      // sp×mass one-shotted every enemy near a grabbed wall. Cap the
-      // hit like a normal collision and throttle to ~3 hits/sec per
-      // enemy; knockback below still scales with real swing speed.
       if (impact > 4 && nowMs - (e._plowT || 0) > 350) {
         e._plowT = nowMs;
         damageEnemy(e, Math.min(impact, 50), p);
@@ -1333,7 +1372,7 @@ function heldPlowCollide(h) {
       e.kbx = dirx * (6 + sp * 0.9) * kbs; e.kbz = dirz * (6 + sp * 0.9) * kbs;
       e.vy = Math.max(e.vy || 0, (diry * sp * 0.6 + 2) * kbs);
       e.kbT = 0.9;
-      // solid bodies — a held item can't ghost through an enemy. Push the
+      // solid bodies — a light held item can't ghost through an enemy. Push the
       // HELD object out horizontally; its hold-spring slides it around.
       const he = e.body.shapes && e.body.shapes[0] && e.body.shapes[0].halfExtents;
       const er = he ? Math.max(he.x, he.z) * 1.15 : 0.6;
@@ -1741,6 +1780,11 @@ function updateBuildings(dt) {
           continue;
         }
         writeBuildingBlockMatrix(block);
+        if (typeof sweepHeavyCrush === 'function') {
+          sweepHeavyCrush(b, block.hx, block.hy, block.hz, {
+            mass: block.mass || 400, isStruct: true, isHeavy: true, falling: b.velocity.y < -0.5,
+          });
+        }
         const groundY = typeof surfaceHeightAt === 'function' ? surfaceHeightAt(p.x, p.z) : heightAt(p.x, p.z);
         if (typeof settleDynamicBodyOnGround === 'function') {
           const gRes = settleDynamicBodyOnGround(b, groundY, dt);

@@ -15,6 +15,8 @@ function init() {
   if (typeof MASTER_PLANNER !== 'undefined') MASTER_PLANNER.evaluateGlobalPlan({ force: true });
   if (typeof buildMasterPlanCity === 'function') buildMasterPlanCity();
   if (typeof initSouthRiver === 'function') initSouthRiver();
+  if (typeof initNorthLiaison === 'function') initNorthLiaison();
+  if (typeof initEllis === 'function') initEllis();
   if (typeof initTkProgressionWorld === 'function') initTkProgressionWorld();
   initLighting();
   initEnvironment();
@@ -25,6 +27,8 @@ function init() {
   initInventory();
   initFX();
   initDamageNumbers();
+  if (typeof initTraversal === 'function') initTraversal();
+  if (typeof initMassPin === 'function') initMassPin();
   initUI();
   if (typeof initIntro === 'function') initIntro();
   initPostFX();
@@ -571,6 +575,7 @@ function loop() {
       dt = rawDt * 0.06;
     }
     updatePlayer(dt, time);
+    if (typeof updateTraversal === 'function') updateTraversal(dt, time);
     profMark('player');
     updateTK(dt, time);
     profMark('tk');
@@ -582,6 +587,7 @@ function loop() {
     profMark('physics');
     updatePropPhysics(dt);
     if (typeof updateStructuralAssemblies === 'function') updateStructuralAssemblies(dt);
+    if (typeof updateDestructionTiers === 'function') updateDestructionTiers(dt, time);
     if (typeof updateVoronoiFracture === 'function') updateVoronoiFracture(dt);
     if (typeof updateWorldDressing === 'function') updateWorldDressing(dt);
     updateInventory(dt);
@@ -594,6 +600,7 @@ function loop() {
     profMark('enemies');
     if (typeof updateAxes === 'function') updateAxes(dt);
     if (typeof carsUpdate === 'function' && typeof cars !== 'undefined' && cars.length) carsUpdate(dt, time);
+    if (typeof updateMassPin === 'function') updateMassPin(dt, time);
     updateCamps(dt);
     if (typeof updateIceGiants === 'function') updateIceGiants(dt, time, player.pos);
     updateEnvironment(dt, time);
@@ -614,7 +621,9 @@ function loop() {
     if (typeof audioUpdateAmbience === 'function') {
       const heldMass = (typeof tk !== 'undefined' && tk.held && tk.held.rec) ? (tk.held.rec.mass || 20) : 0;
       const rainF = (typeof weather !== 'undefined' && weather) ? (weather.rainF || 0) : 0;
-      const speaking = typeof isIntroSpeaking === 'function' && isIntroSpeaking();
+      const speaking = (typeof isIntroSpeaking === 'function' && isIntroSpeaking()) ||
+                       (typeof isEastForestSpeaking === 'function' && isEastForestSpeaking()) ||
+                       (typeof isNorthLiaisonSpeaking === 'function' && isNorthLiaisonSpeaking());
       audioUpdateAmbience(rawDt, rainF, Math.hypot(player.vel.x, player.vel.z), !!player.hover, heldMass, {
         z: player.pos.z,
         speaking,
@@ -624,11 +633,15 @@ function loop() {
     profMark('fx');
   } else if (typeof audioUpdateAmbience === 'function') {
     const introLive = !timePaused && typeof INTRO !== 'undefined' && INTRO && INTRO.active;
-    if (introLive) {
+    const efCutLive = !timePaused && typeof isEastForestCutsceneActive === 'function' && isEastForestCutsceneActive();
+    const nlLive = !timePaused && typeof isNorthLiaisonActive === 'function' && isNorthLiaisonActive();
+    if (introLive || efCutLive || nlLive) {
       const rainF = (typeof weather !== 'undefined' && weather) ? (weather.rainF || 0) : 0;
-      const speaking = typeof isIntroSpeaking === 'function' && isIntroSpeaking();
-      audioUpdateAmbience(rawDt, rainF, 2.08, false, 0, {
-        z: player && player.pos ? player.pos.z : 380,
+      const speaking = (typeof isIntroSpeaking === 'function' && isIntroSpeaking()) ||
+                       (typeof isEastForestSpeaking === 'function' && isEastForestSpeaking()) ||
+                       (typeof isNorthLiaisonSpeaking === 'function' && isNorthLiaisonSpeaking());
+      audioUpdateAmbience(rawDt, rainF, introLive ? 2.08 : 0, false, 0, {
+        z: player && player.pos ? player.pos.z : 730,
         speaking,
         paused: false,
       });
@@ -640,6 +653,9 @@ function loop() {
   // intro cutscene runs even before uiStarted resolves its first frames —
   // it owns the camera until it hands control back
   if (!timePaused && typeof updateSouthRiver === 'function') updateSouthRiver(dt, time);
+  if (!timePaused && typeof updateEastForest === 'function') updateEastForest(dt, time);
+  if (!timePaused && typeof updateNorthLiaison === 'function') updateNorthLiaison(dt, time);
+  if (!timePaused && typeof updateEllis === 'function') updateEllis(dt, time);
   if (!timePaused && typeof updateIntro === 'function') updateIntro(dt, time);
   profMark('queue');
   flushInstanceUpdates();
@@ -669,12 +685,15 @@ function resetWorld() {
   if (typeof inventoryReset === 'function') inventoryReset();
   if (typeof resetTerrain === 'function') resetTerrain();
   if (typeof resetStructuralAssemblies === 'function') resetStructuralAssemblies();
+  if (typeof disposeDestructionTiers === 'function') disposeDestructionTiers();
   if (typeof resetVoronoiFracture === 'function') resetVoronoiFracture();
   if (typeof disposeMasterPlanScene === 'function') disposeMasterPlanScene();
   if (typeof purgeAllWorldMeshes === 'function') purgeAllWorldMeshes();
   if (typeof MASTER_PLANNER !== 'undefined') MASTER_PLANNER.evaluateGlobalPlan({ force: true });
   if (typeof buildMasterPlanCity === 'function') buildMasterPlanCity();
   if (typeof initSouthRiver === 'function') initSouthRiver();
+  if (typeof initNorthLiaison === 'function') initNorthLiaison();
+  if (typeof initEllis === 'function') initEllis();
   if (typeof resetTkProgressionWorld === 'function') resetTkProgressionWorld();
   if (typeof resetEnemies === 'function') resetEnemies();
   if (typeof resetEnforcerVehicles === 'function') resetEnforcerVehicles();
@@ -683,6 +702,8 @@ function resetWorld() {
   if (typeof resetShockwaves === 'function') resetShockwaves();
   if (typeof resetFX === 'function') resetFX();
   if (typeof resetDamageNumbers === 'function') resetDamageNumbers();
+  if (typeof resetTraversal === 'function') resetTraversal();
+  if (typeof resetMassPin === 'function') resetMassPin();
   _hitStopT = 0;
   uiToast('WORLD RESET', 'master plan city restored');
 }

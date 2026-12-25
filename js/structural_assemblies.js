@@ -75,6 +75,16 @@
     }
   }
 
+  function _clearVoronoiForAssembly(asm) {
+    if (!asm) return;
+    const id = asm.buildingId || (asm.building && asm.building.id);
+    if (id !== undefined && id !== null &&
+        typeof VORONOI_FRACTURE !== 'undefined' && VORONOI_FRACTURE &&
+        typeof VORONOI_FRACTURE.clearBuildingDamage === 'function') {
+      VORONOI_FRACTURE.clearBuildingDamage(id, { removeCollider: true });
+    }
+  }
+
   function _hash(n) {
     const x = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
     return x - Math.floor(x);
@@ -764,11 +774,20 @@
 
     const styleCounts = { prewar_limestone: 0, brick_loft: 0, brutalist_tower: 0, urban_brownstone: 0 };
 
-    // Pass 1: Plan every building's modular components and support joint graph
-    for (let i = 0; i < plan.parcels.length; i++) {
-      const b = plan.parcels[i].building;
+    // Pass 1: Plan every city building + Band 4 Outer Mid-Rise Ring (z = 210..315, 3-5F)
+    const allBuildings = [];
+    for (let i = 0; i < plan.parcels.length; i++) allBuildings.push(plan.parcels[i].building);
+    if (typeof SOUTH_RIVER_BAND4_BUILDINGS !== 'undefined' && Array.isArray(SOUTH_RIVER_BAND4_BUILDINGS)) {
+      for (let i = 0; i < SOUTH_RIVER_BAND4_BUILDINGS.length; i++) {
+        allBuildings.push(SOUTH_RIVER_BAND4_BUILDINGS[i]);
+      }
+    }
+
+    for (let i = 0; i < allBuildings.length; i++) {
+      const b = allBuildings[i];
       const elev = sampleElev(b.x, b.z, b.w * 0.5, b.d * 0.5, b.ry);
       const asm = _planBuildingAssembly(b, i, elev);
+      asm.destroyedAt = -1;
       _assemblies.push(asm);
       _assemblyById.set(asm.id, asm);
       styleCounts[asm.style] = (styleCounts[asm.style] || 0) + 1;
@@ -796,6 +815,20 @@
         asm.proxyBody = body;
         b._colliderBody = body;
         if (staticBodiesOut) staticBodiesOut.push(body);
+      }
+      // Register Band 4 mid-rises into STATIC_AABBS so player & roof-standing work identically to city
+      if (b.band === 4 && typeof STATIC_AABBS !== 'undefined') {
+        const aabb = {
+          minX: b.x - b.w * 0.5,
+          maxX: b.x + b.w * 0.5,
+          minZ: b.z - b.d * 0.5,
+          maxZ: b.z + b.d * 0.5,
+          y0: asm.gy,
+          y1: asm.gy + asm.roofY,
+          building: b,
+        };
+        STATIC_AABBS.push(aabb);
+        asm._band4Aabb = aabb;
       }
     }
 
@@ -1402,6 +1435,7 @@
         triggeredFloor = fl;
         asm.collapsed = true;
         _evictBuildingSpatial(asm);
+        _clearVoronoiForAssembly(asm);
         if (asm.collapseFloor < 0 || fl < asm.collapseFloor) asm.collapseFloor = fl;
 
         // Overturning lean vector points AWAY from remaining Center of Support toward undermined side
@@ -1652,6 +1686,29 @@
       impactSpeed = (_isFiniteCoord(other.velocity.x) && _isFiniteCoord(other.velocity.y) && _isFiniteCoord(other.velocity.z))
         ? other.velocity.length() : 0;
     }
+    const cv = comp.body && comp.body.velocity;
+    const cSpd = (cv && _isFiniteCoord(cv.x) && _isFiniteCoord(cv.y) && _isFiniteCoord(cv.z))
+      ? Math.sqrt(cv.x * cv.x + cv.y * cv.y + cv.z * cv.z) : 0;
+    const effSpd = Math.max(impactSpeed, cSpd);
+    const falling = !!(cv && cv.y < -0.5);
+
+    // Direct crush handoff for NPCs and vehicles (even on slow toppling slabs < 4.5 m/s)
+    if (other.__enemy && typeof applyCrushToEnemy === 'function') {
+      const hitDir = cSpd > 0.35 ? { x: cv.x / cSpd, y: cv.y / cSpd, z: cv.z / cSpd } : { x: 0, y: -1, z: 0 };
+      const overhead = !!(comp.body && comp.body.position && other.position && comp.body.position.y > other.position.y + 0.15);
+      applyCrushToEnemy(other.__enemy, comp.body, comp.mass || 600, effSpd, other.position, hitDir, {
+        isStruct: true, isHeavy: true, falling, overhead,
+      });
+      return;
+    }
+    if (other.__car && typeof applyCrushToCar === 'function') {
+      const overhead = !!(comp.body && comp.body.position && other.position && comp.body.position.y >= other.position.y);
+      applyCrushToCar(other.__car, comp.body, comp.mass || 600, effSpd, other.position, {
+        isStruct: true, isHeavy: true, falling, overhead,
+      });
+      return;
+    }
+
     if (!Number.isFinite(impactSpeed) || impactSpeed < 4.5) return;
 
     const ud = other.userData;
@@ -1938,6 +1995,7 @@
 
     // Evict lifted building from Master Planner spatial registry so no invisible wall remains
     _evictBuildingSpatial(asm);
+    _clearVoronoiForAssembly(asm);
 
     // Remove coarse static proxy & individual static colliders while carried as a root rigid body
     if (asm.proxyBody && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
@@ -2106,6 +2164,7 @@
     asm.collapsed = true;
     asm.collapseFloor = 0;
     _evictBuildingSpatial(asm);
+    _clearVoronoiForAssembly(asm);
 
     for (let fi = 0; fi < asm.floorBuckets.length; fi++) {
       asm.floorBuckets[fi].collapsed = true;
@@ -2165,6 +2224,7 @@
     asm.collapsed = true;
     asm.collapseFloor = 0;
     _evictBuildingSpatial(asm);
+    _clearVoronoiForAssembly(asm);
     asm.leanWorld.copy(dir);
     asm.tiltAxis.crossVectors(_up, dir).normalize();
 
@@ -2726,7 +2786,15 @@
 
     // 7.1. Sync any currently held whole-building root assemblies right after Cannon.js physics steps
     for (let a = 0; a < _assemblies.length; a++) {
-      if (_assemblies[a].rootHeld) syncBuildingRootTransform(_assemblies[a]);
+      const asm = _assemblies[a];
+      if (!asm.rootHeld) continue;
+      syncBuildingRootTransform(asm);
+      if (asm.rootBody && typeof sweepHeavyCrush === 'function') {
+        const b = asm.building;
+        sweepHeavyCrush(asm.rootBody, b.w * 0.5, asm.roofY * 0.5, b.d * 0.5, {
+          isStruct: true, isHeavy: true, falling: asm.rootBody.velocity.y < -0.5, overhead: true,
+        });
+      }
     }
 
     // 7a. Release staggered upper-floor pancake collapse components on schedule
@@ -2795,6 +2863,11 @@
       comp.quat.set(bq.x, bq.y, bq.z, bq.w);
       _writeComponentInstance(comp);
       comp._syncedSleeping = isSleeping;
+      if (!isSleeping && body.type === CANNON.Body.DYNAMIC && typeof sweepHeavyCrush === 'function') {
+        sweepHeavyCrush(body, comp.halfExtents.x, comp.halfExtents.y, comp.halfExtents.z, {
+          mass: comp.mass || 600, isStruct: true, isHeavy: true, falling: body.velocity.y < -0.5,
+        });
+      }
     }
 
     // 7c. Sync dynamic exposed rebar bundles (when torn free by TK)
@@ -3035,69 +3108,106 @@
     _pendingImpacts.length = 0;
   }
 
-  function resetStructuralAssemblies() {
-    // Restore every component, joint, rigid body, root container, and instanced matrix cleanly in place
+  function restoreAssembly(asm) {
+    if (!asm) return false;
     if (typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
-      for (let a = 0; a < _assemblies.length; a++) {
-        const asm = _assemblies[a];
-        if (asm.rootBody) {
-          try { PHYS_WORLD.removeBody(asm.rootBody); } catch (_) {}
-          asm.rootBody = null;
-        }
-        asm.rootHeld = false;
-        asm.heldMembers = null;
-        if (asm.rootNode) {
-          asm.rootNode.position.copy(asm.initRootPos);
-          asm.rootNode.quaternion.copy(asm.initRootQuat);
-        }
-
-        for (let ci = 0; ci < asm.components.length; ci++) {
-          const c = asm.components[ci];
-          if (c.body) {
-            try { PHYS_WORLD.removeBody(c.body); } catch (_) {}
-            c.body = null;
-          }
-          c.state = 'supported';
-          c.shattered = false;
-          c.glazingShattered = false;
-          c.fadingOut = false;
-          c.fadeT = 0;
-          c.fadeScale = 1.0;
-          c.settleTime = 0;
-          c.hp = c.maxHp;
-          c.pos.copy(c.initPos);
-          c.quat.copy(c.initQuat);
-          _writeComponentInstance(c);
-          _tintComponentInstance(c, 1.0);
-        }
-        for (let ji = 0; ji < asm.joints.length; ji++) {
-          asm.joints[ji].intact = true;
-        }
-        for (let fi = 0; fi < asm.floorBuckets.length; fi++) {
-          asm.floorBuckets[fi].collapsed = false;
-        }
-        asm.brokenJointCount = 0;
-        asm.physicsPromoted = false;
-        asm.collapsed = false;
-        asm.collapseFloor = -1;
-
-        if (!asm.proxyBody && typeof CANNON !== 'undefined') {
-          const b = asm.building;
-          const body = new CANNON.Body({ mass: 0 });
-          body.collisionFilterGroup = typeof CANNON_GROUP_BUILDING !== 'undefined' ? CANNON_GROUP_BUILDING : 1;
-          body.collisionFilterMask = typeof CANNON_GROUP_BUILDING !== 'undefined' ? ~CANNON_GROUP_BUILDING : -1;
-          body.addShape(new CANNON.Box(new CANNON.Vec3(b.w * 0.5, (asm.roofY + 0.4) * 0.5, b.d * 0.5)));
-          body.position.set(b.x, asm.gy + (asm.roofY + 0.4) * 0.5, b.z);
-          if (Math.abs(b.ry) > 1e-4) body.quaternion.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), b.ry);
-          body.userData = { structProxy: asm, originBuildingId: asm.id };
-          body.addEventListener('collide', (ev) => _onProxyBodyCollide(asm, ev));
-          PHYS_WORLD.addBody(body);
-          asm.proxyBody = body;
-          b._colliderBody = body;
-        }
+      if (asm.rootBody) {
+        try { PHYS_WORLD.removeBody(asm.rootBody); } catch (_) {}
+        asm.rootBody = null;
       }
     }
+    asm.rootHeld = false;
+    asm.heldMembers = null;
+    if (asm.rootNode) {
+      asm.rootNode.position.copy(asm.initRootPos);
+      asm.rootNode.quaternion.copy(asm.initRootQuat);
+    }
+    for (let ci = 0; ci < asm.components.length; ci++) {
+      const c = asm.components[ci];
+      if (c.body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+        try { PHYS_WORLD.removeBody(c.body); } catch (_) {}
+        c.body = null;
+      }
+      const di = _dynamicComps.indexOf(c);
+      if (di >= 0) _dynamicComps.splice(di, 1);
+      c.state = 'supported';
+      c.shattered = false;
+      c.glazingShattered = false;
+      c.fadingOut = false;
+      c.fadeT = 0;
+      c.fadeScale = 1.0;
+      c.settleTime = 0;
+      c.hp = c.maxHp;
+      c.pos.copy(c.initPos);
+      c.quat.copy(c.initQuat);
+      _writeComponentInstance(c);
+      _tintComponentInstance(c, 1.0);
+    }
+    for (let ji = 0; ji < asm.joints.length; ji++) {
+      asm.joints[ji].intact = true;
+    }
+    for (let fi = 0; fi < asm.floorBuckets.length; fi++) {
+      asm.floorBuckets[fi].collapsed = false;
+    }
+    asm.brokenJointCount = 0;
+    asm.physicsPromoted = false;
+    asm.collapsed = false;
+    asm.collapseFloor = -1;
+    asm.destroyedAt = -1;
+    if (asm.building) asm.building.collapsed = false;
 
+    if (asm._band4Aabb) {
+      const b = asm.building;
+      asm._band4Aabb.minX = b.x - b.w * 0.5;
+      asm._band4Aabb.maxX = b.x + b.w * 0.5;
+      asm._band4Aabb.minZ = b.z - b.d * 0.5;
+      asm._band4Aabb.maxZ = b.z + b.d * 0.5;
+      asm._band4Aabb.y0 = asm.gy;
+      asm._band4Aabb.y1 = asm.gy + asm.roofY;
+    }
+
+    if (!asm.proxyBody && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD && typeof CANNON !== 'undefined') {
+      const b = asm.building;
+      const body = new CANNON.Body({ mass: 0 });
+      body.collisionFilterGroup = typeof CANNON_GROUP_BUILDING !== 'undefined' ? CANNON_GROUP_BUILDING : 1;
+      body.collisionFilterMask = typeof CANNON_GROUP_BUILDING !== 'undefined' ? ~CANNON_GROUP_BUILDING : -1;
+      body.addShape(new CANNON.Box(new CANNON.Vec3(b.w * 0.5, (asm.roofY + 0.4) * 0.5, b.d * 0.5)));
+      body.position.set(b.x, asm.gy + (asm.roofY + 0.4) * 0.5, b.z);
+      if (Math.abs(b.ry) > 1e-4) body.quaternion.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), b.ry);
+      body.userData = { structProxy: asm, originBuildingId: asm.id };
+      body.addEventListener('collide', (ev) => _onProxyBodyCollide(asm, ev));
+      PHYS_WORLD.addBody(body);
+      asm.proxyBody = body;
+      b._colliderBody = body;
+    }
+    if (_pools) {
+      for (const k in _pools) {
+        if (_pools[k] && _pools[k].instanceMatrix) _pools[k].instanceMatrix.needsUpdate = true;
+      }
+    }
+    return true;
+  }
+
+  function getDamagedAssemblies() {
+    const out = [];
+    const nowT = (typeof DESTRUCTION_TIERS !== 'undefined' && DESTRUCTION_TIERS && DESTRUCTION_TIERS.getState)
+      ? DESTRUCTION_TIERS.getState().simTime : 0;
+    for (let i = 0; i < _assemblies.length; i++) {
+      const asm = _assemblies[i];
+      if (!asm.physicsPromoted && !asm.collapsed && asm.brokenJointCount <= 0) continue;
+      if (asm.destroyedAt === undefined || asm.destroyedAt < 0) asm.destroyedAt = nowT;
+      if (asm.collapsed && asm._band4Aabb) {
+        asm._band4Aabb.minX = 1e9; asm._band4Aabb.maxX = -1e9;
+      }
+      out.push(asm);
+    }
+    return out;
+  }
+
+  function resetStructuralAssemblies() {
+    for (let a = 0; a < _assemblies.length; a++) {
+      restoreAssembly(_assemblies[a]);
+    }
     _clearPickableRebarAndDebris();
     _dynamicComps.length = 0;
     _pendingCollapses.length = 0;
@@ -3124,6 +3234,8 @@
     raycastBuildingRoots,
     update: updateStructuralAssemblies,
     reset: resetStructuralAssemblies,
+    restoreAssembly,
+    getDamagedAssemblies,
     dispose: disposeStructuralAssemblies,
     despawnBody,
     getAssemblies: () => _assemblies,

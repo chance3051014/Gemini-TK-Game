@@ -1691,6 +1691,9 @@ function initSettlement() {
     if (typeof playerControlActive === 'function' && !playerControlActive()) return; // intro cutscene
     // loot wins the keypress — only doors/NPCs get E when nothing collectable is aimed at
     if (typeof tryInventoryCollect === 'function' && tryInventoryCollect()) return;
+    if (typeof eastForestInteract === 'function' && eastForestInteract()) { audioUi(); return; }
+    if (typeof northLiaisonInteract === 'function' && northLiaisonInteract()) { audioUi(); return; }
+    if (typeof ellisInteract === 'function' && ellisInteract()) { audioUi(); return; }
     if (interactDoor) { interactDoor.target = interactDoor.open > 0.5 ? 0 : 1; audioUi(); }
     else if (interactNpc) {
       const n = interactNpc;
@@ -3604,9 +3607,12 @@ function updateSettlement(dt, time) {
     if (bestD && (!bestN || bestD.distance <= bestN.distance)) interactDoor = bestD.door;
     else if (bestN) interactNpc = bestN.npc;
   }
+  const nlPrompt = typeof northLiaisonInteractPrompt === 'function' ? northLiaisonInteractPrompt() : null;
+  const elPrompt = typeof ellisInteractPrompt === 'function' ? ellisInteractPrompt() : null;
+  const efPrompt = typeof eastForestInteractPrompt === 'function' ? eastForestInteractPrompt() : null;
   uiSetInteract(interactDoor
     ? (interactDoor.open > 0.5 ? 'E — close door' : 'E — open door')
-    : interactNpc ? 'E — talk' : null);
+    : interactNpc ? 'E — talk' : (nlPrompt || elPrompt || efPrompt));
 }
 
 // ---------- world reset ----------

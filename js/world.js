@@ -1468,7 +1468,7 @@ function buildFarShell() {
   for (let i = 0; i < pos.count; i++) {
     const wx = pos.getX(i), wz = pos.getZ(i);
     const h = heightAt(wx, wz);
-    const srMinZ = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG.carveMinZ) ? SOUTH_RIVER_CFG.carveMinZ : 334;
+    const srMinZ = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG.carveMinZ) ? SOUTH_RIVER_CFG.carveMinZ : 684;
     const basinDrop = (wz > srMinZ && h < -0.15) ? 2.0 : 0;
     pos.setY(i, h - 0.4 - basinDrop); // sit cleanly under detailed chunks & carved river/lake
     heights[i] = h;
@@ -1539,7 +1539,7 @@ function terrainColor(x, z, h, slopeOverride, asLinear = true) {
       b = lerp(b, tb, grassW);
     }
     // Natural sloped earthen/rocky banks and submerged silt bed for south river & lake
-    const srMinZ = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG.carveMinZ) ? SOUTH_RIVER_CFG.carveMinZ : 334;
+    const srMinZ = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG.carveMinZ) ? SOUTH_RIVER_CFG.carveMinZ : 684;
     if (z > srMinZ && h < -0.04) {
       const wY = (typeof SOUTH_RIVER_CFG !== 'undefined') ? SOUTH_RIVER_CFG.waterY : -1.70;
       const bankT = ss(-0.04, -0.95, h);
@@ -2060,7 +2060,7 @@ function deformFarShell(x, z, r) {
     if (dx * dx + dz * dz > r2) continue;
     const wx = pos.getX(i), wz = pos.getZ(i);
     const h = heightAt(wx, wz);
-    const srMinZ = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG.carveMinZ) ? SOUTH_RIVER_CFG.carveMinZ : 334;
+    const srMinZ = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG.carveMinZ) ? SOUTH_RIVER_CFG.carveMinZ : 684;
     pos.setY(i, h - 0.4 - ((wz > srMinZ && h < -0.15) ? 2.0 : 0));
     dirty = true;
   }
@@ -2373,6 +2373,8 @@ function purgeAllWorldMeshes() {
     if (typeof arcLine !== 'undefined' && arcLine) keep.add(arcLine);
     if (typeof arcMarker !== 'undefined' && arcMarker) keep.add(arcMarker);
     if (typeof tkLight !== 'undefined' && tkLight) keep.add(tkLight);
+    if (typeof gravelState !== 'undefined' && gravelState && gravelState.mesh) keep.add(gravelState.mesh);
+    if (typeof debrisShieldState !== 'undefined' && debrisShieldState && debrisShieldState.mesh) keep.add(debrisShieldState.mesh);
     if (typeof shockwaves !== 'undefined' && Array.isArray(shockwaves)) {
       for (const sw of shockwaves) if (sw && sw.mesh) keep.add(sw.mesh);
     }
@@ -2478,7 +2480,7 @@ function initMinimap(forceTerrain) {
     const img = ctx.createImageData(MINIMAP_RES, MINIMAP_RES);
     const d = img.data;
     const srWaterY = (typeof SOUTH_RIVER_CFG !== 'undefined') ? SOUTH_RIVER_CFG.waterY : WATER_Y;
-    const srMinZ = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG.carveMinZ) ? SOUTH_RIVER_CFG.carveMinZ : 334;
+    const srMinZ = (typeof SOUTH_RIVER_CFG !== 'undefined' && SOUTH_RIVER_CFG.carveMinZ) ? SOUTH_RIVER_CFG.carveMinZ : 684;
     // Sample terrain on a 2x2 pixel stride (256x256 = 65k evals vs 262k) and fill 2x2 blocks,
     // caching the base terrain buffer so repeat initMinimap calls (e.g. buildMasterPlanCity)
     // only repaint crisp 512px roads/buildings instead of stalling startup.
@@ -2641,6 +2643,10 @@ function drawMinimap(playerPos, yaw) {
       ctx.fillRect(-2.5, -4, 5, 8);
       ctx.restore();
     }
+  }
+  // quest objective pin & discovered landmarks (js/quest_tracker.js)
+  if (typeof questDrawMinimapOverlay === 'function') {
+    questDrawMinimapOverlay(ctx, S, pmx, pmz, k);
   }
   // player arrow (center), rotated by yaw; north = up = -z
   ctx.translate(S / 2, S / 2);

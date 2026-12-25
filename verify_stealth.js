@@ -158,8 +158,10 @@ vm.runInContext(`
   function audioLand() {}
   function audioExplode() {}
   function audioImpact() {}
+  function audioBreak() {}
   function audioShot() {}
   function audioDroneScan() {}
+  function shakeCamera() {}
   function uiToast() {}
   function uiSetLock() {}
   function uiSyncGodMode() {}
@@ -214,7 +216,9 @@ vm.runInContext(`
   scene.add(floodPole);
   floodPole.updateMatrixWorld(true);
 
-  function makeTestGuard(x, z, yaw) {
+  function makeTestGuard(x, z, yaw, kind) {
+    const k = kind || 'cop';
+    const st = ENEMY_KINDS[k] || ENEMY_KINDS.cop;
     const body = new CANNON.Body({ mass: 0, type: CANNON.Body.KINEMATIC, position: new CANNON.Vec3(x, 0.9, z) });
     body.addShape(new CANNON.Box(new CANNON.Vec3(0.4, 0.9, 0.4)));
     PHYS_WORLD.addBody(body);
@@ -225,13 +229,18 @@ vm.runInContext(`
     const dummy = new THREE.Group();
     const e = {
       mesh, body, held: false, pinned: false, dead: false, asleep: false, boss: false,
-      kind: 'cop', faction: 'combine', provoked: false,
-      stats: ENEMY_KINDS.cop, lift: 0.9,
-      hp: 100, maxHp: 100, hx: x, hz: z, phase: 0,
+      kind: k, faction: 'combine', provoked: false,
+      stats: st, lift: 0.9,
+      hp: st.hp || 100, maxHp: st.hp || 100, hx: x, hz: z, phase: 0,
       patrolPts: [{ x, z }, { x: x + 4, z }], patrolIdx: 1, patrolPause: 0,
       aiState: 'patrol', facingYaw: yaw, searchAng: 0,
       investigatePos: null, investigateT: 0, investigateScanT: 0, investigateScanning: false,
       investigateReason: '', investigateBlockedT: 0, _investigateBaseYaw: 0,
+      warnT: 0, _warnedThisAlert: false,
+      _burstLeft: 0, _burstShotT: 0, _suppressFireCd: 0,
+      _coverPos: null, _coverCheckT: 0,
+      _flankSign: (enemies.length % 2 === 0) ? 1 : -1,
+      _slotIdx: enemies.length,
       _alertSprite: null, _alertMode: '',
       legL: dummy, legR: dummy, armL: dummy, armR: dummy, tilt: dummy,
       tkState: 'none', tkStateT: 0, tumbleActive: false, recoverT: 0,
@@ -441,6 +450,199 @@ check(t3.lblDim === 'DIM',
   `dusk/overcast open stance maps cleanly to DIM (vis=${t3.visDim.toFixed(2)}, label=${t3.lblDim})`);
 check(t3.crouchedEyeY < 1.15 && t3.crouchedEyeY > 0.95 && t3.crouchHidden === false,
   `crouch lowers camera eye height cleanly & displays CROUCH badge on #stealthHud (eyeY=${t3.crouchedEyeY.toFixed(2)}m, hud=${t3.hudText}/${t3.hudClass})`);
+
+// ============================================================
+// TEST 4: UNSEEN DAMAGE DOES NOT REVEAL PLAYER + COOLS DOWN TO PATROL
+// ============================================================
+const t4 = vm.runInContext(`(() => {
+  sentryStandDown();
+  enemies.length = 0;
+  shots.length = 0;
+  LIGHTING_STATE.dayF = 1.0; LIGHTING_STATE.nightF = 0.0; LIGHTING_STATE.over = 0; LIGHTING_STATE.rainF = 0;
+  _mockConceal = 0;
+
+  // Player hidden behind the solid wall at x=-8, z=0; victim + squadmate on east side (+8, 0) & (+12, 4)
+  player.pos.set(-8, 0, 0);
+  player.crouched = false;
+  player.crouchFrac = 0;
+  const victim = makeTestGuard(8, 0, Math.PI / 2, 'cop');
+  const mate = makeTestGuard(12, 4, Math.PI / 2, 'rifleman');
+  const farGuard = makeTestGuard(42, 0, Math.PI / 2, 'cop');
+
+  // Unseen damage arriving from the west (+X travel dir) while player has NO LOS
+  damageEnemy(victim, 18, { x: 8, y: 1.0, z: 0 }, { x: 1, y: 0, z: 0 });
+  const wlAfterUnseenHit = wantedLevel();
+  const wStateAfterUnseenHit = wantedState();
+  const victimState = victim.aiState;
+  const mateState = mate.aiState;
+  const farState = farGuard.aiState;
+  const victimProvoked = victim.provoked;
+  const mateProvoked = mate.provoked;
+  const invPos = victim.investigatePos ? { x: victim.investigatePos.x, z: victim.investigatePos.z } : null;
+  const distInvToPlayer = invPos ? Math.hypot(invPos.x - player.pos.x, invPos.z - player.pos.z) : 0;
+  // Victim should trace back west toward the wall (x < 8), NOT leak player.pos (-8)
+  const tracedTowardHit = !!(invPos && invPos.x < 7.5 && invPos.x > 0.5);
+
+  // Step forward while player remains hidden behind wall -> both investigate, scan, and cool back down to patrol
+  for (let i = 0; i < 320; i++) stepSim(0.05, 0.05);
+  const victimAfterCooldown = victim.aiState;
+  const mateAfterCooldown = mate.aiState;
+  const wlAfterCooldown = wantedLevel();
+
+  // Unseen lethal takedown also stays peaceful (squadmate investigates only)
+  victim.body.position.set(8, 0.9, 0);
+  mate.body.position.set(13, 0.9, 3);
+  damageEnemy(victim, 250, { x: 8, y: 1.0, z: 0 }, { x: 1, y: 0, z: 0 });
+  const wlAfterUnseenKill = wantedLevel();
+  const mateAfterUnseenKill = mate.aiState;
+
+  // Direct-LOS damage DOES escalate to full pursuit and skips police warning
+  sentryStandDown();
+  enemies.length = 0;
+  player.pos.set(18, 0, 0);
+  const seenCop = makeTestGuard(8, 0, Math.PI / 2, 'cop');
+  damageEnemy(seenCop, 15, { x: 8, y: 1.0, z: 0 }, { x: -1, y: 0, z: 0 });
+  const wlAfterSeenHit = wantedLevel();
+  const wStateAfterSeenHit = wantedState();
+  const seenCopWarnT = seenCop.warnT || 0;
+
+  return {
+    wlAfterUnseenHit, wStateAfterUnseenHit,
+    victimState, mateState, farState, victimProvoked, mateProvoked,
+    invPos, distInvToPlayer, tracedTowardHit,
+    victimAfterCooldown, mateAfterCooldown, wlAfterCooldown,
+    wlAfterUnseenKill, mateAfterUnseenKill,
+    wlAfterSeenHit, wStateAfterSeenHit, seenCopWarnT,
+  };
+})()`, ctx);
+
+check(t4.wlAfterUnseenHit === 0 && t4.wStateAfterUnseenHit === 'peaceful' && t4.victimState === 'investigate' && !t4.victimProvoked,
+  `unseen damage does NOT trigger pursuit or wanted level; victim enters investigate (wl=${t4.wlAfterUnseenHit}, state=${t4.victimState}, provoked=${t4.victimProvoked})`);
+check(t4.tracedTowardHit && t4.distInvToPlayer > 5.0,
+  `unseen hit traces cautiously toward hit origin without leaking player.pos (invX=${t4.invPos ? t4.invPos.x.toFixed(1) : 'null'}, distToPlayer=${t4.distInvToPlayer.toFixed(1)}m)`);
+check(t4.mateState === 'investigate' && !t4.mateProvoked && t4.farState === 'patrol',
+  `nearby squadmate investigates hit spot only while distant guard stays patrol (mate=${t4.mateState}, far=${t4.farState})`);
+check(t4.victimAfterCooldown === 'patrol' && t4.mateAfterCooldown === 'patrol' && t4.wlAfterCooldown === 0,
+  `unseen investigators cool cleanly back down to patrol without LOS (victim=${t4.victimAfterCooldown}, mate=${t4.mateAfterCooldown}, wl=${t4.wlAfterCooldown})`);
+check(t4.wlAfterUnseenKill === 0 && t4.mateAfterUnseenKill === 'investigate',
+  `unseen takedown keeps wantedLevel=0 and only prompts squadmate to investigate (wl=${t4.wlAfterUnseenKill}, mate=${t4.mateAfterUnseenKill})`);
+check(t4.wlAfterSeenHit >= 1 && t4.wStateAfterSeenHit === 'pursuit' && t4.seenCopWarnT === 0,
+  `direct-LOS damage escalates immediately to pursuit and skips cop stand-down warning (wl=${t4.wlAfterSeenHit}, state=${t4.wStateAfterSeenHit}, warnT=${t4.seenCopWarnT})`);
+
+// ============================================================
+// TEST 5: ENEMY ROLES (COP WARNING, RIFLEMAN BURST/SUPPRESS, ENFORCER FLANK) & ANTI-SWARM SPACING
+// ============================================================
+const t5 = vm.runInContext(`(() => {
+  const _seenShots = new Set();
+  function countNewShots(filterFn) {
+    let n = 0;
+    for (let i = 0; i < shots.length; i++) {
+      const s = shots[i];
+      if (!_seenShots.has(s)) {
+        _seenShots.add(s);
+        if (!filterFn || filterFn(s)) n++;
+      }
+    }
+    return n;
+  }
+
+  // 5A: Cop issues stand-down warning on non-violent visible TK, holds fire during warning, then fires
+  sentryStandDown();
+  enemies.length = 0;
+  shots.length = 0;
+  _seenShots.clear();
+  player.pos.set(20, 0, 0);
+  const cop = makeTestGuard(8, 0, Math.PI / 2, 'cop');
+  const openProp = new CANNON.Body({ mass: 2, position: new CANNON.Vec3(15, 1.0, 0) });
+  wantedWitnessTelekinesis('grab', openProp.position, openProp);
+  const copWarnInit = cop.warnT || 0;
+  // Step 1.2s (< 2.2s warning duration): cop should hold fire (0 shots)
+  let shotsDuringWarn = 0;
+  for (let i = 0; i < 24; i++) {
+    stepSim(0.05, 0.05);
+    shotsDuringWarn += countNewShots();
+  }
+  const copWarnMid = cop.warnT || 0;
+  // Step another 2.2s: warning finishes and cop opens fire
+  let shotsAfterWarn = 0;
+  for (let i = 0; i < 44; i++) {
+    stepSim(0.05, 0.05);
+    shotsAfterWarn += countNewShots();
+  }
+
+  // 5B: Rifleman fires controlled 3-round burst in open LOS, and holds/suppresses LKP when LOS breaks
+  sentryStandDown();
+  enemies.length = 0;
+  shots.length = 0;
+  _seenShots.clear();
+  player.pos.set(24, 0, 0);
+  const rif = makeTestGuard(8, 0, Math.PI / 2, 'rifleman');
+  wantedReportCrime(WANTED.crimeHeat * 2, 'unit_attacked', player.pos);
+  // Step 1.2s so rifleman finishes windup and fires a 3-round burst
+  let rifBurstShots = 0;
+  for (let i = 0; i < 24; i++) {
+    stepSim(0.05, 0.05);
+    rifBurstShots += countNewShots();
+  }
+  const rifCdAfterBurst = rif.attackCd;
+  // Now break LOS by hiding player behind wall (-8, 0, 0) while LKP stays at (+24, 0, 0)
+  shots.length = 0;
+  _seenShots.clear();
+  rif._suppressFireCd = 0;
+  player.pos.set(-8, 0, 0);
+  let rifSuppressShots = 0;
+  for (let i = 0; i < 30; i++) {
+    stepSim(0.05, 0.05);
+    rifSuppressShots += countNewShots(s => !!s.suppressive);
+  }
+  const rifHeldRange = Math.hypot(rif.body.position.x - 24, rif.body.position.z - 0);
+
+  // 5C: Enforcer flanks laterally when another Combine unit holds attention
+  sentryStandDown();
+  enemies.length = 0;
+  shots.length = 0;
+  player.pos.set(30, 0, 0);
+  const anchorCop = makeTestGuard(14, 0, Math.PI / 2, 'cop');
+  const enforcer = makeTestGuard(8, 0, Math.PI / 2, 'enforcer');
+  enforcer._flankSign = 1;
+  wantedReportCrime(WANTED.crimeHeat * 2, 'unit_attacked', player.pos);
+  stepSim(1.5, 0.05);
+  const enfFlankZ = Math.abs(enforcer.body.position.z);
+
+  // 5D: Anti-swarm spacing separates stacked units instead of clumping
+  sentryStandDown();
+  enemies.length = 0;
+  shots.length = 0;
+  player.pos.set(-16, 0, 0);
+  const s1 = makeTestGuard(10, 0, -Math.PI / 2, 'cop');
+  const s2 = makeTestGuard(10.1, 0.05, -Math.PI / 2, 'cop');
+  const s3 = makeTestGuard(10.0, -0.05, -Math.PI / 2, 'enforcer');
+  stealthAlertInvestigate(s1, { x: 4, y: 0, z: 0 }, 'sound');
+  stealthAlertInvestigate(s2, { x: 4, y: 0, z: 0 }, 'sound');
+  stealthAlertInvestigate(s3, { x: 4, y: 0, z: 0 }, 'sound');
+  stepSim(1.6, 0.05);
+  const d12 = Math.hypot(s1.body.position.x - s2.body.position.x, s1.body.position.z - s2.body.position.z);
+  const d13 = Math.hypot(s1.body.position.x - s3.body.position.x, s1.body.position.z - s3.body.position.z);
+  const d23 = Math.hypot(s2.body.position.x - s3.body.position.x, s2.body.position.z - s3.body.position.z);
+  const minSep = Math.min(d12, d13, d23);
+
+  return {
+    copWarnInit, shotsDuringWarn, copWarnMid, shotsAfterWarn,
+    rifBurstShots, rifCdAfterBurst, rifSuppressShots, rifHeldRange,
+    enfFlankZ, minSep,
+  };
+})()`, ctx);
+
+check(t5.copWarnInit > 1.5 && t5.shotsDuringWarn === 0 && t5.shotsAfterWarn >= 1,
+  `cop issues stand-down warning on non-violent visible TK, holds fire during warning, then fires (warnInit=${t5.copWarnInit.toFixed(1)}s, during=${t5.shotsDuringWarn}, after=${t5.shotsAfterWarn})`);
+check(t5.rifBurstShots >= 3 && t5.rifCdAfterBurst > 0.5,
+  `rifleman fires controlled 3-round burst followed by tactical cooldown (burstShots=${t5.rifBurstShots}, cd=${t5.rifCdAfterBurst.toFixed(2)}s)`);
+check(t5.rifSuppressShots >= 1 && t5.rifHeldRange >= 9.0,
+  `rifleman holds standoff and fires suppressive shot at LKP when LOS breaks (supShots=${t5.rifSuppressShots}, rangeToLkp=${t5.rifHeldRange.toFixed(1)}m)`);
+check(t5.enfFlankZ >= 1.2,
+  `enforcer curves onto a flank angle when another unit holds attention (lateralOffset=${t5.enfFlankZ.toFixed(2)}m)`);
+check(t5.minSep >= 1.15,
+  `anti-swarm separation fans out stacked squadmates cleanly (minPairDist=${t5.minSep.toFixed(2)}m)`);
 
 if (fails > 0) {
   console.error(`STEALTH VERIFICATION FAILED (${fails} failure(s))`);

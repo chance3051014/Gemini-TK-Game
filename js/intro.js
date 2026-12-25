@@ -16,17 +16,17 @@ const INTRO_T = 49.0;        // cutscene duration (s) — ends right at city thr
 const INTRO_PATH_END = 52.0; // path keys extend past T so the
                              // camera's look-ahead never degenerates
 
-// walk path: [t, x, z] — south outskirts approach (0, 432) → arched south
-// bridge (400..346, crown z=373) → river-town gateway (0, 330).
+// walk path: [t, x, z] — south outskirts approach (0, 782) → arched south
+// bridge (750..696, crown z=723) → river-town gateway (0, 680).
 // Steady ~2.08 m/s walk throughout with a gentle horizontal weave.
 const INTRO_PATH = [
-  [0.0,   0.0, 432.0],
-  [15.4,  0.3, 400.0], // bridge south abutment (y≈0.115)
-  [22.2, -0.3, 385.8], // past NO LOITERING sign (-7.95, 385.80)
-  [28.6,  0.2, 372.4], // bridge arch crown (y≈0.995), past overturned bucket (7.72, 372.40)
-  [41.3,  0.0, 346.0], // bridge north abutment (y≈0.115)
-  [49.0,  0.0, 330.0], // river-town gateway / SPAWN facing north (-Z)
-  [52.0,  0.0, 323.8], // look-ahead extension straight north toward Main Street
+  [0.0,   0.0, 782.0],
+  [15.4,  0.3, 750.0], // bridge south abutment (y≈0.115)
+  [22.2, -0.3, 735.8], // past NO LOITERING sign (-7.95, 735.80)
+  [28.6,  0.2, 722.4], // bridge arch crown (y≈0.995), past overturned bucket (7.72, 722.40)
+  [41.3,  0.0, 696.0], // bridge north abutment (y≈0.115)
+  [49.0,  0.0, 680.0], // river-town gateway / SPAWN facing north (-Z)
+  [52.0,  0.0, 673.8], // look-ahead extension straight north toward Main Street
 ];
 
 // Editable prototype voice configuration.
@@ -87,8 +87,9 @@ function _introGroundY(x, z) {
   return (typeof heightAt === 'function') ? heightAt(x, z) : 0;
 }
 
-// ---------- voice playback (mp3 first, speechSynthesis fallback) ----------
+// ---------- voice playback (mp3 first, speechSynthesis fallback; 3D panner via district_audio.js) ----------
 let _introAudio = null;
+let _introSpatialVoice = null;
 let _introActiveUtt = null;
 let _introVoiceToken = 0;
 let _introVoiceActive = false;
@@ -109,6 +110,7 @@ function _markIntroVoiceFinished(token) {
   _introVoiceDone = true;
   _introActiveUtt = null;
   _introAudio = null;
+  _introSpatialVoice = null;
 }
 
 function _armIntroVoiceFallback(line, token) {
@@ -134,6 +136,10 @@ function stopIntroVoice() {
   _introVoiceActive = false;
   _introVoiceDone = true;
   _introActiveUtt = null;
+  if (_introSpatialVoice) {
+    if (typeof stopSpatialVoice === 'function') stopSpatialVoice(_introSpatialVoice);
+    _introSpatialVoice = null;
+  }
   if (_introAudio) {
     try { _introAudio.pause(); _introAudio.currentTime = 0; } catch (_) {}
     _introAudio = null;
@@ -203,6 +209,32 @@ function playIntroVoice(line) {
   _introVoiceActive = true;
   _introVoiceDone = false;
   _armIntroVoiceFallback(line, token);
+
+  // Route through shared 3D PannerNode voice pipeline when loaded (tracks Dan's live world position)
+  if (typeof playSpatialVoice === 'function') {
+    const isDan = String(line.speaker || '').toUpperCase() === 'DAN';
+    const posFn = isDan ? (() => (INTRO && INTRO.dan && INTRO.dan.group ? INTRO.dan.group.position : null)) : null;
+    _introSpatialVoice = playSpatialVoice({
+      id: line.id || null,
+      basePath: INTRO_VOICE_CFG.basePath,
+      ext: INTRO_VOICE_CFG.ext || '.mp3',
+      text: line.text || '',
+      pos: posFn,
+      yOffset: 1.55,
+      volume: Number.isFinite(line.volume) ? line.volume : 0.95,
+      dur: line.dur || 4.5,
+      allowFallback: !!INTRO_VOICE_CFG.useSpeechFallback,
+      speech: {
+        rate: line.rate,
+        pitch: line.pitch,
+        volume: line.volume,
+        voiceHint: line.voiceHint,
+      },
+      onEnded: () => _markIntroVoiceFinished(token),
+    });
+    return;
+  }
+
   const hasFile = !!(line.id && typeof fetch === 'function' && typeof Audio === 'function');
   if (!hasFile) {
     _speakIntroFallback(line, token);
@@ -327,7 +359,11 @@ function initIntro() {
   player.hover = false;
 }
 
-function playerControlActive() { return !INTRO.active; }
+function playerControlActive() {
+  return !INTRO.active &&
+         !(typeof isEastForestCutsceneActive === 'function' && isEastForestCutsceneActive()) &&
+         !(typeof isNorthLiaisonActive === 'function' && isNorthLiaisonActive());
+}
 
 function startIntroCutscene() {
   if (INTRO.active || introSeen()) return;
@@ -639,6 +675,7 @@ function ensureCutsceneDom() {
 }
 function showSubtitle(text) {
   ensureCutsceneDom();
+  _subtitleEl.setAttribute('data-speaker', 'DAN — COMBINE ENFORCER');
   _subtitleEl.textContent = text;
   _subtitleEl.classList.add('show');
 }

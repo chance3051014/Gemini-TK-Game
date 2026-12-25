@@ -73,8 +73,9 @@ const URBAN_PLAN_BOUNDS = {
   plateauRadius: 310,      // guaranteed planar urban datum radius (y = 0)
   transitionRadius: 680,   // smooth transition apron into continuous foothills
 };
+const SOUTH_SHIFT_Z = 350.0; // Exact +350 m southern expansion delta (city anchored at z <= 210)
 const CLEARINGS = [];
-const SPAWN = { x: 0, z: 330 }; // River-town gateway just north of the shifted river bridge
+const SPAWN = { x: 0, z: 680 }; // River-town gateway just north of the shifted river bridge (z = 696..750)
 
 // ---- Settlement (populated cleanly by MASTER_PLANNER Stage 2) ----
 const SETTLEMENT = {
@@ -323,6 +324,7 @@ const WANTED = {
   vehicleSightRange: 44,  // unobstructed sight-cone range for enforcer vehicles (m)
   vehicleSightHalfFov: 0.96, // ~55 deg half-angle (110 deg forward sight cone)
   closeAwarenessR: 2.8,   // 360-deg close personal-space awareness radius (m)
+  copWarnDuration: 2.2,   // seconds a police cop holds fire & issues stand-down warning on non-violent visible TK
   responseHeat: 45,       // wanted level 2+ spawns response units
   responseCd: 26,         // seconds between response spawns
   responseMax: 4,         // max live 'response'-tagged units
@@ -346,6 +348,9 @@ const STEALTH = {
   investigateSpeedMult: 0.68,    // cautious alert walk pace while investigating
   investigateSpotCloseRange: 13.5, // base close/mid exposed detection range while investigating (scaled by visibility)
   investigateObjNearPlayer: 6.5, // spotting an exposed player right next to the disturbed spot escalates
+  unseenHitSquadRadius: 20.0,    // m radius within which nearby squadmates investigate an unseen hit origin
+  unseenKillSquadRadius: 18.0,   // m radius within which nearby squadmates investigate an unseen fallen ally
+  unseenHitTraceDist: 7.5,       // max m back along incoming hit vector to set cautious investigate origin
 
   // Prop impact sound distractions
   noiseMinSpeed: 2.8,            // m/s minimum impact speed for a TK-moved prop to emit distraction noise
@@ -463,7 +468,33 @@ const ENFORCER_VEHICLES = {
     { id: 'cruiser_ew',    startIdx: 1, pts: [[-162, 3], [162, 3], [162, -3], [-162, -3]] },
     // 6. South District Loop
     { id: 'cruiser_south', startIdx: 2, pts: [[-87, 93], [87, 93], [87, 174], [-87, 174]] },
+    // 7. Band 2 — Commercial Strip & Greenbelt Loop (z = 424..516; light patrolling cars only, never enters Band 1 z >= 540)
+    { id: 'cruiser_band2_strip', startIdx: 0, zone: 'band2', lightPatrol: true, pts: [[2.4, 424], [84, 424], [84, 516], [2.4, 516]] },
+    // 8. Band 3 — Utility & Auto Edge Loop (z = 326..421; light patrolling cars only, zero on-foot patrols)
+    { id: 'cruiser_band3_utility', startIdx: 1, zone: 'band3', lightPatrol: true, pts: [[-84, 326], [-2.4, 326], [-2.4, 421], [-84, 421]] },
   ],
+};
+
+// ---- Red Faction-inspired 3-Tier Destruction & Off-Screen Repair Standard ----
+const DESTRUCTION_TIERS_CFG = {
+  // Tier 1: 'prop' — loose TK-able objects everywhere (bins, chairs, cones, signs, cars)
+  // Tier 2: 'destructible' — breakable surfaces + simple support collapse (Bands 1–3) / full chunk demolition (Band 4 + city)
+  // Tier 3: 'story_protected' — intact core shell on story landmarks with full surface havoc (glass/signs/cracks/dust/panic)
+  tiers: { PROP: 'prop', DESTRUCTIBLE: 'destructible', STORY_PROTECTED: 'story_protected' },
+  treeBreakMinMass: 180,        // kg TK lift capacity required to snap/topple trees (Lv 7+ or heavy vehicle/slab impact)
+  treeBreakMinLevel: 7,         // TK level threshold for direct TK tree snapping
+  treeHeavyImpactMomentum: 900, // kg·m/s heavy prop/car/slab momentum that snaps trees on contact
+  supportCollapseRatio: 0.5,    // fraction of load-bearing supports lost before attached roof/canopy drops
+  gasPumpBlastRadius: 11.5,     // meters blast radius when a gas pump is smashed/detonated
+  gasPumpBlastDamage: 145,      // damage to nearby enemies/cars/supports from a fuel pump blast
+};
+
+const OFFSCREEN_REPAIR_CFG = {
+  enabled: true,
+  minTimeSec: 120.0,            // 2 minutes elapsed since destruction before eligible for quiet repair
+  minPlayerDist: 145.0,         // player must be >= 145 m away (and outside immediate sightline pop-in)
+  checkIntervalSec: 2.0,        // seconds between off-screen repair sweeps
+  maxRepairsPerTick: 2,         // amortize restorations to prevent frame spikes
 };
 
 // ---- Ground enemies (small health pool, weak to fast TK-thrown props) ----
@@ -488,10 +519,9 @@ const ENEMY_KINDS = {
   // ice giant — JOTUN, warden of the northern peaks. ~15 m of glacier,
   // TK-wielding, aegis-shielded until his three ice spikes fall
   icegiant: { hp: 60000, speed: 1.35, aggroRange: 60, attackRange: 16, attackDmg: 45, attackCd: 2.4, weaponReach: 26, mass: 5000, respawn: 300 },
-  // Combine enforcer — contractor trooper. faction:'combine' keeps it
-  // passive until the player harms it (provokeCombine in enemies.js);
-  // story chapters spawn them as the patrol presence
-  enforcer: { hp: 90, speed: 3.1, aggroRange: 18, attackRange: 2.1, attackDmg: 12, attackCd: 1.1, weaponReach: 2.0, mass: 80, faction: 'combine', corpse: true },
+  // Combine enforcer — tough frontline contractor trooper that pushes cover/flanks.
+  // faction:'combine' keeps it passive until witnessed hostile action.
+  enforcer: { hp: 135, speed: 3.45, aggroRange: 20, attackRange: 2.1, attackDmg: 14, attackCd: 1.05, weaponReach: 2.0, mass: 80, faction: 'combine', armor: 0.25, corpse: true },
   // Combine response units — modern human hostiles. faction:'combine' =
   // passive until harmed; `gun` gives them a ranged bolt attack and a
   // TK-seizable weapon (initEnemyWeapon). `armor` shaves incoming damage.
@@ -653,6 +683,58 @@ const TK_FEEL = {
       returnDmgMult: 2.2,
     },
   },
+  debrisBall: {
+    unlockLevel: 18,
+    minStartEnergyFrac: 0.04,  // minimum TK energy fraction to begin charging
+    seedMass: 45,              // kg starter core (~0.90m diameter on initial press)
+    massDensityK: 62.5,        // mass = 62.5 * baseDiam^3 (Lv20 4.0m = 4,000kg; Lv50 12.0m = 108,000kg)
+    diamLv18: 3.45,            // m base diameter cap at Lv 18
+    diamLv20: 4.00,            // m base diameter cap at Lv 20 (Burst ~4.48m, Heavy ~3.52m)
+    diamLv50: 12.00,           // m base diameter cap at Lv 50 (Burst ~13.44m, Heavy ~10.56m)
+    diamCeiling: 14.00,        // m absolute asymptotic base diameter ceiling (never infinite)
+    chargeSecLv18: 11.5,       // s slow unmistakable growth to cap at Lv 18
+    chargeSecLv50: 18.0,       // s growth to full 3-story scale at Lv 50
+    chargeSecCap: 20.0,        // s max charge duration at Lv 100
+    energyOverloadGrace: 0.85, // s hold grace once energy empties before auto-release
+    pullScanInterval: 0.18,    // s between nearby loose prop intake scans
+    structScanInterval: 0.85,  // s between Lv 21+ structural building chunk pulls
+    maxAttachedProps: 12,      // max real world props riding on one ball (stay displaced on land)
+    maxRubbleBodies: 32,       // capped Cannon.js ring buffer for newly spawned rubble/shrapnel
+    rubbleLingerSec: 15.0,     // s newly spawned rubble lingers before fading/sinking
+    rubbleFadeSec: 2.2,        // s soft fade + ground sink before geometry/body disposal
+    visualChipPool: 72,        // physics-free visual dust/chip instances (fade in 1-3 s)
+    shellChunks: 44,           // InstancedMesh shell chunks forming the rotating rubble sphere
+    launchSpeedBase: 24.0,     // m/s launch speed for small early-release ball
+    launchSpeedMax: 42.0,      // m/s launch speed at high charge/level
+    gravity: 7.4,              // m/s^2 ballistic arc during flight
+    maxFlightSec: 6.5,         // s max flight duration before forced detonation
+    burst: {
+      radiusMult: 1.12,        // looser, wider spiky shell (~4.48m Lv20, ~13.44m Lv50)
+      massMult: 1.00,
+      shellSpread: 1.14,       // spikier protruding chunks
+      speedMult: 1.04,
+      gravityMult: 1.02,
+      penetrationsBase: 0,     // pops on first solid impact into crowd-control shrapnel nova
+      novaRadiusMult: 3.4,     // wide blast radius relative to ball radius
+      novaDmgMult: 1.22,
+      novaShrapnelMin: 10,
+      novaShrapnelMax: 18,
+      toppleMomentumMin: 48000,
+    },
+    heavy: {
+      radiusMult: 0.88,        // tighter, denser core (~3.52m Lv20, ~10.56m Lv50)
+      massMult: 1.25,          // +25% denser wrecking mass
+      shellSpread: 0.90,       // tightly compressed interlocking core
+      speedMult: 0.96,
+      gravityMult: 0.78,       // heavier momentum holds a flatter line
+      penetrationsBase: 2,     // resists popping on first hit; punches through cover/walls/supports
+      novaRadiusMult: 2.1,
+      novaDmgMult: 1.45,
+      novaShrapnelMin: 6,
+      novaShrapnelMax: 12,
+      toppleMomentumMin: 34000,
+    },
+  },
   smallProp: {
     lightMassMax: 12.0,   // kg threshold for everyday small props (cans, stones, bottles, bricks)
     speedLv1: 18.5,       // m/s launch at TK Level 1
@@ -691,9 +773,10 @@ const TK_UPGRADES = {
     pull: 5,
     shield: 7,     // Slot [2] Debris Shield
     gravel6: 12,   // Slot [1] Gravel Pouch +2 max pips (6/6)
+    debrisBall: 18,// Slot [3] Accumulating Debris Ball
     structural: 21,// Structural building-chunk tear
     seismic: 21,
-    massPin: null, // Slot [4] reserved for future Mass Pin Ultimate
+    massPin: 28,   // Slot [4] Endgame Ultimate: Wide-Range Freeze / Mass Pin
   },
   stats: {
     maxHp: {
@@ -723,4 +806,26 @@ const TK_UPGRADES = {
   },
 };
 
+// ---- Shared Act 1 Story Gating Flags ----
+// Keeps the player believing they are the only TK user at game start.
+// The North Liaison pass flips `window.STORY_FLAGS.visitedNorthLiaison = true`.
+const STORY_FLAGS = (typeof window !== 'undefined' && window.STORY_FLAGS) ? window.STORY_FLAGS : {
+  visitedNorthLiaison: false,
+  heardForestRumor: false,
+};
+if (typeof STORY_FLAGS.visitedNorthLiaison !== 'boolean') STORY_FLAGS.visitedNorthLiaison = false;
+if (typeof STORY_FLAGS.heardForestRumor !== 'boolean') STORY_FLAGS.heardForestRumor = false;
 
+function isMentorUnlocked() {
+  const f = (typeof window !== 'undefined' && window.STORY_FLAGS) ? window.STORY_FLAGS : STORY_FLAGS;
+  return Boolean(f && (f.visitedNorthLiaison || f.heardForestRumor));
+}
+
+if (typeof window !== 'undefined') {
+  window.STORY_FLAGS = STORY_FLAGS;
+  window.isMentorUnlocked = isMentorUnlocked;
+}
+if (typeof globalThis !== 'undefined') {
+  globalThis.STORY_FLAGS = STORY_FLAGS;
+  globalThis.isMentorUnlocked = isMentorUnlocked;
+}

@@ -304,6 +304,7 @@ function registerCarTK(parent, group, name) {
     syncPX: NaN, syncPY: NaN, syncPZ: NaN,
   };
   b.__car = rec;
+  b.addEventListener('collide', (ev) => onCarCollide(rec, ev));
   carAttachProxy(rec);
   cars.push(rec);
   return rec;
@@ -561,6 +562,8 @@ function spawnEnforcerVehicle(route) {
     name: 'enforcer_cruiser',
     driver: 'combine',
     faction: 'combine',
+    lightPatrol: !!route.lightPatrol,
+    zone: route.zone || 'city',
     group: vis.group,
     bodyWrap: vis.bodyWrap,
     wheels: vis.wheels,
@@ -592,6 +595,7 @@ function spawnEnforcerVehicle(route) {
     syncPX: NaN, syncPY: NaN, syncPZ: NaN, syncYaw: NaN,
   };
   b.__car = rec;
+  b.addEventListener('collide', (ev) => onCarCollide(rec, ev));
   carAttachProxy(rec);
   cars.push(rec);
   return rec;
@@ -622,6 +626,8 @@ function respawnEnforcerVehicle(car) {
   car.body.angularVelocity.set(0, 0, 0);
   car.stuckT = 0;
   car.reverseT = 0;
+  car._crushHits = {};
+  car._spawnGraceUntil = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) + 1500;
   if (typeof pendingBodyRemovals !== 'undefined' && Array.isArray(pendingBodyRemovals)) {
     const idx = pendingBodyRemovals.indexOf(car.body);
     if (idx >= 0) pendingBodyRemovals.splice(idx, 1);
@@ -630,6 +636,81 @@ function respawnEnforcerVehicle(car) {
   if (car.group) car.group.visible = true;
   car.syncPX = NaN;
   carSyncVisual(car);
+}
+
+function applyCrushToCar(car, body, mass, impactSpeed, hitPt, opts) {
+  if (!car || car.dead) return 0;
+  if (body && body.__crushDisabled) return 0;
+  const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  if (car._spawnGraceUntil && nowMs < car._spawnGraceUntil) return 0;
+  const bid = (body && body.id !== undefined) ? body.id : -1;
+  const cd = (typeof CRUSH_TUNING !== 'undefined' && CRUSH_TUNING.sweepCooldownMs) ? CRUSH_TUNING.sweepCooldownMs : 260;
+  if (bid >= 0 && (!opts || !opts.skipCooldown)) {
+    if (!car._crushHits) car._crushHits = {};
+    const last = car._crushHits[bid];
+    if (last !== undefined && nowMs - last < cd) return 0;
+    car._crushHits[bid] = nowMs;
+  }
+  const effMass = (Number.isFinite(mass) && mass > 0)
+    ? mass
+    : (typeof getImpactBodyMass === 'function' ? getImpactBodyMass(body, opts) : ((body && body.mass) || 1));
+  const spd = (Number.isFinite(impactSpeed) && impactSpeed > 0) ? impactSpeed : 0;
+  const isStruct = !!(opts && opts.isStruct) ||
+    (typeof isStructuralCrushBody === 'function' ? isStructuralCrushBody(body, opts) : effMass >= 180);
+  const falling = !!(opts && opts.falling);
+  const overhead = !!(opts && opts.overhead);
+
+  // Ignore gentle light-prop nudges against parked/moving cars
+  if (!isStruct && effMass < 80 && spd < 6.0) return 0;
+  const minSpd = (typeof CRUSH_TUNING !== 'undefined' && CRUSH_TUNING.carMinSpeed) ? CRUSH_TUNING.carMinSpeed : 1.0;
+  if (spd < minSpd && !falling && !overhead) return 0;
+
+  const momScale = (typeof CRUSH_TUNING !== 'undefined' && CRUSH_TUNING.carMomentumScale) ? CRUSH_TUNING.carMomentumScale : 0.22;
+  const floorBase = (typeof CRUSH_TUNING !== 'undefined' && CRUSH_TUNING.carCrushFloorBase) ? CRUSH_TUNING.carCrushFloorBase : 140;
+  const floorPerKg = (typeof CRUSH_TUNING !== 'undefined' && CRUSH_TUNING.carCrushFloorPerKg) ? CRUSH_TUNING.carCrushFloorPerKg : 0.30;
+  const floorCap = (typeof CRUSH_TUNING !== 'undefined' && CRUSH_TUNING.carCrushFloorCap) ? CRUSH_TUNING.carCrushFloorCap : 3000;
+
+  const momDmg = effMass * spd * momScale;
+  let crushFloor = 0;
+  if ((isStruct || effMass >= 180) && (spd >= minSpd || falling || overhead)) {
+    crushFloor = Math.min(floorCap, Math.max(floorBase, effMass * floorPerKg));
+  }
+  const dmg = Math.max(momDmg, crushFloor);
+  if (dmg <= 0) return 0;
+
+  // Damp upward bounce on the crushing slab so it stays planted on the wreck
+  if (typeof _suppressHeavyBodyBounce === 'function' && (isStruct || effMass >= 80)) {
+    _suppressHeavyBodyBounce(body);
+  }
+  damageCar(car, dmg, hitPt || (car.body && car.body.position));
+  return dmg;
+}
+
+function onCarCollide(car, ev) {
+  if (!car || car.dead || !ev || !ev.contact) return;
+  const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  if (car._spawnGraceUntil && nowMs < car._spawnGraceUntil) return;
+  const contact = ev.contact;
+  const other = contact.bi === car.body ? contact.bj : contact.bi;
+  if (!other || other === car.body || other.__crushDisabled) return;
+  const mass = typeof getImpactBodyMass === 'function' ? getImpactBodyMass(other) : ((other && other.mass) || 1);
+  const isStruct = typeof isStructuralCrushBody === 'function' ? isStructuralCrushBody(other) : mass >= 180;
+  if (!isStruct && mass < 80) return;
+
+  let impact = 0;
+  if (contact.getImpactVelocityAlongNormal) {
+    const v = contact.getImpactVelocityAlongNormal();
+    impact = Number.isFinite(v) ? Math.abs(v) : 0;
+  }
+  const ov = other.velocity;
+  let ovSpd = 0;
+  if (ov && Number.isFinite(ov.x + ov.y + ov.z)) {
+    ovSpd = Math.sqrt(ov.x * ov.x + ov.y * ov.y + ov.z * ov.z);
+  }
+  const effSpd = Math.max(impact, ovSpd);
+  const falling = !!(ov && ov.y < -0.5);
+  const overhead = !!(other.position && car.body && car.body.position && other.position.y >= car.body.position.y);
+  applyCrushToCar(car, other, mass, effSpd, car.body.position, { isStruct, falling, overhead });
 }
 
 function damageCar(car, dmg, point) {
@@ -724,6 +805,9 @@ function explodeCar(car) {
     }
   }
   if (typeof onExplosion === 'function') onExplosion(p.x, p.y, p.z, R); // drones
+  if (typeof notifyHeavyImpactAt === 'function') {
+    notifyHeavyImpactAt(p, 20000, CAR_TK.mass, 16, { explosive: true, radius: R });
+  }
   if (typeof enemyBlastFear === 'function') enemyBlastFear(p.x, p.y, p.z, R);
   if (typeof fxExplosion === 'function') fxExplosion(p.x, p.y, p.z);
   if (typeof audioExplode === 'function') audioExplode();
@@ -811,7 +895,7 @@ function updateEnforcerVehicleAI(car, dt, time) {
     }
     wantSpd = cfg.searchSpeed;
   } else {
-    // Peaceful street patrol along Master Planner avenue loop
+    // Peaceful street patrol along Master Planner avenue loop (Band 2-3 light patrols cruise calmer)
     if (car.route && car.route.length) {
       const wp = car.route[car.wpIdx % car.route.length];
       const dx = wp[0] - p.x, dz = wp[1] - p.z;
@@ -821,13 +905,17 @@ function updateEnforcerVehicleAI(car, dt, time) {
       const nextWp = car.route[car.wpIdx % car.route.length];
       tx = nextWp[0]; tz = nextWp[1];
     }
-    wantSpd = cfg.patrolSpeed;
+    wantSpd = car.lightPatrol ? Math.min(8.5, cfg.patrolSpeed) : cfg.patrolSpeed;
     // Treat player as ordinary civilian: politely yield/brake if player stands directly ahead
     if (pPos && distToPlayer < 8.5) {
       const fx = Math.sin(car.yaw), fz = Math.cos(car.yaw);
       const dot = ((pPos.x - p.x) * fx + (pPos.z - p.z) * fz) / (distToPlayer || 1);
       if (dot > 0.72) wantSpd = 0;
     }
+  }
+  // Keep peaceful Band 2-3 light patrols out of quiet Band 1 (River Town Core z >= 540)
+  if (car.lightPatrol && car.aiState === 'patrol' && tz > 528) {
+    tz = 528;
   }
 
   // High-speed bumper impact & physical knockback regardless of AI state or god mode

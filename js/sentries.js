@@ -43,6 +43,8 @@ let _prevWantedLv = 0;
 let _lastTkWitnessT = -99;
 let _lastTkWitnessKind = '';
 let _wantedToastT = -99;
+let _violentCrimeThisAlert = false;
+let _copWarnToastT = -99;
 
 // ---------- wanted / heat ----------
 
@@ -102,8 +104,32 @@ function wantedOnSighting(pos) {
   }
 }
 
+function wantedIsViolent() {
+  return _violentCrimeThisAlert;
+}
+
+function wantedMarkViolent() {
+  _violentCrimeThisAlert = true;
+  if (typeof enemies !== 'undefined' && Array.isArray(enemies)) {
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (!e || e.dead) continue;
+      e.warnT = 0;
+      e._warnedThisAlert = true;
+    }
+  }
+}
+
+function _isViolentCrimeReason(reason) {
+  const r = String(reason || '');
+  return r === 'unit_damaged' || r === 'unit_attacked' || r === 'unit_killed' ||
+    r === 'vehicle_attacked' || r === 'vehicle_destroyed' || r === 'unseen_hit_spotted';
+}
+
 function wantedReportCrime(amount, reason, pos) {
   const prevLv = wantedLevel();
+  const isViolent = _isViolentCrimeReason(reason);
+  if (isViolent) wantedMarkViolent();
   const add = Number.isFinite(amount) ? amount : ((WANTED && WANTED.crimeHeat) || 32);
   sentryCrime(add);
   const lv = wantedLevel();
@@ -126,6 +152,10 @@ function wantedReportCrime(amount, reason, pos) {
     _searchDur = _wantedSearchDuration(lv);
     _searchTimer = _searchDur;
     if (typeof tkEncounterNoteCombat === 'function') tkEncounterNoteCombat(1);
+    const isNonViolentTk = !isViolent && !_violentCrimeThisAlert &&
+      (String(reason || '').indexOf('tk_') === 0 || reason === 'spotted_investigating');
+    const warnDur = (WANTED && WANTED.copWarnDuration) || 2.2;
+    let copIssuedWarning = false;
     // Alert nearby troops around the crime location so squad response feels cohesive
     if (typeof enemies !== 'undefined' && Array.isArray(enemies) && _lastKnownPos) {
       for (let i = 0; i < enemies.length; i++) {
@@ -134,21 +164,38 @@ function wantedReportCrime(amount, reason, pos) {
         const ep = e.body && e.body.position;
         if (!ep) continue;
         const dx = ep.x - _lastKnownPos.x, dz = ep.z - _lastKnownPos.z;
-        if (dx * dx + dz * dz < 32 * 32) {
+        if (dx * dx + dz * dz < 36 * 36) {
           e.provoked = true;
           e.provokedT = _simT;
+          if (isNonViolentTk && e.kind === 'cop' && !e._warnedThisAlert) {
+            e.warnT = warnDur;
+            e._warnedThisAlert = true;
+            copIssuedWarning = true;
+          } else if (isViolent) {
+            e.warnT = 0;
+            e._warnedThisAlert = true;
+          }
         }
+      }
+    }
+    if (copIssuedWarning && (_simT - _copWarnToastT > 4.0)) {
+      _copWarnToastT = _simT;
+      if (typeof audioStealthCue === 'function') audioStealthCue('suspicious');
+      if (typeof uiToast === 'function') {
+        uiToast('POLICE WARNING', 'Stand down — cease telekinetic activity');
       }
     }
     if (lv > _prevWantedLv && (_simT - _wantedToastT > 1.5 || prevLv === 0)) {
       _prevWantedLv = lv;
       _wantedToastT = _simT;
       if (typeof audioStealthCue === 'function') audioStealthCue('spotted');
-      const sub = reason === 'vehicle_destroyed' ? 'enforcer unit destroyed — heavy response'
-        : reason === 'vehicle_attacked' ? 'enforcer cruiser under attack'
-        : reason && String(reason).indexOf('tk_') === 0 ? 'telekinetic activity witnessed — units pursuing'
-        : 'hostile action reported — units pursuing';
-      if (typeof uiToast === 'function') uiToast('WANTED LEVEL ' + lv, sub);
+      if (!copIssuedWarning) {
+        const sub = reason === 'vehicle_destroyed' ? 'enforcer unit destroyed — heavy response'
+          : reason === 'vehicle_attacked' ? 'enforcer cruiser under attack'
+          : reason && String(reason).indexOf('tk_') === 0 ? 'telekinetic activity witnessed — units pursuing'
+          : 'hostile action reported — units pursuing';
+        if (typeof uiToast === 'function') uiToast('WANTED LEVEL ' + lv, sub);
+      }
     } else if (lv > _prevWantedLv) {
       _prevWantedLv = lv;
       if (typeof audioStealthCue === 'function') audioStealthCue('spotted');
@@ -645,12 +692,16 @@ function stealthTrackTkObject(body, kind, pos, mass) {
   });
 }
 
-// Transition an unalerted Combine enforcer into suspicious/investigate state (amber)
-function stealthAlertInvestigate(e, pos, reason) {
-  if (!e || e.dead || e.held || e.pinned || e.asleep || e.boss || !e.body) return false;
+// Transition an unalerted Combine unit into suspicious/investigate state (amber).
+// When opts.allowDeferred is true, records the investigate target even if the unit
+// is briefly staggered/tumbling so it investigates immediately on recovery.
+function stealthAlertInvestigate(e, pos, reason, opts) {
+  if (!e || e.dead || e.asleep || e.boss || !e.body) return false;
   if (e.faction !== 'combine') return false;
-  if (e.aiState === 'chase' || e.aiState === 'attack' || e.aiState === 'routed' ||
-      e.aiState === 'tk' || e.aiState === 'recover') return false;
+  const allowDeferred = !!(opts && opts.allowDeferred);
+  if (!allowDeferred && (e.held || e.pinned)) return false;
+  if (e.aiState === 'chase' || e.aiState === 'attack' || e.aiState === 'routed') return false;
+  if (!allowDeferred && (e.aiState === 'tk' || e.aiState === 'recover')) return false;
   if (!pos || !Number.isFinite(pos.x + pos.z)) return false;
 
   const cfg = _stealthCfg();
@@ -662,16 +713,152 @@ function stealthAlertInvestigate(e, pos, reason) {
   e.investigateBlockedT = 0;
   const wasInvestigating = e.aiState === 'investigate';
   e.investigateReason = reason || 'tk_object';
-  e.aiState = 'investigate';
+  if (!e.held && !e.pinned && e.aiState !== 'tk' && e.aiState !== 'recover') {
+    e.aiState = 'investigate';
+  }
   if (!wasInvestigating && typeof audioStealthCue === 'function') {
     audioStealthCue('suspicious');
   }
 
-  // Snap attention yaw toward the disturbance immediately
-  const dx = pos.x - e.body.position.x;
-  const dz = pos.z - e.body.position.z;
-  if (dx * dx + dz * dz > 0.04) e.facingYaw = Math.atan2(dx, dz);
+  // Snap attention yaw toward the disturbance / incoming hit direction immediately
+  if (opts && Number.isFinite(opts.lookYaw)) {
+    e.facingYaw = opts.lookYaw;
+  } else {
+    const dx = pos.x - e.body.position.x;
+    const dz = pos.z - e.body.position.z;
+    if (dx * dx + dz * dz > 0.04) e.facingYaw = Math.atan2(dx, dz);
+  }
   return true;
+}
+
+// Trace a short cautious point back along an incoming hit direction without crossing
+// solid walls or ever reading player.pos — guarantees unseen hits never leak player location.
+function _traceUnseenHitOrigin(basePos, hitDir, fallbackKb) {
+  const bx = basePos.x;
+  const by = Number.isFinite(basePos.y) ? basePos.y : (typeof heightAt === 'function' ? heightAt(bx, basePos.z) : 0);
+  const bz = basePos.z;
+  let dx = 0, dz = 0;
+  if (hitDir && Number.isFinite(hitDir.x + hitDir.z)) {
+    const hl = Math.hypot(hitDir.x, hitDir.z);
+    if (hl > 0.05) { dx = -hitDir.x / hl; dz = -hitDir.z / hl; }
+  }
+  if (dx === 0 && dz === 0 && fallbackKb && Number.isFinite(fallbackKb.x + fallbackKb.z)) {
+    const kl = Math.hypot(fallbackKb.x, fallbackKb.z);
+    if (kl > 1.0) { dx = -fallbackKb.x / kl; dz = -fallbackKb.z / kl; }
+  }
+  if (dx === 0 && dz === 0) {
+    return { pos: { x: bx, y: by, z: bz }, lookYaw: null };
+  }
+  const cfg = _stealthCfg();
+  const maxDist = cfg.unseenHitTraceDist || 7.5;
+  const step = 1.5;
+  let safeDist = 0;
+  const eyeY = by + 0.55;
+  for (let d = step; d <= maxDist + 0.01; d += step) {
+    const tx = bx + dx * d;
+    const tz = bz + dz * d;
+    const ty = (typeof heightAt === 'function' ? heightAt(tx, tz) : by) + 1.0;
+    if (typeof losBlocked === 'function' && losBlocked(bx, eyeY, bz, tx, ty, tz)) break;
+    safeDist = d;
+  }
+  const finalD = safeDist > 0.1 ? safeDist : 0;
+  const ox = bx + dx * finalD;
+  const oz = bz + dz * finalD;
+  const oy = typeof heightAt === 'function' ? heightAt(ox, oz) : by;
+  return {
+    pos: { x: ox, y: oy, z: oz },
+    lookYaw: Math.atan2(dx, dz),
+  };
+}
+
+// True LOS-based combat alert gate:
+//  - If ANY living Combine troop (including victim), Combine vehicle, or sentry has
+//    direct unobstructed LOS to the player (respecting getLightingStealthInfo() & crouch),
+//    escalate to full 'pursuit' via wantedReportCrime.
+//  - Otherwise (unseen hit / unseen kill / unseen TK push), NEVER trigger 'pursuit' or
+//    leak player.pos: put victim into amber 'investigate' facing the incoming hit origin
+//    and alert nearby squadmates ONLY to investigate that spot.
+function stealthEvaluateCombatAlert(victim, hitPoint, hitDir, opts) {
+  const o = opts || {};
+  const vPos = (victim && victim.body && victim.body.position) ? victim.body.position : null;
+  const basePt = (hitPoint && Number.isFinite(hitPoint.x + hitPoint.z)) ? hitPoint : vPos;
+  const hasPlayer = typeof player !== 'undefined' && player && !player.dead && player.pos;
+  const seen = hasPlayer ? _anyUnitSeesPlayer() : false;
+
+  if (seen) {
+    if (o.violent !== false) wantedMarkViolent();
+    if (victim && !victim.dead) {
+      victim.provoked = true;
+      victim.provokedT = _simT;
+      victim.warnT = 0;
+      victim._warnedThisAlert = true;
+    }
+    const heat = Number.isFinite(o.heat) ? o.heat : ((WANTED && WANTED.crimeHeat) || 32);
+    wantedReportCrime(heat, o.reason || 'unit_damaged', player.pos);
+    return { seen: true, state: 'pursuit', alerted: 1 };
+  }
+
+  // Unseen hit/kill: compute honest impact/incoming origin without ever touching player.pos
+  if (!basePt) return { seen: false, state: 'patrol', alerted: 0 };
+  const fbKb = victim ? { x: victim.kbx || 0, z: victim.kbz || 0 } : null;
+  const traced = _traceUnseenHitOrigin(basePt, hitDir, fbKb);
+  const invSpot = traced.pos;
+  const reason = o.kill ? 'ally_down' : (o.reason === 'destruction' ? 'destruction' : 'unseen_hit');
+  const cfg = _stealthCfg();
+  const squadR = Number.isFinite(o.squadRadius)
+    ? o.squadRadius
+    : (o.kill ? (cfg.unseenKillSquadRadius || 18) : (cfg.unseenHitSquadRadius || 20));
+  const squadR2 = squadR * squadR;
+
+  let alerted = 0;
+  // 1. Victim enters cautious amber investigate immediately facing the incoming hit direction
+  if (victim && !victim.dead && victim.faction === 'combine') {
+    if (stealthAlertInvestigate(victim, invSpot, reason, { allowDeferred: true, lookYaw: traced.lookYaw })) {
+      alerted++;
+    }
+  }
+
+  // 2. Alert nearby squadmates ONLY to investigate the impact/origin spot (never auto-targeting player)
+  if (typeof enemies !== 'undefined' && Array.isArray(enemies)) {
+    const cands = [];
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (!e || e === victim || e.dead || e.asleep || e.held || e.pinned || e.boss || !e.body) continue;
+      if (e.faction !== 'combine') continue;
+      if (e.aiState === 'chase' || e.aiState === 'attack' || e.aiState === 'routed') continue;
+      const ep = e.body.position;
+      const dx = ep.x - basePt.x, dz = ep.z - basePt.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 <= squadR2) cands.push({ e, d2 });
+    }
+    cands.sort((a, b) => a.d2 - b.d2);
+    const maxSquad = 4;
+    for (let i = 0; i < cands.length && i < maxSquad; i++) {
+      // Fan squadmate waypoints slightly around the impact spot so they don't stack single-file
+      const ang = (i * 2.1) + 0.6;
+      const rad = 1.6 + (i % 2) * 1.1;
+      const spot = {
+        x: invSpot.x + Math.cos(ang) * rad,
+        y: invSpot.y,
+        z: invSpot.z + Math.sin(ang) * rad,
+      };
+      if (stealthAlertInvestigate(cands[i].e, spot, reason, { allowDeferred: false })) {
+        alerted++;
+      }
+    }
+  }
+
+  // If already in searching cooldown, update LKP ONLY to the impact origin (never player.pos)
+  if (wantedLevel() > 0 && _wantedState === 'searching') {
+    _lastKnownPos = { x: invSpot.x, y: invSpot.y, z: invSpot.z };
+    _searchTimer = Math.max(_searchTimer, Math.min(_searchDur, 7.5));
+  }
+
+  if (alerted > 0) {
+    addRadarBlip(invSpot.x, invSpot.z, 4.5, '#ffbe44');
+    stealthCountSuspicious();
+  }
+  return { seen: false, state: 'investigate', alerted, spot: invSpot };
 }
 
 // Emit a sound distraction from a TK-thrown/dropped prop impact.
@@ -974,11 +1161,16 @@ function _updateStealthPerception() {
         const nearDisturbance = e.investigatePos
           ? (Math.hypot(pp.x - e.investigatePos.x, pp.z - e.investigatePos.z) <= cfg.investigateObjNearPlayer)
           : false;
-        const exposed = dPlayer <= closeSpotR || (nearDisturbance && STEALTH_STATE.visibility >= cfg.hiddenThreshold) || !!heldObj;
+        const highAlert = e.investigateReason === 'unseen_hit' || e.investigateReason === 'ally_down';
+        const exposed = dPlayer <= closeSpotR ||
+          (highAlert && STEALTH_STATE.visibility >= cfg.hiddenThreshold) ||
+          (nearDisturbance && STEALTH_STATE.visibility >= cfg.hiddenThreshold) ||
+          !!heldObj;
         if (exposed) {
           e.provoked = true;
           e.provokedT = _simT;
-          wantedReportCrime((WANTED && WANTED.tkWitnessHeat) || 26, 'spotted_investigating', pp);
+          const crimeReason = highAlert ? 'unseen_hit_spotted' : 'spotted_investigating';
+          wantedReportCrime((WANTED && WANTED.tkWitnessHeat) || 26, crimeReason, pp);
           return;
         }
       }
@@ -1021,7 +1213,8 @@ function _anyUnitSeesPlayer() {
   if (typeof enemies !== 'undefined' && Array.isArray(enemies)) {
     for (let i = 0; i < enemies.length; i++) {
       const e = enemies[i];
-      if (!e || e.dead || e.asleep || e.boss || !e.body) continue;
+      if (!e || e.dead || e.asleep || e.boss || e.held || !e.body) continue;
+      if (e.faction && e.faction !== 'combine') continue;
       const ep = e.body.position;
       const yaw = Number.isFinite(e.facingYaw) ? e.facingYaw : (e.mesh ? e.mesh.rotation.y : 0);
       if (unitCanSeePlayer(ep.x, ep.y + 0.55, ep.z, yaw, troopRange, troopFov)) return true;
@@ -1037,12 +1230,12 @@ function _anyUnitSeesPlayer() {
     }
   }
   if (typeof sentries !== 'undefined' && Array.isArray(sentries)) {
-    const pConceal = typeof natureConceal === 'function' ? natureConceal(pp.x, pp.z) : 0;
-    const pVis = 1 - 0.65 * pConceal;
+    const pVis = stealthDetectRangeMult();
+    const py = pp.y + (player.crouched ? 0.92 : 1.25);
     for (let i = 0; i < sentries.length; i++) {
       const s = sentries[i];
       if (!s || s.held || !s.body) continue;
-      if (sentryCanSee(s, pp.x, pp.y + 1.25, pp.z, pVis)) return true;
+      if (sentryCanSee(s, pp.x, py, pp.z, pVis)) return true;
     }
   }
   return false;
@@ -1093,11 +1286,14 @@ function updateSentries(dt, time) {
           _searchTimer = 0;
           _spottedUntil = -99;
           _lastKnownPos = null;
+          _violentCrimeThisAlert = false;
           if (typeof enemies !== 'undefined' && Array.isArray(enemies)) {
             for (let i = 0; i < enemies.length; i++) {
               const e = enemies[i];
               if (!e || e.dead) continue;
               e.provoked = false;
+              e.warnT = 0;
+              e._warnedThisAlert = false;
               if (e.aiState === 'search' || e.aiState === 'chase' || e.aiState === 'attack') e.aiState = 'patrol';
             }
           }
@@ -1111,7 +1307,10 @@ function updateSentries(dt, time) {
     _wantedState = 'peaceful';
     _prevWantedLv = 0;
     _searchTimer = 0;
-    if (wl === 0) _lastKnownPos = null;
+    if (wl === 0) {
+      _lastKnownPos = null;
+      _violentCrimeThisAlert = false;
+    }
   }
 
   _responseCd = Math.max(0, _responseCd - stepDt);
@@ -1123,6 +1322,8 @@ function updateSentries(dt, time) {
         if (e.dead || !e.provoked) continue;
         if (_simT - (e.provokedT || 0) < 3) continue;
         e.provoked = false;
+        e.warnT = 0;
+        e._warnedThisAlert = false;
       }
     }
   }
@@ -1147,16 +1348,28 @@ function updateSentries(dt, time) {
         rz = player.pos.z + Math.sin(ang) * 42;
       }
       const a = Math.random() * Math.PI * 2;
+      const perpX = -Math.sin(a), perpZ = Math.cos(a);
       const kinds = escLv >= 3 ? ['enforcer', 'rifleman'] : ['cop', 'rifleman'];
       let spawned = 0;
       for (const k of kinds) {
-        const e = spawnEnemy(rx + Math.cos(a) * (6 + spawned * 4), rz + Math.sin(a) * (6 + spawned * 4), k);
-        if (e) { e.provoked = true; e.provokedT = _simT; e.storyTag = 'response'; e.noRespawn = true; spawned++; }
+        const side = spawned % 2 === 0 ? -1 : 1;
+        const e = spawnEnemy(rx + Math.cos(a) * 5 + perpX * side * 3.5, rz + Math.sin(a) * 5 + perpZ * side * 3.5, k);
+        if (e) {
+          e.provoked = (_wantedState === 'pursuit');
+          e.provokedT = _simT;
+          e._flankSign = side;
+          e.storyTag = 'response';
+          e.noRespawn = true;
+          if (_wantedState !== 'pursuit' && _lastKnownPos) {
+            stealthAlertInvestigate(e, _lastKnownPos, 'dispatch');
+          }
+          spawned++;
+        }
       }
       if (spawned) {
         _responseCd = WANTED.responseCd;
         _heat = Math.max(_heat, WANTED.responseHeat);
-        if (typeof uiToast === 'function') uiToast('REINFORCEMENTS', 'Combine units moving to your position');
+        if (typeof uiToast === 'function') uiToast('REINFORCEMENTS', 'Combine units moving to last known position');
       }
     }
   }
@@ -1288,6 +1501,7 @@ function sentryStandDown() {
   _heat = 0; _lastCrimeT = -99; _responseCd = 0; _spottedUntil = -99;
   _wantedState = 'peaceful'; _lastSightT = -99; _searchTimer = 0;
   _lastKnownPos = null; _prevWantedLv = 0; _lastTkWitnessT = -99; _lastTkWitnessKind = '';
+  _violentCrimeThisAlert = false; _copWarnToastT = -99;
   _tkTrackedObjs.length = 0;
   STEALTH_STATE.suspiciousCount = 0;
   for (const s of sentries) { s.reported = false; s.state = 'patrol'; s.target = null; s.trackT = 0; s.loseT = 0; }
@@ -1295,10 +1509,16 @@ function sentryStandDown() {
     for (const e of enemies) {
       if (!e || e.dead) continue;
       e.provoked = false;
+      e.warnT = 0;
+      e._warnedThisAlert = false;
+      e._burstLeft = 0;
+      e._burstShotT = 0;
+      e._coverPos = null;
       e.investigatePos = null;
       e.investigateT = 0;
       e.investigateScanT = 0;
       e.investigateScanning = false;
+      e.investigateReason = '';
       if (e.aiState === 'search' || e.aiState === 'chase' || e.aiState === 'attack' || e.aiState === 'investigate') e.aiState = 'patrol';
     }
   }
