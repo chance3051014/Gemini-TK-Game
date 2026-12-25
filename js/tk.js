@@ -4061,11 +4061,20 @@ function initGravelPouch() {
 
   if (typeof scene !== 'undefined' && scene && (!gravelState.mesh || gravelState.mesh.parent !== scene)) {
     const geo = new THREE.DodecahedronGeometry(0.048, 0);
+    if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.roughenGeometry) {
+      AbilityMaterials.roughenGeometry(geo, 0.22, 11);
+    }
     const mat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      roughness: 0.90,
-      metalness: 0.05,
+      roughness: 1.0,
+      metalness: 0.0,
     });
+    if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyAbilitySurface) {
+      AbilityMaterials.applyAbilitySurface(mat, 'gravel', {
+        envMapIntensity: 0.44,
+        vertexColors: !!(geo.attributes && geo.attributes.color),
+      });
+    }
     gravelState.rimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
       ? AbilityMaterials.applyRimGlow(mat, { color: 0x8be6ff, intensity: 0.0, power: 3.1 })
       : null;
@@ -4101,11 +4110,20 @@ function _ensureGravelMesh() {
     (cfg.poolActiveMax || 24) + (cfg.poolSwirlMax || 24)
   );
   const geo = new THREE.DodecahedronGeometry(0.048, 0);
+  if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.roughenGeometry) {
+    AbilityMaterials.roughenGeometry(geo, 0.22, 11);
+  }
   const mat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    roughness: 0.90,
-    metalness: 0.05,
+    roughness: 1.0,
+    metalness: 0.0,
   });
+  if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyAbilitySurface) {
+    AbilityMaterials.applyAbilitySurface(mat, 'gravel', {
+      envMapIntensity: 0.44,
+      vertexColors: !!(geo.attributes && geo.attributes.color),
+    });
+  }
   gravelState.rimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
     ? AbilityMaterials.applyRimGlow(mat, { color: 0x8be6ff, intensity: 0.0, power: 3.1 })
     : null;
@@ -5341,11 +5359,20 @@ function initDebrisShield() {
 
   if (typeof scene !== 'undefined' && scene && (!debrisShieldState.mesh || debrisShieldState.mesh.parent !== scene)) {
     const geo = new THREE.IcosahedronGeometry(0.088, 0);
+    if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.roughenGeometry) {
+      AbilityMaterials.roughenGeometry(geo, 0.24, 29);
+    }
     const mat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      roughness: 0.86,
-      metalness: 0.10,
+      roughness: 1.0,
+      metalness: 0.0,
     });
+    if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyAbilitySurface) {
+      AbilityMaterials.applyAbilitySurface(mat, 'concrete', {
+        envMapIntensity: 0.42,
+        vertexColors: !!(geo.attributes && geo.attributes.color),
+      });
+    }
     debrisShieldState.rimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
       ? AbilityMaterials.applyRimGlow(mat, { color: 0x8be6ff, intensity: 0.0, power: 3.0 })
       : null;
@@ -5375,11 +5402,20 @@ function _ensureDebrisShieldMesh() {
   debrisShieldState.mesh = null;
   const count = debrisShieldState.shards.length || (_shieldCfg().poolShards || 28);
   const geo = new THREE.IcosahedronGeometry(0.088, 0);
+  if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.roughenGeometry) {
+    AbilityMaterials.roughenGeometry(geo, 0.24, 29);
+  }
   const mat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    roughness: 0.86,
-    metalness: 0.10,
+    roughness: 1.0,
+    metalness: 0.0,
   });
+  if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyAbilitySurface) {
+    AbilityMaterials.applyAbilitySurface(mat, 'concrete', {
+      envMapIntensity: 0.42,
+      vertexColors: !!(geo.attributes && geo.attributes.color),
+    });
+  }
   debrisShieldState.rimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
     ? AbilityMaterials.applyRimGlow(mat, { color: 0x8be6ff, intensity: 0.0, power: 3.0 })
     : null;
@@ -5849,13 +5885,22 @@ function _createDebrisBallVisual() {
   group.userData.isCoreEngine = true;
 
   const coreGeo = _buildDisplacedRockGeo(0.76, 2, 0.16, 7);
+  if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.roughenGeometry) {
+    AbilityMaterials.roughenGeometry(coreGeo, 0.12, 7);
+  }
   const coreMat = new THREE.MeshStandardMaterial({
     color: 0x5c5852,
-    roughness: 0.92,
-    metalness: 0.08,
+    roughness: 1.0,
+    metalness: 0.0,
     flatShading: true,
     side: THREE.FrontSide,
   });
+  if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyAbilitySurface) {
+    AbilityMaterials.applyAbilitySurface(coreMat, 'concrete', {
+      envMapIntensity: 0.40,
+      vertexColors: !!(coreGeo.attributes && coreGeo.attributes.color),
+    });
+  }
   const coreRimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
     ? AbilityMaterials.applyRimGlow(coreMat, { color: 0x86e4ff, intensity: 0.34, power: 3.3 })
     : null;
@@ -5864,13 +5909,22 @@ function _createDebrisBallVisual() {
   group.add(coreMesh);
 
   const chunkGeo = _buildDisplacedRockGeo(0.24, 0, 0.28, 19);
+  if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.roughenGeometry) {
+    AbilityMaterials.roughenGeometry(chunkGeo, 0.14, 19);
+  }
   const chunkMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    roughness: 0.88,
-    metalness: 0.12,
+    roughness: 1.0,
+    metalness: 0.0,
     flatShading: true,
     side: THREE.FrontSide,
   });
+  if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyAbilitySurface) {
+    AbilityMaterials.applyAbilitySurface(chunkMat, 'concrete', {
+      envMapIntensity: 0.42,
+      vertexColors: !!(chunkGeo.attributes && chunkGeo.attributes.color),
+    });
+  }
   const chunkRimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
     ? AbilityMaterials.applyRimGlow(chunkMat, { color: 0x9cecff, intensity: 0.42, power: 3.1 })
     : null;
@@ -5998,13 +6052,22 @@ function _initDebrisChipPool() {
   const cfg = _dbCfg();
   const count = cfg.visualChipPool || 72;
   const geo = new THREE.TetrahedronGeometry(0.12, 0);
+  if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.roughenGeometry) {
+    AbilityMaterials.roughenGeometry(geo, 0.20, 41);
+  }
   const mat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    roughness: 0.92,
-    metalness: 0.06,
+    roughness: 1.0,
+    metalness: 0.0,
     flatShading: true,
     side: THREE.FrontSide,
   });
+  if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyAbilitySurface) {
+    AbilityMaterials.applyAbilitySurface(mat, 'gravel', {
+      envMapIntensity: 0.42,
+      vertexColors: !!(geo.attributes && geo.attributes.color),
+    });
+  }
   _dbChipRimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
     ? AbilityMaterials.applyRimGlow(mat, { color: 0x9cecff, intensity: 0.34, power: 3.2 })
     : null;
@@ -6182,17 +6245,27 @@ function _spawnDebrisRubbleFragment(x, y, z, vx, vy, vz, size, colorHex) {
 
   let mesh = null;
   if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
-    const geo = _buildDisplacedRockGeo(0.5, 0, 0.24, Math.floor(Math.random() * 997));
+    const rubbleSeed = Math.floor(Math.random() * 997);
+    const geo = _buildDisplacedRockGeo(0.5, 0, 0.24, rubbleSeed);
+    if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.roughenGeometry) {
+      AbilityMaterials.roughenGeometry(geo, 0.14, rubbleSeed + 31);
+    }
     geo.scale(sx, sy, szZ);
     const mat = new THREE.MeshStandardMaterial({
       color: colorHex || 0x6b665f,
-      roughness: 0.90,
-      metalness: 0.08,
+      roughness: 1.0,
+      metalness: 0.0,
       flatShading: true,
       transparent: false,
       opacity: 1.0,
       side: THREE.FrontSide,
     });
+    if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyAbilitySurface) {
+      AbilityMaterials.applyAbilitySurface(mat, 'concrete', {
+        envMapIntensity: 0.40,
+        vertexColors: !!(geo.attributes && geo.attributes.color),
+      });
+    }
     const rimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
       ? AbilityMaterials.applyRimGlow(mat, { color: 0x8be6ff, intensity: 0.36, power: 3.2 })
       : null;

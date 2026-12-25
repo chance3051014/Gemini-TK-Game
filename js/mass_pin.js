@@ -164,11 +164,15 @@ function _mpEnsureVisuals() {
 
     // Single pooled additive pure-Fresnel rim shell for captured loose props/slabs/debris
     // (zero mutation of shared city InstancedMesh materials, 1 draw call for up to maxProps)
-    const propRimGeo = new THREE.BoxGeometry(1.06, 1.06, 1.06);
+    const propRimGeo = new THREE.BoxGeometry(1.06, 1.06, 1.06, 2, 2, 2);
+    if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.roughenGeometry) {
+      AbilityMaterials.roughenGeometry(propRimGeo, 0.06, 53);
+    }
     const propRimMat = new THREE.MeshStandardMaterial({
       color: 0x000000,
       roughness: 1.0,
       metalness: 0.0,
+      envMapIntensity: 0.0,
       transparent: true,
       opacity: 1.0,
       depthWrite: false,
