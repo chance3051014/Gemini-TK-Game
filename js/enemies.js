@@ -3201,6 +3201,10 @@ function updateEnemies(dt, time, playerPos) {
       const hf = hutFloorAt(p.x, p.z, p.y - e.lift);
       if (hf > -Infinity) groundY = Math.max(groundY, hf + e.lift);
     }
+    if (typeof outpostFloorAt === 'function') {
+      const of = outpostFloorAt(p.x, p.z, p.y - e.lift);
+      if (of > -Infinity) groundY = Math.max(groundY, of + e.lift);
+    }
     // pinned/dynamic building blocks as platforms — a frozen slab is a floor
     if (typeof buildingBlockColliders === 'function') {
       const feetY = p.y - e.lift;

@@ -109,6 +109,7 @@ function occupationSurge(dt) {
   if (alive >= OCCUPATION.surgeCap[lv]) return;
   const lkp = (typeof wantedLastKnownPos === 'function') ? wantedLastKnownPos() : null;
   const ref = lkp || player.pos;
+  if (typeof outpostsSuppressSwarmAt === 'function' && outpostsSuppressSwarmAt(ref.x, ref.z)) return;
   let [rx, rz] = nearestRoadPoint(ref.x, ref.z);
   // Keep surge pairs spawning at a fair street standoff (>=34m) so stealthing players aren't popped on
   const pdx = rx - player.pos.x, pdz = rz - player.pos.z;

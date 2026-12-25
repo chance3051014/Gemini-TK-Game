@@ -21,6 +21,7 @@ function init() {
   initLighting();
   initEnvironment();
   if (typeof initEnemies === 'function') initEnemies();
+  if (typeof initOutposts === 'function') initOutposts();
   if (typeof initEnforcerVehicles === 'function') initEnforcerVehicles();
   initPlayer();
   initTK();
@@ -656,6 +657,7 @@ function loop() {
   if (!timePaused && typeof updateEastForest === 'function') updateEastForest(dt, time);
   if (!timePaused && typeof updateNorthLiaison === 'function') updateNorthLiaison(dt, time);
   if (!timePaused && typeof updateEllis === 'function') updateEllis(dt, time);
+  if (!timePaused && typeof updateOutposts === 'function') updateOutposts(dt, time);
   if (!timePaused && typeof updateIntro === 'function') updateIntro(dt, time);
   profMark('queue');
   flushInstanceUpdates();
@@ -696,6 +698,7 @@ function resetWorld() {
   if (typeof initEllis === 'function') initEllis();
   if (typeof resetTkProgressionWorld === 'function') resetTkProgressionWorld();
   if (typeof resetEnemies === 'function') resetEnemies();
+  if (typeof resetOutposts === 'function') resetOutposts();
   if (typeof resetEnforcerVehicles === 'function') resetEnforcerVehicles();
   if (typeof sentryStandDown === 'function') sentryStandDown();
   if (typeof occupationResetAlert === 'function') occupationResetAlert();

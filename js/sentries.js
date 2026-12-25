@@ -1336,8 +1336,10 @@ function updateSentries(dt, time) {
       typeof spawnEnemy === 'function') {
     let alive = 0;
     for (const e of enemies) if (!e.dead && e.storyTag === 'response') alive++;
-    if (alive < WANTED.responseMax) {
-      const ref = _lastKnownPos || player.pos;
+    const _refForSuppress = _lastKnownPos || player.pos;
+    if (alive < WANTED.responseMax &&
+        !(typeof outpostsSuppressSwarmAt === 'function' && outpostsSuppressSwarmAt(_refForSuppress.x, _refForSuppress.z))) {
+      const ref = _refForSuppress;
       let [rx, rz] = nearestRoadPoint(ref.x, ref.z);
       // Enforce a fair >=35m standoff so reinforcements arrive down the street rather than popping next to a hiding player
       const pdx = rx - player.pos.x, pdz = rz - player.pos.z;
