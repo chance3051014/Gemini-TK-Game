@@ -626,6 +626,7 @@
   let _srWaterNormalTex = null;
   let _srWaterRoughTex = null;
   let _srWaterMesh = null;
+  const _srWaterUniforms = { uWaterTime: { value: 0 } };
   let _srMistIM = null;
   let _srMistMat = null;
   const _SR_MIST_BASE_OPACITY = 0.15;
@@ -952,12 +953,42 @@
       normalMap: _srWaterNormalTex,
       normalScale: new THREE.Vector2(0.55, 0.55),
       roughnessMap: _srWaterRoughTex,
-      roughness: 0.22,
-      metalness: 0.28,
+      roughness: 0.08,
+      metalness: 0.0,
+      envMapIntensity: 1.35,
       transparent: true,
       opacity: 0.87,
       depthWrite: false,
     });
+    _srWaterMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uWaterTime = _srWaterUniforms.uWaterTime;
+      shader.fragmentShader = 'uniform float uWaterTime;\n' + shader.fragmentShader;
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <normal_fragment_maps>',
+        `#ifdef TANGENTSPACE_NORMALMAP
+          vec2 wUvA = vUv + vec2(-uWaterTime * 0.042, uWaterTime * 0.014);
+          vec2 wUvB = vec2(vUv.x * 0.78 - vUv.y * 0.62, vUv.x * 0.62 + vUv.y * 0.78) * 1.35
+                    + vec2(uWaterTime * 0.028, -uWaterTime * 0.022);
+          vec3 wNA = texture2D( normalMap, wUvA ).xyz * 2.0 - 1.0;
+          vec3 wNB = texture2D( normalMap, wUvB ).xyz * 2.0 - 1.0;
+          vec3 mapN = normalize( ( wNA + wNB ) * 0.5 );
+          mapN.xy *= normalScale;
+          #ifdef USE_TANGENT
+            normal = normalize( vTBN * mapN );
+          #else
+            normal = perturbNormal2Arb( - vViewPosition, normal, mapN, faceDirection );
+          #endif
+        #endif`
+      );
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <output_fragment>',
+        `float wNdotV = max(dot(normalize(normal), normalize(vViewPosition)), 0.0);
+        float wFres = 0.02 + 0.98 * pow(1.0 - wNdotV, 5.0);
+        diffuseColor.a = mix(0.46, 0.96, wFres);
+        #include <output_fragment>`
+      );
+    };
+    _srWaterMat.customProgramCacheKey = () => 'southRiverDualFresnelWater_v1';
     _srMaterials.push(_srWaterMat);
     return _srWaterMat;
   }
@@ -2788,7 +2819,7 @@
     if (wheelStopSpots.length) {
       const wsIM = new THREE.InstancedMesh(wheelStopGeo, mats.concreteMat, wheelStopSpots.length);
       wsIM.name = 'TOWN_PARKING_WHEEL_STOPS';
-      wsIM.castShadow = true;
+      wsIM.castShadow = false;
       wsIM.receiveShadow = true;
       wsIM.frustumCulled = false;
       const dm = new THREE.Object3D();
@@ -3021,7 +3052,12 @@
 
     for (const t of _srTextures) { try { t.dispose(); } catch (_) {} }
     _srTextures.length = 0;
-    for (const m of _srMaterials) { try { m.dispose(); } catch (_) {} }
+    for (const m of _srMaterials) {
+      if (typeof MAT_PIPELINE_SYNC_MATS !== 'undefined' && MAT_PIPELINE_SYNC_MATS) {
+        MAT_PIPELINE_SYNC_MATS.delete(m);
+      }
+      try { m.dispose(); } catch (_) {}
+    }
     _srMaterials.length = 0;
 
     if (typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD && _srBodies.length) {
@@ -3101,6 +3137,19 @@
     _buildNorthThresholdOccupation(root, mats);
     _buildValleyMist(root);
 
+    if (typeof MAT_PIPELINE_SYNC_MATS !== 'undefined' && MAT_PIPELINE_SYNC_MATS) {
+      for (let i = 0; i < _srMaterials.length; i++) {
+        const m = _srMaterials[i];
+        if (!m || !m.isMeshStandardMaterial) continue;
+        if (!m.userData) m.userData = {};
+        if (m.userData.pbrEnvScale == null) {
+          m.userData.pbrEnvScale = (m.envMapIntensity != null ? m.envMapIntensity : 0.30) / 0.73;
+        }
+        MAT_PIPELINE_SYNC_MATS.add(m);
+      }
+      if (typeof MAT_PIPELINE_SYNC_VER !== 'undefined') MAT_PIPELINE_SYNC_VER++;
+    }
+
     scene.add(root);
     _srRoot = root;
     return root;
@@ -3111,9 +3160,7 @@
     const h = Math.min(0.05, Math.max(0, dt || 0));
     const t = time || 0;
     if (_srWaterNormalTex && _srWaterMat) {
-      // Gentle west -> east current feeding into the lake
-      _srWaterNormalTex.offset.x = (_srWaterNormalTex.offset.x - h * 0.042) % 1;
-      _srWaterNormalTex.offset.y = (_srWaterNormalTex.offset.y + h * 0.014) % 1;
+      _srWaterUniforms.uWaterTime.value = t;
       if (_srWaterRoughTex) {
         _srWaterRoughTex.offset.x = (_srWaterRoughTex.offset.x - h * 0.026) % 1;
         _srWaterRoughTex.offset.y = (_srWaterRoughTex.offset.y - h * 0.011) % 1;

@@ -91,10 +91,11 @@ function initPostFX() {
   const isWebGL2 = !!(renderer.capabilities && renderer.capabilities.isWebGL2);
   const hasDepthTex = isWebGL2 || !!(renderer.extensions && renderer.extensions.get('WEBGL_depth_texture'));
 
-  const mkRT = (w, h, samples, withDepthTex) => {
+  const mkRT = (w, h, samples, withDepthTex, useHalfFloat) => {
     const opts = {
       minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
-      format: THREE.RGBAFormat, type: THREE.UnsignedByteType,
+      format: THREE.RGBAFormat,
+      type: (useHalfFloat && isWebGL2) ? THREE.HalfFloatType : THREE.UnsignedByteType,
       samples: samples || 0,
       depthBuffer: !!withDepthTex,
       stencilBuffer: false,
@@ -113,19 +114,18 @@ function initPostFX() {
   const w = Math.max(2, Math.floor(window.innerWidth * pr));
   const h = Math.max(2, Math.floor(window.innerHeight * pr));
   const isHigh = typeof gfxTierName === 'function' && gfxTierName() === 'high';
-  // Keep samples=0 when DepthTexture is active on WebGL2 unless MSAA depth resolve is safe;
-  // UnsignedIntType (DEPTH_COMPONENT24) resolves cleanly via blitFramebuffer on WebGL2.
-  const msaa = (isHigh && isWebGL2) ? 2 : 0;
-  const sceneRT = mkRT(w, h, msaa, true);
+  // HalfFloatType HDR target with samples=0 (avoids MSAA HalfFloat depth-resolve stalls;
+  // composite pass applies lightweight FXAA instead).
+  const sceneRT = mkRT(w, h, 0, true, true);
   sceneRT.texture.encoding = THREE.LinearEncoding; // composite does sRGB
 
   const sw = Math.max(2, w >> 1), sh = Math.max(2, h >> 1);
-  const ssaoA = mkRT(sw, sh, 0, false);
-  const ssaoB = mkRT(sw, sh, 0, false);
+  const ssaoA = mkRT(sw, sh, 0, false, false);
+  const ssaoB = mkRT(sw, sh, 0, false, false);
 
   const bw = Math.max(2, w >> 2), bh = Math.max(2, h >> 2);
-  const bloomA = mkRT(bw, bh, 0, false);
-  const bloomB = mkRT(bw, bh, 0, false);
+  const bloomA = mkRT(bw, bh, 0, false, true);
+  const bloomB = mkRT(bw, bh, 0, false, true);
 
   const quadGeo = new THREE.BufferGeometry();
   quadGeo.setAttribute('position', new THREE.BufferAttribute(_fsVerts, 3));
@@ -347,7 +347,7 @@ function initPostFX() {
     tAO: { value: ssaoA.texture },
     tDepth: { value: sceneRT.depthTexture || null },
     uDir: { value: new THREE.Vector2(1 / sw, 0) },
-    uNear: { value: 0.1 },
+    uNear: { value: 0.35 },
     uFar: { value: 4200.0 },
     uSharpness: { value: SSAO_CONFIG.bilateralSharpness },
   });
@@ -358,8 +358,8 @@ function initPostFX() {
     void main(){
       vec3 c = texture2D(tSrc, vUv).rgb;
       float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-      // smooth knee lets intense window/ember/TK highlights bloom without blowing out terrain
-      float k = smoothstep(0.70, 1.05, l);
+      // HDR knee: only true above-1.0 emissives/sun glints bloom, not bright midtones
+      float k = smoothstep(1.05, 1.85, l);
       gl_FragColor = vec4(c * k, 1.0);
     }`, { tSrc: { value: sceneRT.texture } });
 
@@ -379,6 +379,16 @@ function initPostFX() {
     uniform sampler2D tScene;
     uniform sampler2D tBloom;
     uniform sampler2D tAO;
+    uniform sampler2D tDepth;
+    uniform float uHasDepth;
+    uniform vec2 uTexelSize;
+    uniform mat4 uInvProj;
+    uniform mat3 uCamToWorld;
+    uniform vec3 uSunDir;
+    uniform vec3 uSunCol;
+    uniform float uFogDensity;
+    uniform float uMieAmt;
+    uniform float uExposure;
     uniform float uSsaoEnabled;
     uniform float uDirectProtect;
     uniform float uDebugMode;
@@ -387,15 +397,51 @@ function initPostFX() {
       return mix(12.92 * c, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055,
                  step(vec3(0.0031308), c));
     }
+    float fxaaLuma(vec3 c){
+      return dot(c, vec3(0.299, 0.587, 0.114));
+    }
+    vec3 sampleSceneFXAA(vec2 uv){
+      vec3 rgbM  = texture2D(tScene, uv).rgb;
+      vec3 rgbNW = texture2D(tScene, uv + vec2(-1.0, -1.0) * uTexelSize).rgb;
+      vec3 rgbNE = texture2D(tScene, uv + vec2( 1.0, -1.0) * uTexelSize).rgb;
+      vec3 rgbSW = texture2D(tScene, uv + vec2(-1.0,  1.0) * uTexelSize).rgb;
+      vec3 rgbSE = texture2D(tScene, uv + vec2( 1.0,  1.0) * uTexelSize).rgb;
+      float lumaM  = fxaaLuma(rgbM);
+      float lumaNW = fxaaLuma(rgbNW);
+      float lumaNE = fxaaLuma(rgbNE);
+      float lumaSW = fxaaLuma(rgbSW);
+      float lumaSE = fxaaLuma(rgbSE);
+      float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+      float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+      float contrast = lumaMax - lumaMin;
+      if (contrast < max(0.0312, lumaMax * 0.08)) return rgbM;
+      vec2 dir;
+      dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
+      dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
+      float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 0.0078125);
+      float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+      dir = clamp(dir * rcpDirMin, vec2(-4.0), vec2(4.0)) * uTexelSize;
+      vec3 rgbA = 0.5 * (
+        texture2D(tScene, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
+        texture2D(tScene, uv + dir * (2.0 / 3.0 - 0.5)).rgb
+      );
+      vec3 rgbB = rgbA * 0.5 + 0.25 * (
+        texture2D(tScene, uv + dir * -0.5).rgb +
+        texture2D(tScene, uv + dir *  0.5).rgb
+      );
+      float lumaB = fxaaLuma(rgbB);
+      return (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+    }
     void main(){
       vec2 dUv = vUv - vec2(0.5);
       float d2 = dot(dUv, dUv);
-      // subtle physical lens chromatic aberration towards screen edges (~1.2px at 1080p, zero at crosshair)
+      // Lightweight FXAA base replacing HalfFloat MSAA, plus subtle edge chromatic aberration
+      vec3 baseC = sampleSceneFXAA(vUv);
       vec2 caOff = dUv * (d2 * 0.0032);
       float r = texture2D(tScene, vUv - caOff).r;
-      float g = texture2D(tScene, vUv).g;
       float b = texture2D(tScene, vUv + caOff).b;
-      vec3 c = vec3(r, g, b);
+      float caBlend = smoothstep(0.02, 0.22, d2);
+      vec3 c = vec3(mix(baseC.r, r, caBlend), baseC.g, mix(baseC.b, b, caBlend));
 
       // Direct-light-aware SSAO modulation: applies crisp grounding contact shadows
       // in ambient/crevice areas while protecting bright directional sunlight & bloom
@@ -417,8 +463,24 @@ function initPostFX() {
       vec3 bloom = texture2D(tBloom, vUv).rgb;
       c += bloom * bloomAmt;
 
-      // filmic contrast curve (keeps black floor grounded, tightens midtone clarity)
-      c = pow(max(c, vec3(0.0)), vec3(1.035));
+      // Subtle Mie forward-scatter aerial haze reusing the scene depth buffer
+      if (uHasDepth > 0.5) {
+        float dRaw = texture2D(tDepth, vUv).x;
+        if (dRaw < 0.9994) {
+          vec4 vp = uInvProj * vec4(vUv * 2.0 - 1.0, dRaw * 2.0 - 1.0, 1.0);
+          vp /= vp.w;
+          float dist = length(vp.xyz);
+          vec3 wDir = normalize(uCamToWorld * normalize(vp.xyz));
+          float fd = uFogDensity * dist;
+          float fogF = 1.0 - exp(-fd * fd);
+          float mie = pow(max(dot(wDir, normalize(uSunDir)), 0.0), 8.0) * fogF * uMieAmt;
+          c += uSunCol * mie;
+        }
+      }
+
+      // Live exposure + ACESFilmic tone mapping (Narkowicz approximation)
+      c = max(c * uExposure, vec3(0.0));
+      c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
 
       // gentle saturation grade
       float l = dot(c, vec3(0.299, 0.587, 0.114));
@@ -431,6 +493,16 @@ function initPostFX() {
     tScene: { value: sceneRT.texture },
     tBloom: { value: bloomA.texture },
     tAO: { value: ssaoA.texture },
+    tDepth: { value: sceneRT.depthTexture || null },
+    uHasDepth: { value: (hasDepthTex && !!sceneRT.depthTexture) ? 1.0 : 0.0 },
+    uTexelSize: { value: new THREE.Vector2(1 / w, 1 / h) },
+    uInvProj: { value: new THREE.Matrix4() },
+    uCamToWorld: { value: new THREE.Matrix3() },
+    uSunDir: { value: new THREE.Vector3(0.4, 0.6, 0.5) },
+    uSunCol: { value: new THREE.Color(0xffe6bd) },
+    uFogDensity: { value: 0.00105 },
+    uMieAmt: { value: 0.22 },
+    uExposure: { value: 0.72 },
     uSsaoEnabled: { value: (hasDepthTex && SSAO_CONFIG.enabled) ? 1.0 : 0.0 },
     uDirectProtect: { value: SSAO_CONFIG.directLightProtect },
     uDebugMode: { value: SSAO_CONFIG.debugMode },
@@ -459,6 +531,7 @@ function initPostFX() {
       ssaoA.setSize(sW, sH);
       ssaoB.setSize(sW, sH);
       ssaoMat.uniforms.uDepthTexel.value.set(1 / W, 1 / H);
+      compMat.uniforms.uTexelSize.value.set(1 / W, 1 / H);
       const bW = Math.max(2, W >> 2), bH = Math.max(2, H >> 2);
       bloomA.setSize(bW, bH);
       bloomB.setSize(bW, bH);
@@ -594,6 +667,17 @@ function renderFrame() {
   cu.uSsaoEnabled.value = runSSAO ? 1.0 : 0.0;
   cu.uDirectProtect.value = SSAO_CONFIG.directLightProtect;
   cu.uDebugMode.value = SSAO_CONFIG.debugMode;
+  cu.uExposure.value = (renderer && renderer.toneMappingExposure != null) ? renderer.toneMappingExposure : 0.72;
+  cu.uInvProj.value.copy(camera.projectionMatrixInverse || _ssaoInvProj.copy(camera.projectionMatrix).invert());
+  cu.uCamToWorld.value.setFromMatrix4(camera.matrixWorld);
+  cu.uFogDensity.value = (scene && scene.fog && scene.fog.density != null) ? scene.fog.density : 0.00105;
+  if (typeof skyMat !== 'undefined' && skyMat && skyMat.uniforms) {
+    if (skyMat.uniforms.uSunDir) cu.uSunDir.value.copy(skyMat.uniforms.uSunDir.value);
+    if (skyMat.uniforms.uSunCol) cu.uSunCol.value.copy(skyMat.uniforms.uSunCol.value);
+    const sg = skyMat.uniforms.uSunGlow ? skyMat.uniforms.uSunGlow.value : 0.5;
+    const ov = skyMat.uniforms.uOver ? skyMat.uniforms.uOver.value : 0.0;
+    cu.uMieAmt.value = 0.24 * sg * (1.0 - ov * 0.75);
+  }
   _fx.blurMesh.visible = false;
   _fx.compMesh.visible = true;
   t0 = performance.now();

@@ -214,9 +214,63 @@
   }
 
   // ---------- Cached Procedural Brutalist Textures & Materials ----------
+  function _clamp01(v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+
+  function _clampRange(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+  function _pHash(ix, iy, period, seed) {
+    const p = period > 0 ? period : 256;
+    const x = ((ix % p) + p) % p;
+    const y = ((iy % p) + p) % p;
+    let h = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(seed | 0, 1442695041);
+    h = (h ^ (h >>> 13)) >>> 0;
+    h = Math.imul(h, 1274126177) >>> 0;
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+
+  function _ss01(t) { return t * t * (3 - 2 * t); }
+
+  function _pNoise2D(u, v, period, seed) {
+    const fx = u * period, fy = v * period;
+    const x0 = Math.floor(fx), y0 = Math.floor(fy);
+    const tx = _ss01(fx - x0), ty = _ss01(fy - y0);
+    const a = _pHash(x0, y0, period, seed);
+    const b = _pHash(x0 + 1, y0, period, seed);
+    const c = _pHash(x0, y0 + 1, period, seed);
+    const d = _pHash(x0 + 1, y0 + 1, period, seed);
+    return (a + (b - a) * tx) + ((c + (d - c) * tx) - (a + (b - a) * tx)) * ty;
+  }
+
+  function _pFbm2D(u, v, basePeriod, octaves, seed) {
+    let sum = 0, amp = 0.5, norm = 0, period = basePeriod;
+    for (let i = 0; i < octaves; i++) {
+      if (period > 128) break;
+      sum += amp * _pNoise2D(u, v, period, seed + i * 89);
+      norm += amp;
+      amp *= 0.5;
+      period *= 2;
+    }
+    return norm > 0 ? sum / norm : 0.5;
+  }
+
+  function _canMakeCanvas() {
+    return typeof document !== 'undefined' && typeof document.createElement === 'function' &&
+      typeof THREE !== 'undefined' && typeof THREE.CanvasTexture === 'function';
+  }
+
+  function _finishCanvasTex(canvas, isColor, clampEdge, repX, repY) {
+    const tex = new THREE.CanvasTexture(canvas);
+    const wrap = clampEdge ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
+    tex.wrapS = wrap;
+    tex.wrapT = wrap;
+    if (!clampEdge && (repX || repY)) tex.repeat.set(repX || 1, repY || 1);
+    if (isColor && typeof THREE.sRGBEncoding !== 'undefined') tex.encoding = THREE.sRGBEncoding;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
   function _makeTex(w, h, drawFn, repX, repY, isColor) {
-    if (typeof document === 'undefined' || !document.createElement) return null;
-    if (typeof THREE === 'undefined' || typeof THREE.CanvasTexture !== 'function') return null;
+    if (!_canMakeCanvas()) return null;
     const c = document.createElement('canvas');
     if (!c) return null;
     c.width = w;
@@ -224,82 +278,441 @@
     const ctx = c.getContext && c.getContext('2d');
     if (!ctx || typeof ctx.fillRect !== 'function') return null;
     drawFn(ctx, w, h);
+    return _finishCanvasTex(c, isColor, false, repX, repY);
+  }
+
+  function _makeImgTex(rgbaData, w, h, isColor, clampEdge) {
+    if (!_canMakeCanvas()) return null;
+    const c = document.createElement('canvas');
+    if (!c) return null;
+    c.width = w; c.height = h;
+    const ctx = c.getContext && c.getContext('2d');
+    if (!ctx || typeof ctx.createImageData !== 'function' || typeof ctx.putImageData !== 'function') return null;
+    const img = ctx.createImageData(w, h);
+    img.data.set(rgbaData);
+    ctx.putImageData(img, 0, 0);
+    return _finishCanvasTex(c, isColor, clampEdge, 1, 1);
+  }
+
+  function _makeGrayTex(values, w, h, clampEdge) {
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      const v = Math.round(_clamp01(values[i]) * 255);
+      const p = i * 4;
+      data[p] = v; data[p + 1] = v; data[p + 2] = v; data[p + 3] = 255;
+    }
+    return _makeImgTex(data, w, h, false, clampEdge);
+  }
+
+  function _makeNormalTex(height, w, h, strength, clampEdge) {
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      const ym = clampEdge ? Math.max(0, y - 1) : ((y - 1 + h) % h);
+      const yp = clampEdge ? Math.min(h - 1, y + 1) : ((y + 1) % h);
+      for (let x = 0; x < w; x++) {
+        const xm = clampEdge ? Math.max(0, x - 1) : ((x - 1 + w) % w);
+        const xp = clampEdge ? Math.min(w - 1, x + 1) : ((x + 1) % w);
+        const dx = (height[y * w + xp] - height[y * w + xm]) * strength;
+        const dy = (height[yp * w + x] - height[ym * w + x]) * strength;
+        const inv = 1 / Math.sqrt(dx * dx + dy * dy + 1);
+        const p = (y * w + x) * 4;
+        data[p] = Math.round(_clampRange((-dx * inv * 0.5 + 0.5) * 255, 0, 255));
+        data[p + 1] = Math.round(_clampRange((-dy * inv * 0.5 + 0.5) * 255, 0, 255));
+        data[p + 2] = Math.round(_clampRange((inv * 0.5 + 0.5) * 255, 0, 255));
+        data[p + 3] = 255;
+      }
+    }
+    return _makeImgTex(data, w, h, false, clampEdge);
+  }
+
+  function _distToSeg(px, py, ax, ay, bx, by) {
+    const abx = bx - ax, aby = by - ay;
+    const lenSq = abx * abx + aby * aby || 1e-6;
+    const t = _clamp01(((px - ax) * abx + (py - ay) * aby) / lenSq);
+    return Math.hypot(px - (ax + abx * t), py - (ay + aby * t));
+  }
+
+  function _buildConcretePBR() {
+    if (!_canMakeCanvas()) return null;
+    const S = 256;
+    const md = new Uint8ClampedArray(S * S * 4);
+    const rough = new Float32Array(S * S);
+    const height = new Float32Array(S * S);
+
+    for (let y = 0; y < S; y++) {
+      const v = y / S;
+      const bandIdx = Math.floor(v * 4);
+      const bandLocalY = y % 64;
+      const bandTone = (_pHash(bandIdx, 3, 16, 4011) - 0.5) * 10;
+      for (let x = 0; x < S; x++) {
+        const u = x / S;
+        const idx = y * S + x;
+        const p = idx * 4;
+
+        // Soft layered multi-octave value noise (subtle gray-to-slate tonal shifts only)
+        const n4 = _pFbm2D(u, v, 4, 3, 4021);
+        const n8 = _pFbm2D(u, v, 8, 3, 4049);
+        const n16 = _pFbm2D(u, v, 16, 2, 4057);
+        const grain = _pHash(x, y, S, 4091);
+        const chip = _pHash(x, y, S, 4111);
+        const streakA = _pNoise2D(u, 0.2, 32, 4139);
+        const streakB = _pNoise2D(u, 0.7, 16, 4153);
+        const streakLen = 0.22 + streakB * 0.58;
+
+        let base = 118 + bandTone + (n4 - 0.5) * 18 + (n8 - 0.5) * 12 + (n16 - 0.5) * 8 + (grain - 0.5) * 11;
+        let r = base;
+        let g = base + 1.0;
+        let b = base + 3.0;
+        // Strictly matte concrete (0.88..0.98)
+        let rv = 0.925 + (n4 - 0.5) * 0.05 + (grain - 0.5) * 0.04;
+        let h = 0.52 + (n4 - 0.5) * 0.20 + (n8 - 0.5) * 0.16 + (n16 - 0.5) * 0.12 + (grain - 0.5) * 0.10;
+
+        // Faint horizontal board-form lift seams (soft, never harsh black lines)
+        if (bandLocalY <= 1) {
+          const seam = bandLocalY === 0 ? 1.0 : 0.45;
+          const dk = 1.0 - 0.16 * seam;
+          r *= dk; g *= dk; b *= dk;
+          h -= 0.12 * seam;
+          rv = Math.max(rv, 0.94);
+        }
+
+        // Subtle recessed formwork tie-holes on 64px grid
+        const tx = ((x + 32) % 64) - 32;
+        const ty = ((y + 32) % 64) - 32;
+        const td = Math.hypot(tx, ty);
+        if (td < 2.8) {
+          const tt = 1.0 - td / 2.8;
+          const dk = 1.0 - 0.36 * tt * tt;
+          r *= dk; g *= dk; b *= dk;
+          h -= 0.24 * tt;
+          rv = Math.max(rv, 0.95);
+        }
+
+        // Delicate soft-alpha vertical rain/grime streaks tapering smoothly from top edge
+        if (streakA > 0.60 && v < streakLen) {
+          const st = _ss01(_clamp01((streakA - 0.60) / 0.34)) * _ss01(_clamp01(1.0 - v / streakLen));
+          const dk = 1.0 - st * 0.16;
+          r *= dk; g *= dk; b *= dk;
+          rv = _clampRange(rv + st * 0.03, 0.88, 0.98);
+        }
+
+        // Subtle fine dusty matte chips
+        if (chip < 0.045) {
+          const ct = (0.045 - chip) / 0.045;
+          r += ct * 15; g += ct * 14; b += ct * 13;
+          h += ct * 0.08;
+          rv = Math.max(rv, 0.95);
+        }
+
+        md[p] = Math.round(_clampRange(r, 0, 255));
+        md[p + 1] = Math.round(_clampRange(g, 0, 255));
+        md[p + 2] = Math.round(_clampRange(b, 0, 255));
+        md[p + 3] = 255;
+        rough[idx] = _clampRange(rv, 0.88, 0.98);
+        height[idx] = h;
+      }
+    }
+
+    return {
+      map: _makeImgTex(md, S, S, true, false),
+      roughnessMap: _makeGrayTex(rough, S, S, false),
+      normalMap: _makeNormalTex(height, S, S, 1.5, false),
+    };
+  }
+
+  function _buildWeakPanelPBR() {
+    if (!_canMakeCanvas()) return null;
+    const S = 256;
+    const md = new Uint8ClampedArray(S * S * 4);
+    const rough = new Float32Array(S * S);
+    const height = new Float32Array(S * S);
+
+    // Thin branching hairline stress fractures radiating from central spall pocket
+    const cracks = [
+      [126, 122, 92, 86], [92, 86, 56, 62], [56, 62, 24, 34],
+      [126, 122, 162, 94], [162, 94, 206, 56], [206, 56, 232, 32],
+      [126, 122, 146, 164], [146, 164, 182, 208], [182, 208, 224, 234],
+      [126, 122, 88, 166], [88, 166, 52, 212], [52, 212, 34, 236],
+      [162, 94, 212, 114], [92, 86, 58, 124], [146, 164, 108, 214],
+    ];
+
+    for (let y = 0; y < S; y++) {
+      const v = y / S;
+      for (let x = 0; x < S; x++) {
+        const u = x / S;
+        const idx = y * S + x;
+        const p = idx * 4;
+
+        const n4 = _pFbm2D(u, v, 4, 3, 4327);
+        const n16 = _pFbm2D(u, v, 16, 3, 4357);
+        const grain = _pHash(x, y, S, 4391);
+        const jx = (_pNoise2D(u, v, 16, 4409) - 0.5) * 6.5 + (_pNoise2D(u, v, 32, 4441) - 0.5) * 2.8;
+        const jy = (_pNoise2D(u, v, 16, 4423) - 0.5) * 6.5 + (_pNoise2D(u, v, 32, 4457) - 0.5) * 2.8;
+
+        let base = 112 + (n4 - 0.5) * 20 + (n16 - 0.5) * 14 + (grain - 0.5) * 12;
+        let r = base, g = base + 0.5, b = base + 1.5;
+        let rv = 0.92 + (n4 - 0.5) * 0.04 + (grain - 0.5) * 0.04;
+        let h = 0.56 + (n4 - 0.5) * 0.20 + (n16 - 0.5) * 0.16 + (grain - 0.5) * 0.09;
+
+        // Compact noise-eroded recessed spall & exposed-rebar shadow pocket near center
+        const erode = (_pFbm2D(u, v, 8, 2, 4421) - 0.5) * 0.55;
+        const cd = Math.hypot((x - 126) / 28, (y - 122) / 26) + erode;
+        if (cd < 1.38 && cd >= 0.88) {
+          // Soft dusty pale-gray chipped spall rim around impact pocket
+          const st = _ss01(_clamp01(1.0 - (cd - 0.88) / 0.50)) * (0.55 + n16 * 0.45);
+          r += st * 26; g += st * 25; b += st * 22;
+          h -= st * 0.12;
+          rv = _clampRange(rv + st * 0.02, 0.86, 0.98);
+        } else if (cd < 0.88) {
+          // Small recessed shadow pocket with subtle dark rusted rebar rods
+          const pt = _ss01(_clamp01((0.88 - cd) / 0.42));
+          const dk = 1.0 - pt * 0.52;
+          r *= dk; g *= dk; b *= dk * 0.98;
+          h -= pt * 0.42;
+          rv = 0.82 + (1 - pt) * 0.12;
+          for (const rx of [112, 125, 138]) {
+            const rd = Math.abs(x - rx);
+            if (rd < 1.8 && cd < 0.72) {
+              const rt = 1.0 - rd / 1.8;
+              r = r * (1 - rt * 0.75) + 86 * rt * 0.75;
+              g = g * (1 - rt * 0.75) + 54 * rt * 0.75;
+              b = b * (1 - rt * 0.75) + 38 * rt * 0.75;
+              h += rt * 0.14;
+              rv = 0.74 + (1 - rt) * 0.12;
+            }
+          }
+        }
+
+        // Thin jagged dark hairline fractures (1-2 px total width) + dusty edge break
+        let minD = 999;
+        for (let i = 0; i < cracks.length; i++) {
+          const c = cracks[i];
+          const d = _distToSeg(x + jx, y + jy, c[0], c[1], c[2], c[3]);
+          if (d < minD) minD = d;
+        }
+        if (minD >= 1.15 && minD < 4.2) {
+          // Subtle noise-broken dusty pale-gray spall flecks alongside hairline cracks
+          const sp = (1.0 - (minD - 1.15) / 3.05) * _clamp01((n16 - 0.30) * 1.8);
+          r += sp * 20; g += sp * 19; b += sp * 17;
+          h -= sp * 0.06;
+        } else if (minD < 1.15) {
+          const ct = 1.0 - minD / 1.15;
+          const dk = 1.0 - (0.36 + ct * 0.28);
+          r *= dk; g *= dk; b *= dk;
+          h -= 0.22 + ct * 0.20;
+          rv = 0.78 + (1 - ct) * 0.10;
+        }
+
+        md[p] = Math.round(_clampRange(r, 0, 255));
+        md[p + 1] = Math.round(_clampRange(g, 0, 255));
+        md[p + 2] = Math.round(_clampRange(b, 0, 255));
+        md[p + 3] = 255;
+        rough[idx] = _clampRange(rv, 0.74, 0.98);
+        height[idx] = h;
+      }
+    }
+
+    return {
+      map: _makeImgTex(md, S, S, true, true),
+      roughnessMap: _makeGrayTex(rough, S, S, true),
+      normalMap: _makeNormalTex(height, S, S, 1.8, true),
+    };
+  }
+
+  // Alpha-tested muted Pacific Northwest sprig foliage card texture (matches band_foliage.js)
+  function _buildShrubCardTex() {
+    if (!_canMakeCanvas()) return null;
+    const S = 128;
+    const c = document.createElement('canvas');
+    if (!c) return null;
+    c.width = S; c.height = S;
+    const ctx = c.getContext && c.getContext('2d');
+    if (!ctx || typeof ctx.clearRect !== 'function' || typeof ctx.beginPath !== 'function') return null;
+    ctx.clearRect(0, 0, S, S);
+    const r = _rng(7717);
+    if (typeof ctx.stroke === 'function') {
+      ctx.strokeStyle = '#3b3328';
+      ctx.lineWidth = 2.6;
+      for (let i = 0; i < 6; i++) {
+        const ang = -Math.PI * 0.5 + (i - 2.5) * 0.34;
+        ctx.beginPath();
+        ctx.moveTo(S * 0.5, S - 4);
+        ctx.lineTo(S * 0.5 + Math.cos(ang) * (42 + r() * 24), S - 4 + Math.sin(ang) * (54 + r() * 34));
+        ctx.stroke();
+      }
+    }
+    for (let i = 0; i < 58; i++) {
+      const ang = -Math.PI * 0.92 + r() * Math.PI * 0.84;
+      const rad = 14 + r() * 44;
+      const lx = S * 0.5 + Math.cos(ang) * rad * 1.05;
+      const ly = S - 10 + Math.sin(ang) * rad * 1.65;
+      const shade = Math.round(168 + (1.0 - ly / S) * 58 + (r() - 0.5) * 32);
+      const rx = 5 + r() * 7;
+      const ry = 8 + r() * 10;
+      ctx.fillStyle = `rgb(${shade},${shade},${shade})`;
+      ctx.beginPath();
+      if (typeof ctx.ellipse === 'function') {
+        ctx.ellipse(lx, ly, rx, ry, (r() - 0.5) * 1.4, 0, Math.PI * 2);
+      } else {
+        ctx.arc(lx, ly, rx, 0, Math.PI * 2);
+      }
+      ctx.fill();
+    }
     const tex = new THREE.CanvasTexture(c);
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    if (repX || repY) tex.repeat.set(repX || 1, repY || 1);
-    if (isColor && typeof THREE.sRGBEncoding !== 'undefined') tex.encoding = THREE.sRGBEncoding;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    if (typeof THREE.sRGBEncoding !== 'undefined') tex.encoding = THREE.sRGBEncoding;
     tex.needsUpdate = true;
     return tex;
+  }
+
+  function _buildSteelPBR(isGate) {
+    if (!_canMakeCanvas()) return null;
+    const S = 256;
+    const md = new Uint8ClampedArray(S * S * 4);
+    const rough = new Float32Array(S * S);
+    const height = new Float32Array(S * S);
+
+    for (let y = 0; y < S; y++) {
+      const v = y / S;
+      for (let x = 0; x < S; x++) {
+        const u = x / S;
+        const idx = y * S + x;
+        const p = idx * 4;
+
+        const wear = _pFbm2D(u, v, 8, 3, isGate ? 4517 : 4481);
+        const grain = _pHash(x, y, S, isGate ? 4561 : 4507);
+        const streak = _pNoise2D(u, 0.3, 24, 4591);
+
+        // Dark industrial gunmetal/slate base (matte-to-satin roughness 0.55..0.85)
+        let base = (isGate ? 52 : 56) + (wear - 0.5) * 18 + (grain - 0.5) * 10;
+        let r = base, g = base + 4, b = base + 9;
+        let rv = 0.77 + (wear - 0.5) * 0.10 + (grain - 0.5) * 0.06; // ~0.69..0.85
+        let h = 0.50 + (wear - 0.5) * 0.10 + (grain - 0.5) * 0.06;
+
+        if (isGate) {
+          // Crisp vertical steel ribs & subtle rivets
+          const rx = x % 32;
+          if (rx < 4) {
+            r *= 0.68; g *= 0.68; b *= 0.70;
+            h -= 0.24;
+            rv = 0.74;
+          } else if (rx >= 4 && rx < 8) {
+            r += 12; g += 12; b += 13;
+            h += 0.14;
+            rv = 0.58; // slight worn edge scuff
+          }
+          // Subtle horizontal cross-seam & rivets
+          const sy = y % 64;
+          if (sy <= 2) {
+            r *= 0.72; g *= 0.72; b *= 0.74;
+            h -= 0.18;
+          }
+          // Muted weathered ochre/black hazard chevron stripe near bottom
+          if (v >= 0.78 && v <= 0.91) {
+            const stripe = ((x + y) % 36) < 18;
+            const sc = 0.85 + (wear - 0.5) * 0.22;
+            if (stripe) {
+              r = 162 * sc; g = 132 * sc; b = 56 * sc;
+              rv = 0.80 + (grain - 0.5) * 0.06;
+            } else {
+              r = 30 * sc; g = 33 * sc; b = 36 * sc;
+              rv = 0.82;
+            }
+          }
+        } else {
+          // Subtle panel seam & edge scuffs on structural steel
+          if ((x % 128) <= 2 || (y % 64) <= 2) {
+            r *= 0.76; g *= 0.76; b *= 0.78;
+            h -= 0.16;
+          } else if ((x % 128) <= 5 || (y % 64) <= 5) {
+            r += 14; g += 15; b += 16;
+            rv = 0.56 + (grain - 0.5) * 0.05; // worn metallic edge scuff
+          }
+        }
+
+        // Faint dusty oxidation streaks
+        if (streak > 0.68) {
+          const ot = _clamp01((streak - 0.68) / 0.28) * 0.35;
+          r += ot * 26; g += ot * 12; b -= ot * 4;
+          rv = Math.max(rv, 0.82);
+        }
+
+        md[p] = Math.round(_clampRange(r, 0, 255));
+        md[p + 1] = Math.round(_clampRange(g, 0, 255));
+        md[p + 2] = Math.round(_clampRange(b, 0, 255));
+        md[p + 3] = 255;
+        rough[idx] = _clampRange(rv, 0.55, 0.85);
+        height[idx] = h;
+      }
+    }
+
+    return {
+      map: _makeImgTex(md, S, S, true, false),
+      roughnessMap: _makeGrayTex(rough, S, S, false),
+      normalMap: _makeNormalTex(height, S, S, isGate ? 2.1 : 1.7, false),
+    };
+  }
+
+  // World-scale UV tiling + height/underside vertex AO grounding for concrete boxes
+  function _prepConcreteBox(w, h, d, opts) {
+    const geo = new THREE.BoxGeometry(w, h, d);
+    const o = opts || {};
+    const tile = o.tileSize || 4.5;
+    const bottomShade = o.bottomShade !== undefined ? o.bottomShade : 0.68;
+    const topShade = o.topShade !== undefined ? o.topShade : 1.0;
+
+    const pos = geo.attributes && geo.attributes.position;
+    const nrm = geo.attributes && geo.attributes.normal;
+    const uv = geo.attributes && geo.attributes.uv;
+    if (pos && nrm && uv) {
+      for (let i = 0; i < pos.count; i++) {
+        const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+        const ax = Math.abs(nrm.getX(i)), ay = Math.abs(nrm.getY(i)), az = Math.abs(nrm.getZ(i));
+        if (ax > 0.5) {
+          uv.setXY(i, (vz + d * 0.5) / tile, (vy + h * 0.5) / tile);
+        } else if (ay > 0.5) {
+          uv.setXY(i, (vx + w * 0.5) / tile, (vz + d * 0.5) / tile);
+        } else {
+          uv.setXY(i, (vx + w * 0.5) / tile, (vy + h * 0.5) / tile);
+        }
+      }
+      uv.needsUpdate = true;
+    }
+
+    if (pos && typeof THREE !== 'undefined' && typeof THREE.BufferAttribute === 'function') {
+      const colors = new Float32Array(pos.count * 3);
+      const halfH = Math.max(1e-4, h * 0.5);
+      for (let i = 0; i < pos.count; i++) {
+        const y01 = _clamp01((pos.getY(i) + halfH) / (halfH * 2));
+        let shade = bottomShade + _ss01(y01) * (topShade - bottomShade);
+        if (nrm && nrm.getY(i) < -0.25) {
+          shade = Math.min(shade, 0.70);
+        }
+        shade = _clampRange(shade, 0.65, 1.0);
+        const ci = i * 3;
+        colors[ci] = shade;
+        colors[ci + 1] = shade;
+        colors[ci + 2] = shade;
+      }
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    }
+    return geo;
   }
 
   function _getMaterials() {
     if (_mats) return _mats;
 
-    // 1. Raw poured brutalist concrete (formwork seams, tie holes, vertical rain streaks)
-    const wallTex = _makeTex(256, 256, (ctx, w, h) => {
-      const r = _rng(4011);
-      ctx.fillStyle = '#6e7173';
-      ctx.fillRect(0, 0, w, h);
-      // Formwork horizontal lift seams & subtle tonal bands
-      for (let i = 0; i < 4; i++) {
-        const y0 = i * (h / 4);
-        const shade = Math.round((r() - 0.5) * 14);
-        ctx.fillStyle = `rgb(${110 + shade},${113 + shade},${115 + shade})`;
-        ctx.fillRect(0, y0, w, h / 4);
-        ctx.fillStyle = 'rgba(34,36,38,0.42)';
-        ctx.fillRect(0, y0, w, 2);
-      }
-      // Fine aggregate speckle
-      for (let i = 0; i < 900; i++) {
-        const px = r() * w, py = r() * h;
-        const a = 0.05 + r() * 0.11;
-        ctx.fillStyle = r() > 0.5 ? `rgba(175,178,180,${a})` : `rgba(42,44,46,${a})`;
-        ctx.fillRect(px, py, 2 + r() * 2, 1 + r() * 2);
-      }
-      // Vertical rain grime streaks
-      for (let i = 0; i < 24; i++) {
-        const sx = r() * w;
-        const sw = 3 + r() * 11;
-        const grad = ctx.createLinearGradient(0, 0, 0, h * (0.4 + r() * 0.6));
-        grad.addColorStop(0, `rgba(38,40,42,${0.22 + r() * 0.18})`);
-        grad.addColorStop(1, 'rgba(38,40,42,0.0)');
-        ctx.fillStyle = grad;
-        ctx.fillRect(sx, 0, sw, h);
-      }
-      // Formwork tie-holes
-      ctx.fillStyle = 'rgba(26,28,30,0.68)';
-      for (let iy = 0; iy < 4; iy++) {
-        for (let ix = 0; ix < 4; ix++) {
-          ctx.beginPath();
-          ctx.arc(ix * 64 + 32, iy * 64 + 32, 3.0, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-    }, 1, 1, true);
+    const conc = _buildConcretePBR();
+    const weak = _buildWeakPanelPBR();
+    const steelPBR = _buildSteelPBR(false);
+    const gatePBR = _buildSteelPBR(true);
+    const shrubCardTex = _buildShrubCardTex();
 
-    // 2. Dark damp concrete plinth
-    const plinthTex = _makeTex(256, 256, (ctx, w, h) => {
-      const r = _rng(4079);
-      ctx.fillStyle = '#3c3f42';
-      ctx.fillRect(0, 0, w, h);
-      for (let i = 0; i < 600; i++) {
-        const a = 0.06 + r() * 0.12;
-        ctx.fillStyle = r() > 0.5 ? `rgba(82,85,88,${a})` : `rgba(22,24,26,${a})`;
-        ctx.fillRect(r() * w, r() * h, 3 + r() * 5, 2 + r() * 4);
-      }
-      const grad = ctx.createLinearGradient(0, 0, 0, h);
-      grad.addColorStop(0, 'rgba(20,22,24,0.12)');
-      grad.addColorStop(1, 'rgba(18,20,22,0.48)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
-    }, 1, 1, true);
-
-    // 3. Stark brutalist stencil warning strip
+    // Stark brutalist stencil warning strip
     const stencilTex = _makeTex(512, 96, (ctx, w, h) => {
       ctx.fillStyle = '#5d6062';
       ctx.fillRect(0, 0, w, h);
-      // Hazard chevron bars left & right
       ctx.fillStyle = '#b4943e';
       ctx.fillRect(0, 0, w, 14);
       ctx.fillRect(0, h - 14, w, 14);
@@ -323,7 +736,7 @@
       stencilTex.wrapT = THREE.ClampToEdgeWrapping;
     }
 
-    // 4. Reserve depot placard
+    // Reserve depot placard
     const depotStencilTex = _makeTex(512, 96, (ctx, w, h) => {
       ctx.fillStyle = '#363a3e';
       ctx.fillRect(0, 0, w, h);
@@ -341,51 +754,7 @@
       depotStencilTex.wrapT = THREE.ClampToEdgeWrapping;
     }
 
-    // 5. Fractured / cracked weak wall panel (diegetic physics breach signifier)
-    const weakTex = _makeTex(256, 256, (ctx, w, h) => {
-      const r = _rng(4219);
-      ctx.fillStyle = '#626360';
-      ctx.fillRect(0, 0, w, h);
-      // Darker spalled blotches
-      for (let i = 0; i < 420; i++) {
-        const a = 0.08 + r() * 0.16;
-        ctx.fillStyle = r() > 0.45 ? `rgba(48,46,43,${a})` : `rgba(148,144,136,${a})`;
-        ctx.fillRect(r() * w, r() * h, 4 + r() * 10, 3 + r() * 8);
-      }
-      // Subtle rust bleed near fractures
-      ctx.fillStyle = 'rgba(104,64,40,0.34)';
-      ctx.fillRect(72, 68, 108, 118);
-      // Pale concrete spall halo around main cracks
-      const drawCrack = (pts, col, lw) => {
-        ctx.strokeStyle = col;
-        ctx.lineWidth = lw;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        ctx.beginPath();
-        ctx.moveTo(pts[0][0], pts[0][1]);
-        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
-        ctx.stroke();
-      };
-      const c1 = [[18, 22], [68, 72], [116, 108], [132, 162], [184, 210], [238, 240]];
-      const c2 = [[198, 18], [164, 86], [116, 108], [88, 168], [46, 232]];
-      const c3 = [[116, 108], [182, 126], [232, 152]];
-      const c4 = [[68, 72], [44, 134], [22, 178]];
-      for (const c of [c1, c2, c3, c4]) drawCrack(c, 'rgba(170,166,158,0.45)', 12);
-      for (const c of [c1, c2, c3, c4]) drawCrack(c, '#1c1d1f', 5.5);
-      for (const c of [c1, c2]) drawCrack(c, '#0e0f10', 2.8);
-      // Exposed rebar streaks inside center spall
-      ctx.strokeStyle = '#6c422c';
-      ctx.lineWidth = 3;
-      for (let rx = 104; rx <= 148; rx += 14) {
-        ctx.beginPath(); ctx.moveTo(rx, 92); ctx.lineTo(rx, 148); ctx.stroke();
-      }
-    }, 1, 1, true);
-    if (weakTex) {
-      weakTex.wrapS = THREE.ClampToEdgeWrapping;
-      weakTex.wrapT = THREE.ClampToEdgeWrapping;
-    }
-
-    // 6. Chain-link alpha texture for torn stealth breach fence
+    // Chain-link alpha texture for torn stealth breach fence
     const fenceTex = _makeTex(128, 128, (ctx, w, h) => {
       ctx.clearRect(0, 0, w, h);
       ctx.strokeStyle = '#6a7074';
@@ -397,39 +766,88 @@
       }
     }, 2, 2, false);
 
-    // 7. Steel sliding gate ribbing texture
-    const gateTex = _makeTex(256, 128, (ctx, w, h) => {
-      ctx.fillStyle = '#33383e';
-      ctx.fillRect(0, 0, w, h);
-      for (let x = 0; x < w; x += 16) {
-        ctx.fillStyle = 'rgba(20,23,26,0.45)';
-        ctx.fillRect(x, 0, 5, h);
-        ctx.fillStyle = 'rgba(84,90,96,0.22)';
-        ctx.fillRect(x + 6, 0, 3, h);
-      }
-      // Low muted hazard stripe band
-      ctx.fillStyle = '#a48739';
-      ctx.fillRect(0, h - 26, w, 18);
-      ctx.fillStyle = '#1f2224';
-      for (let x = -20; x < w + 20; x += 28) {
-        ctx.beginPath();
-        ctx.moveTo(x, h - 26); ctx.lineTo(x + 14, h - 26); ctx.lineTo(x + 6, h - 8); ctx.lineTo(x - 8, h - 8);
-        ctx.closePath(); ctx.fill();
-      }
-    }, 2, 1, true);
-
     const std = (opts) => new THREE.MeshStandardMaterial(opts);
+    const ns = (v) => (typeof THREE !== 'undefined' && THREE.Vector2) ? new THREE.Vector2(v, v) : undefined;
+    const hasVC = typeof THREE !== 'undefined' && typeof THREE.BufferAttribute === 'function';
+
     _mats = {
-      wall: std({ color: 0xffffff, map: wallTex || null, roughness: 0.94, metalness: 0.0, envMapIntensity: 0.36 }),
-      wallPlain: std({ color: 0x6e7173, roughness: 0.94, metalness: 0.0, envMapIntensity: 0.36 }),
-      plinth: std({ color: 0xffffff, map: plinthTex || null, roughness: 0.95, metalness: 0.0, envMapIntensity: 0.32 }),
-      stencil: std({ color: 0xffffff, map: stencilTex || null, roughness: 0.88, metalness: 0.0, envMapIntensity: 0.34 }),
-      depotStencil: std({ color: 0xffffff, map: depotStencilTex || null, roughness: 0.88, metalness: 0.0, envMapIntensity: 0.34 }),
-      weakPanel: std({ color: 0xffffff, map: weakTex || null, roughness: 0.94, metalness: 0.0, envMapIntensity: 0.36 }),
-      steel: std({ color: 0x33383e, roughness: 0.72, metalness: 0.25, envMapIntensity: 0.45 }),
-      gate: std({ color: 0xffffff, map: gateTex || null, roughness: 0.74, metalness: 0.28, envMapIntensity: 0.44 }),
-      rebar: std({ color: 0x5c3d2e, roughness: 0.88, metalness: 0.15, envMapIntensity: 0.30 }),
-      pillar: std({ color: 0x64676a, roughness: 0.92, metalness: 0.0, envMapIntensity: 0.36 }),
+      wall: std({
+        color: conc ? 0xffffff : 0x6e7173,
+        map: conc ? conc.map : null,
+        normalMap: conc ? conc.normalMap : null,
+        normalScale: ns(0.54),
+        roughnessMap: conc ? conc.roughnessMap : null,
+        roughness: conc ? 1.0 : 0.94,
+        metalness: 0.0,
+        envMapIntensity: 0.38,
+        vertexColors: hasVC,
+      }),
+      wallPlain: std({
+        color: conc ? 0xf2f0ec : 0x6e7173,
+        map: conc ? conc.map : null,
+        normalMap: conc ? conc.normalMap : null,
+        normalScale: ns(0.50),
+        roughnessMap: conc ? conc.roughnessMap : null,
+        roughness: conc ? 1.0 : 0.94,
+        metalness: 0.0,
+        envMapIntensity: 0.38,
+        vertexColors: hasVC,
+      }),
+      plinth: std({
+        color: conc ? 0x8e9296 : 0x3c3f42,
+        map: conc ? conc.map : null,
+        normalMap: conc ? conc.normalMap : null,
+        normalScale: ns(0.50),
+        roughnessMap: conc ? conc.roughnessMap : null,
+        roughness: conc ? 1.0 : 0.95,
+        metalness: 0.0,
+        envMapIntensity: 0.36,
+        vertexColors: hasVC,
+      }),
+      stencil: std({ color: 0xffffff, map: stencilTex || null, roughness: 0.90, metalness: 0.0, envMapIntensity: 0.35 }),
+      depotStencil: std({ color: 0xffffff, map: depotStencilTex || null, roughness: 0.90, metalness: 0.0, envMapIntensity: 0.35 }),
+      weakPanel: std({
+        color: weak ? 0xffffff : 0x585753,
+        map: weak ? weak.map : null,
+        normalMap: weak ? weak.normalMap : null,
+        normalScale: ns(0.60),
+        roughnessMap: weak ? weak.roughnessMap : null,
+        roughness: weak ? 1.0 : 0.94,
+        metalness: 0.0,
+        envMapIntensity: 0.40,
+      }),
+      steel: std({
+        color: steelPBR ? 0xffffff : 0x343a40,
+        map: steelPBR ? steelPBR.map : null,
+        normalMap: steelPBR ? steelPBR.normalMap : null,
+        normalScale: ns(0.65),
+        roughnessMap: steelPBR ? steelPBR.roughnessMap : null,
+        roughness: steelPBR ? 1.0 : 0.76,
+        metalness: 0.44,
+        envMapIntensity: 0.44,
+      }),
+      gate: std({
+        color: gatePBR ? 0xffffff : 0x343a40,
+        map: gatePBR ? gatePBR.map : null,
+        normalMap: gatePBR ? gatePBR.normalMap : null,
+        normalScale: ns(0.72),
+        roughnessMap: gatePBR ? gatePBR.roughnessMap : null,
+        roughness: gatePBR ? 1.0 : 0.74,
+        metalness: 0.46,
+        envMapIntensity: 0.45,
+      }),
+      rebar: std({ color: 0x5c3d2e, roughness: 0.88, metalness: 0.18, envMapIntensity: 0.36 }),
+      pillar: std({
+        color: conc ? 0xe0ded8 : 0x64676a,
+        map: conc ? conc.map : null,
+        normalMap: conc ? conc.normalMap : null,
+        normalScale: ns(0.58),
+        roughnessMap: conc ? conc.roughnessMap : null,
+        roughness: conc ? 1.0 : 0.93,
+        metalness: 0.0,
+        envMapIntensity: 0.38,
+        vertexColors: hasVC,
+      }),
       lampGlow: std({ color: 0xfff0cc, emissive: 0xffd28a, emissiveIntensity: 0.85, roughness: 0.4, metalness: 0.0 }),
       chainLink: std({
         color: 0x7a8286,
@@ -439,18 +857,58 @@
         opacity: fenceTex ? 1.0 : 0.55,
         side: THREE.DoubleSide,
         roughness: 0.78,
-        metalness: 0.25,
+        metalness: 0.38,
+        envMapIntensity: 0.40,
       }),
-      shrub: std({ color: 0x3b4a34, roughness: 0.92, metalness: 0.0, envMapIntensity: 0.28 }),
-      rubble: std({ color: 0x5f6160, roughness: 0.95, metalness: 0.0, envMapIntensity: 0.32 }),
-      yardPad: std({ color: 0x525558, roughness: 0.96, metalness: 0.0, envMapIntensity: 0.28 }),
+      shrubCard: std({
+        color: 0xffffff,
+        map: shrubCardTex || null,
+        transparent: !shrubCardTex,
+        alphaTest: shrubCardTex ? 0.42 : 0.0,
+        opacity: shrubCardTex ? 1.0 : 0.95,
+        side: THREE.DoubleSide,
+        roughness: 0.92,
+        metalness: 0.0,
+        envMapIntensity: 0.25,
+      }),
+      rubble: std({
+        color: conc ? 0xbabcb8 : 0x5f6160,
+        map: conc ? conc.map : null,
+        normalMap: conc ? conc.normalMap : null,
+        normalScale: ns(0.50),
+        roughnessMap: conc ? conc.roughnessMap : null,
+        roughness: conc ? 1.0 : 0.95,
+        metalness: 0.0,
+        envMapIntensity: 0.36,
+      }),
+      yardPad: std({
+        color: conc ? 0x9ea1a4 : 0x525558,
+        map: conc ? conc.map : null,
+        normalMap: conc ? conc.normalMap : null,
+        normalScale: ns(0.48),
+        roughnessMap: conc ? conc.roughnessMap : null,
+        roughness: conc ? 1.0 : 0.96,
+        metalness: 0.0,
+        envMapIntensity: 0.36,
+      }),
     };
-    if (!wallTex) _mats.wall.color.setHex(0x6e7173);
-    if (!plinthTex) _mats.plinth.color.setHex(0x3c3f42);
     if (!stencilTex) _mats.stencil.color.setHex(0x9a884c);
     if (!depotStencilTex) _mats.depotStencil.color.setHex(0x565a5e);
-    if (!weakTex) _mats.weakPanel.color.setHex(0x585753);
-    if (!gateTex) _mats.gate.color.setHex(0x33383e);
+    if (typeof MAT_PIPELINE_SYNC_MATS !== 'undefined' && MAT_PIPELINE_SYNC_MATS) {
+      const keys = Object.keys(_mats);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k === 'lampGlow') continue;
+        const m = _mats[k];
+        if (!m || !m.isMeshStandardMaterial) continue;
+        if (!m.userData) m.userData = {};
+        if (m.userData.pbrEnvScale == null) {
+          m.userData.pbrEnvScale = (m.envMapIntensity != null ? m.envMapIntensity : 0.38) / 0.73;
+        }
+        MAT_PIPELINE_SYNC_MATS.add(m);
+      }
+      if (typeof MAT_PIPELINE_SYNC_VER !== 'undefined') MAT_PIPELINE_SYNC_VER++;
+    }
     return _mats;
   }
 
@@ -555,7 +1013,11 @@
     const cx = (x0 + x1) * 0.5;
     const cy = (y0 + y1) * 0.5;
 
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, depth), mats.wall);
+    const isGround = y0 <= _baseY + 0.5;
+    const mesh = new THREE.Mesh(_prepConcreteBox(w, h, depth, {
+      bottomShade: isGround ? 0.70 : 0.76,
+      topShade: 1.0,
+    }), mats.wall);
     mesh.position.set(cx, cy, z);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
@@ -566,7 +1028,10 @@
     if (withDetails && y0 <= _baseY + 0.5) {
       // Heavy dark damp plinth
       const plinthH = 1.35;
-      const plinth = new THREE.Mesh(new THREE.BoxGeometry(w, plinthH, depth + 0.7), mats.plinth);
+      const plinth = new THREE.Mesh(_prepConcreteBox(w, plinthH, depth + 0.7, {
+        bottomShade: 0.66,
+        topShade: 0.94,
+      }), mats.plinth);
       plinth.position.set(cx, y0 + plinthH * 0.5, z);
       plinth.receiveShadow = true;
       group.add(plinth);
@@ -574,7 +1039,10 @@
 
     if (withDetails && y1 >= _baseY + 8.5) {
       // Coping cap
-      const cap = new THREE.Mesh(new THREE.BoxGeometry(w + 0.1, 0.4, depth + 0.45), mats.plinth);
+      const cap = new THREE.Mesh(_prepConcreteBox(w + 0.1, 0.4, depth + 0.45, {
+        bottomShade: 0.72,
+        topShade: 1.0,
+      }), mats.plinth);
       cap.position.set(cx, y1 + 0.15, z);
       cap.castShadow = true;
       cap.receiveShadow = true;
@@ -624,7 +1092,7 @@
       buttressXs.push(x);
     }
     if (buttressXs.length > 0 && typeof THREE.InstancedMesh === 'function') {
-      const bGeo = new THREE.BoxGeometry(1.4, 8.8, 3.6);
+      const bGeo = _prepConcreteBox(1.4, 8.8, 3.6, { bottomShade: 0.66, topShade: 0.98 });
       const bIM = new THREE.InstancedMesh(bGeo, mats.plinth, buttressXs.length);
       bIM.castShadow = true;
       bIM.receiveShadow = true;
@@ -659,7 +1127,7 @@
 
     // Main gate reinforced portal piers & stark stencil warning strip
     for (const sx of [-1, 1]) {
-      const pier = new THREE.Mesh(new THREE.BoxGeometry(1.5, 9.2, 3.4), mats.plinth);
+      const pier = new THREE.Mesh(_prepConcreteBox(1.5, 9.2, 3.4, { bottomShade: 0.68, topShade: 0.98 }), mats.plinth);
       pier.position.set(sx * 7.9, gy + 4.6, z);
       pier.castShadow = true;
       pier.receiveShadow = true;
@@ -714,21 +1182,21 @@
     roofGroup.name = 'OUTPOST_A_GATEHOUSE_DECK';
     roofGroup.position.set(cfg.deckX, deckSlabCy, cfg.deckZ);
 
-    const slab = new THREE.Mesh(new THREE.BoxGeometry(cfg.deckW, cfg.deckSlabH, cfg.deckD), mats.wallPlain);
+    const slab = new THREE.Mesh(_prepConcreteBox(cfg.deckW, cfg.deckSlabH, cfg.deckD, { bottomShade: 0.72, topShade: 1.0 }), mats.wallPlain);
     slab.castShadow = true;
     slab.receiveShadow = true;
     roofGroup.add(slab);
 
     // Brutalist waist-high parapet walls (south, east, west; low lip north)
     const parY = cfg.deckSlabH * 0.5 + 0.52;
-    const parS = new THREE.Mesh(new THREE.BoxGeometry(cfg.deckW, 1.04, 0.36), mats.plinth);
+    const parS = new THREE.Mesh(_prepConcreteBox(cfg.deckW, 1.04, 0.36, { bottomShade: 0.76, topShade: 0.98 }), mats.plinth);
     parS.position.set(0, parY, cfg.deckD * 0.5 - 0.18);
     parS.castShadow = true;
     roofGroup.add(parS);
-    const parW = new THREE.Mesh(new THREE.BoxGeometry(0.36, 1.04, cfg.deckD), mats.plinth);
+    const parW = new THREE.Mesh(_prepConcreteBox(0.36, 1.04, cfg.deckD, { bottomShade: 0.76, topShade: 0.98 }), mats.plinth);
     parW.position.set(-cfg.deckW * 0.5 + 0.18, parY, 0);
     roofGroup.add(parW);
-    const parE = new THREE.Mesh(new THREE.BoxGeometry(0.36, 1.04, cfg.deckD), mats.plinth);
+    const parE = new THREE.Mesh(_prepConcreteBox(0.36, 1.04, cfg.deckD, { bottomShade: 0.76, topShade: 0.98 }), mats.plinth);
     parE.position.set(cfg.deckW * 0.5 - 0.18, parY, 0);
     roofGroup.add(parE);
 
@@ -762,7 +1230,7 @@
     for (let i = 0; i < pillarSpecs.length; i++) {
       const ps = pillarSpecs[i];
       const py = gy + cfg.pillarH * 0.5;
-      const pm = new THREE.Mesh(new THREE.BoxGeometry(cfg.pillarW, cfg.pillarH, cfg.pillarW), mats.pillar);
+      const pm = new THREE.Mesh(_prepConcreteBox(cfg.pillarW, cfg.pillarH, cfg.pillarW, { bottomShade: 0.68, topShade: 0.98 }), mats.pillar);
       pm.position.set(ps.x, py, ps.z);
       pm.castShadow = true;
       pm.receiveShadow = true;
@@ -820,7 +1288,7 @@
     tornFence.rotation.y = 0.72;
     tornFence.rotation.x = -0.12;
     group.add(tornFence);
-    // Low crumbled rubble stones (non-blocking) & screening shrubs
+    // Low crumbled rubble stones & angular weathered chunks at breach base (non-blocking)
     const rubbleSpots = [
       [85.2, 315.4, 0.45], [88.6, 314.8, 0.50], [86.8, 316.2, 0.32],
       [84.9, 313.8, 0.38], [89.0, 316.0, 0.36],
@@ -832,15 +1300,62 @@
       rock.receiveShadow = true;
       group.add(rock);
     }
-    const shrubSpots = [
-      [82.5, 317.8, 1.25], [91.5, 317.6, 1.35], [83.0, 312.6, 1.15],
+    const baseChunks = [
+      [84.4, 316.2, 0.56, 0.28, 0.44, 0.35],
+      [89.6, 316.0, 0.52, 0.24, 0.48, -0.42],
+      [84.5, 313.7, 0.46, 0.22, 0.38, 0.85],
+      [89.4, 313.9, 0.50, 0.26, 0.42, -0.18],
     ];
-    for (const [sx, sz, sr] of shrubSpots) {
-      const bush = new THREE.Mesh(new THREE.DodecahedronGeometry(sr, 0), mats.shrub);
-      bush.scale.set(1.3, 0.68, 1.1);
-      bush.position.set(sx, gy + sr * 0.42, sz);
-      bush.castShadow = true;
-      group.add(bush);
+    for (const [cx, cz, cw, ch, cd, ry] of baseChunks) {
+      const chunk = new THREE.Mesh(new THREE.BoxGeometry(cw, ch, cd), mats.rubble);
+      chunk.position.set(cx, gy + ch * 0.48, cz);
+      chunk.rotation.set(0.08, ry, -0.06);
+      chunk.castShadow = true;
+      chunk.receiveShadow = true;
+      group.add(chunk);
+    }
+    // Natural multi-tuft dark pine/olive/sage foliage cards matching band_foliage.js (1 draw call)
+    const shrubPockets = [
+      { x: 82.4, z: 317.6, r: 1.55, tufts: 6 },
+      { x: 91.4, z: 317.4, r: 1.65, tufts: 6 },
+      { x: 83.0, z: 312.6, r: 1.40, tufts: 4 },
+    ];
+    const pnwPalette = [0x25412a, 0x4e5b32, 0x586f5b]; // deepPine, mutedOlive, dustySage
+    const cardTotal = shrubPockets.reduce((acc, s) => acc + s.tufts * 3, 0);
+    if (typeof THREE.InstancedMesh === 'function') {
+      const cardGeo = new THREE.PlaneGeometry(0.95, 0.88);
+      cardGeo.translate(0, 0.42, 0);
+      const cardIM = new THREE.InstancedMesh(cardGeo, mats.shrubCard, cardTotal);
+      cardIM.name = 'OUTPOST_A_BREACH_SHRUB_CARDS';
+      cardIM.castShadow = false;
+      cardIM.receiveShadow = true;
+      const sr = _rng(8821);
+      const dummy = new THREE.Object3D();
+      const col = new THREE.Color();
+      let idx = 0;
+      for (const pk of shrubPockets) {
+        for (let t = 0; t < pk.tufts; t++) {
+          const ang = sr() * Math.PI * 2;
+          const dist = sr() * pk.r * 0.72;
+          const tx = pk.x + Math.cos(ang) * dist;
+          const tz = pk.z + Math.sin(ang) * dist;
+          const sc = 0.78 + sr() * 0.72;
+          const tintHex = pnwPalette[sr() < 0.45 ? 0 : (sr() < 0.78 ? 1 : 2)];
+          for (let c = 0; c < 3; c++) {
+            dummy.position.set(tx, gy - 0.03, tz);
+            dummy.rotation.set((sr() - 0.5) * 0.22, (c * Math.PI) / 3 + sr() * 0.35, (sr() - 0.5) * 0.16);
+            dummy.scale.set(sc * (0.9 + sr() * 0.25), sc * (0.85 + sr() * 0.30), 1);
+            dummy.updateMatrix();
+            cardIM.setMatrixAt(idx, dummy.matrix);
+            col.setHex(tintHex).multiplyScalar(0.76 + c * 0.11 + sr() * 0.08);
+            cardIM.setColorAt(idx, col);
+            idx++;
+          }
+        }
+      }
+      cardIM.instanceMatrix.needsUpdate = true;
+      if (cardIM.instanceColor) cardIM.instanceColor.needsUpdate = true;
+      group.add(cardIM);
     }
 
     // ---- Route 2: West Physics Breach Weak Panel (x = -28..-20, h = 5.2) ----
@@ -874,7 +1389,7 @@
 
     // Jersey barrier cover in front of main gate
     for (const jx of [-10.5, 10.5]) {
-      const jMesh = new THREE.Mesh(new THREE.BoxGeometry(3.6, 1.1, 0.85), mats.plinth);
+      const jMesh = new THREE.Mesh(_prepConcreteBox(3.6, 1.1, 0.85, { bottomShade: 0.72, topShade: 0.98 }), mats.plinth);
       jMesh.position.set(jx, gy + 0.55, z + 8.5);
       jMesh.castShadow = true;
       jMesh.receiveShadow = true;
@@ -918,14 +1433,14 @@
     // Perimeter fortified concrete walls (wide SW/W egress left open for reserve dispatch)
     const wh = cfg.wallH, wt = cfg.wallT, wy = gy + wh * 0.5;
     // North wall
-    const nMesh = new THREE.Mesh(new THREE.BoxGeometry(padW, wh, wt), mats.wall);
+    const nMesh = new THREE.Mesh(_prepConcreteBox(padW, wh, wt, { bottomShade: 0.68, topShade: 0.98 }), mats.wall);
     nMesh.position.set(cfg.cx, wy, cfg.zMin);
     nMesh.castShadow = true; nMesh.receiveShadow = true;
     group.add(nMesh);
     _addStaticBox(cfg.cx, wy, cfg.zMin, padW, wh, wt);
 
     // East wall
-    const eMesh = new THREE.Mesh(new THREE.BoxGeometry(wt, wh, padD), mats.wall);
+    const eMesh = new THREE.Mesh(_prepConcreteBox(wt, wh, padD, { bottomShade: 0.68, topShade: 0.98 }), mats.wall);
     eMesh.position.set(cfg.xMax, wy, cfg.cz);
     eMesh.castShadow = true; eMesh.receiveShadow = true;
     group.add(eMesh);
@@ -933,7 +1448,7 @@
 
     // South-east partial wall (x = 58..70)
     const seW = 12.0;
-    const seMesh = new THREE.Mesh(new THREE.BoxGeometry(seW, wh, wt), mats.wall);
+    const seMesh = new THREE.Mesh(_prepConcreteBox(seW, wh, wt, { bottomShade: 0.68, topShade: 0.98 }), mats.wall);
     seMesh.position.set(cfg.xMax - seW * 0.5, wy, cfg.zMax);
     seMesh.castShadow = true; seMesh.receiveShadow = true;
     group.add(seMesh);
@@ -941,7 +1456,7 @@
 
     // Partial west flank (z = 212.5..217.5)
     const pwD = 5.0;
-    const pwMesh = new THREE.Mesh(new THREE.BoxGeometry(wt, wh, pwD), mats.wall);
+    const pwMesh = new THREE.Mesh(_prepConcreteBox(wt, wh, pwD, { bottomShade: 0.68, topShade: 0.98 }), mats.wall);
     pwMesh.position.set(cfg.xMin, wy, cfg.zMin + pwD * 0.5);
     pwMesh.castShadow = true; pwMesh.receiveShadow = true;
     group.add(pwMesh);
@@ -949,7 +1464,7 @@
 
     // Dispatch bunker / comms hut at (64.5, 216.2)
     const hx = 64.5, hz = 216.2, hw = 7.4, hh = 3.8, hd = 5.0;
-    const hut = new THREE.Mesh(new THREE.BoxGeometry(hw, hh, hd), mats.wall);
+    const hut = new THREE.Mesh(_prepConcreteBox(hw, hh, hd, { bottomShade: 0.68, topShade: 0.98 }), mats.wall);
     hut.position.set(hx, gy + hh * 0.5, hz);
     hut.castShadow = true; hut.receiveShadow = true;
     group.add(hut);
@@ -970,7 +1485,7 @@
 
     // 2 low jersey barriers for tactical yard cover
     for (const [bx, bz] of [[52.5, 223.0], [56.5, 217.0]]) {
-      const jb = new THREE.Mesh(new THREE.BoxGeometry(3.2, 1.05, 0.8), mats.plinth);
+      const jb = new THREE.Mesh(_prepConcreteBox(3.2, 1.05, 0.8, { bottomShade: 0.72, topShade: 0.98 }), mats.plinth);
       jb.position.set(bx, gy + 0.525, bz);
       jb.castShadow = true; jb.receiveShadow = true;
       group.add(jb);

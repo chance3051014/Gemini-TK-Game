@@ -966,8 +966,8 @@ function _buildRebelSkinnedArm(side, mats) {
   const N_RING = 28;
   // Longitudinal stations from elbow (z=0) to distal knuckle bridge (z=-fLen-palmL)
   const stations = [
-    // Forearm sleeve
-    { z:  0.000,         rx: 0.0365, ry: 0.0330, yOff:  0.000, v: 0.00, zone: 'sleeve' },
+    // Forearm sleeve (proximal edge extended back toward shoulder past nearSafeZ)
+    { z:  0.085,         rx: 0.0395, ry: 0.0355, yOff:  0.000, v: 0.00, zone: 'sleeve' },
     { z: -fLen * 0.28,   rx: 0.0345, ry: 0.0310, yOff:  0.000, v: 0.13, zone: 'sleeve' },
     { z: -fLen * 0.56,   rx: 0.0318, ry: 0.0282, yOff: -0.001, v: 0.27, zone: 'sleeve' },
     { z: -fLen * 0.64,   rx: 0.0348, ry: 0.0312, yOff: -0.001, v: 0.31, zone: 'cuff'   }, // rolled sleeve cuff ridge
@@ -1158,11 +1158,12 @@ function _buildRebelSkinnedArm(side, mats) {
     loftRings.push(ring);
   }
 
-  // Close proximal forearm end cap (watertight)
-  const capCenter = addVert(0, 0, 0.002, 0.5, 0.0, C_SLEEVE, B_FOREARM.idx, 1, 0, 0, 0, 0, 0, 0);
+  // Close proximal forearm end cap (watertight CCW manifold; positioned at
+  // z=0.087 well behind nearSafeZ so it never pokes into view when raised).
+  const capCenter = addVert(0, 0, 0.087, 0.5, 0.0, C_SLEEVE, B_FOREARM.idx, 1, 0, 0, 0, 0, 0, 0);
   for (let j = 0; j < N_RING; j++) {
     const jn = (j + 1) % N_RING;
-    // Outward normal at proximal end points +Z
+    // Outward normal at proximal end points +Z (consistent CCW manifold winding)
     addTri(capCenter, loftRings[0][j], loftRings[0][jn]);
   }
 

@@ -5,6 +5,24 @@
 // ============================================================
 
 const PMAX = 1600;
+let _particleTex = null;
+function _getParticleTex() {
+  if (_particleTex) return _particleTex;
+  const c = document.createElement('canvas');
+  c.width = 64;
+  c.height = 64;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  g.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+  g.addColorStop(0.32, 'rgba(255, 255, 255, 0.72)');
+  g.addColorStop(0.68, 'rgba(255, 255, 255, 0.20)');
+  g.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 64, 64);
+  _particleTex = new THREE.CanvasTexture(c);
+  _particleTex.needsUpdate = true;
+  return _particleTex;
+}
 function makePool(additive, size, opacity) {
   const geo = new THREE.BufferGeometry();
   const pos = new Float32Array(PMAX * 3);
@@ -12,7 +30,7 @@ function makePool(additive, size, opacity) {
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
   const mat = new THREE.PointsMaterial({
-    size, vertexColors: true, transparent: true, opacity,
+    size, map: _getParticleTex(), vertexColors: true, transparent: true, opacity,
     depthWrite: false, blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
     sizeAttenuation: true,
   });
@@ -57,8 +75,8 @@ function _initSoundRings() {
 }
 
 function initFX() {
-  poolAdd = makePool(true, 0.32, 0.95);
-  poolSoft = makePool(false, 0.55, 0.55);
+  poolAdd = makePool(true, 0.32, 0.80);
+  poolSoft = makePool(false, 0.55, 0.48);
   for (let i = 0; i < PMAX; i++) { poolAdd.pos[i * 3 + 1] = -9999; poolSoft.pos[i * 3 + 1] = -9999; }
   poolAdd.pts.geometry.attributes.position.needsUpdate = true;
   poolSoft.pts.geometry.attributes.position.needsUpdate = true;

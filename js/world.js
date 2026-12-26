@@ -33,8 +33,8 @@ const GFX_PRESETS = {
     shadowRange: 48, shadowSkip: 2, postfx: true, ssao: true, propCull: 90, enemyStream: 140,
   },
   high: {
-    label: 'HIGH', dprCap: 1.5, shadows: true, shadowSize: 2048,
-    shadowRange: 75, shadowSkip: 1, postfx: true, ssao: true, propCull: 155, enemyStream: 185,
+    label: 'HIGH', dprCap: 1.1, shadows: true, shadowSize: 2048,
+    shadowRange: 56, shadowSkip: 1, postfx: true, ssao: true, propCull: 155, enemyStream: 185,
   },
 };
 let _gfxTier = 'medium';
@@ -1118,15 +1118,16 @@ function stepPhysicsStability(dt) {
 }
 
 function initWorld() {
-  renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+  const p0 = gfxPreset();
+  const _qs = location.search;
+  const _wantPostFX = _qs.includes('postfx=1') || _qs.includes('ssao=1') || _qs.includes('ssao=only') || !!p0.postfx;
+  renderer = new THREE.WebGLRenderer({ antialias: !_wantPostFX, powerPreference: 'high-performance' });
   try {
     const gl = renderer.getContext();
     const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
     const rstr = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '') : '';
     isSoftwareGl = /SwiftShader|llvmpipe|Software|Basic Render/i.test(rstr);
   } catch (_) {}
-  const p0 = gfxPreset();
-  const _qs = location.search;
   const dprParam = /[?&]dpr=([0-9.]+)/.exec(_qs);
   const dprCap = dprParam ? parseFloat(dprParam[1]) : (isSoftwareGl ? 1 : p0.dprCap);
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
@@ -1140,14 +1141,14 @@ function initWorld() {
   renderer.shadowMap.needsUpdate = true;
   renderer.outputEncoding = THREE.sRGBEncoding;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 0.94;
+  renderer.toneMappingExposure = 1.04;
   document.getElementById('app').appendChild(renderer.domElement);
 
   scene = new THREE.Scene();
   scene.background = new THREE.Color(0x9db8d4);
-  scene.fog = new THREE.Fog(0x9db8d4, 220, 1500);
+  scene.fog = new THREE.FogExp2(0x9db8d4, 0.00105);
 
-  camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 4200);
+  camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.35, 4200);
   camera.rotation.order = 'YXZ';
 
   // ---------- lights ----------
@@ -1159,9 +1160,9 @@ function initWorld() {
   const sr = p0.shadowRange;
   sunLight.shadow.camera.left = -sr; sunLight.shadow.camera.right = sr;
   sunLight.shadow.camera.top = sr;   sunLight.shadow.camera.bottom = -sr;
-  sunLight.shadow.camera.near = 10;  sunLight.shadow.camera.far = 420;
-  sunLight.shadow.bias = -0.0006;
-  sunLight.shadow.normalBias = 0.03;
+  sunLight.shadow.camera.near = 25;  sunLight.shadow.camera.far = 290;
+  sunLight.shadow.bias = -0.00025;
+  sunLight.shadow.normalBias = 0.045;
   sunTarget = new THREE.Object3D();
   scene.add(sunTarget);
   sunLight.target = sunTarget;

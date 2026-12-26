@@ -26,6 +26,11 @@ let _lastEnvI = -1, _lastEnvMatVer = -1, _lastSyncVer = -1;
 // ---------- sky bodies + weather ----------
 let sunDisc = null, moonDisc = null, skyDome = null, skyMat = null;
 const _skySunDir = new THREE.Vector3(0.4, 0.6, 0.5);
+const _shCamFwd = new THREE.Vector3();
+const _shSunDir = new THREE.Vector3();
+const _shRight = new THREE.Vector3();
+const _shUp = new THREE.Vector3();
+const _shWorldUp = new THREE.Vector3(0, 1, 0);
 const _lcE = new THREE.Color(), _lcF = new THREE.Color();
 const clouds = [];        // {sprite, ox, oz, y, speed, scale}
 let rainGeo = null, rainMat = null, rainDrops = null, rainLines = null;
@@ -110,6 +115,12 @@ function bakeEnvironment() {
   bounce.position.set(0, -8, -30);
   bounce.rotation.x = -0.5;
   envScene.add(bounce);
+  // subtle warm sun-horizon bounce card opposite ground bounce for key-side IBL warmth
+  const sunBounce = new THREE.Mesh(new THREE.PlaneGeometry(55, 22),
+    new THREE.MeshBasicMaterial({ color: 0xffdfb8, side: THREE.DoubleSide }));
+  sunBounce.position.set(0, 14, 36);
+  sunBounce.lookAt(0, 0, 0);
+  envScene.add(sunBounce);
   const pmrem = new THREE.PMREMGenerator(renderer);
   scene.environment = pmrem.fromScene(envScene, 0.04).texture;
   pmrem.dispose();
@@ -693,14 +704,43 @@ function updateLighting(dt, time, px, py, pz) {
   const over = weather.over, rainF = weather.rainF;
   const dim = 1 - over * 0.45 - rainF * 0.35;    // cloud cover steals light
 
-  // key light — sun by day, moon by night (same shadow frustum follows player)
+  // key light — sun by day, moon by night (texel-snapped, forward-biased shadow frustum)
   const isDay = el > 0;
   const alt = isDay ? el : -el * 0.75;
   const az = isDay ? a : a + Math.PI;
-  sunLight.position.set(px + Math.cos(az) * 230, py + 40 + alt * 280, pz + Math.sin(az) * 170);
-  sunTarget.position.set(px, py, pz);
+  _shSunDir.set(Math.cos(az) * 230, 40 + alt * 280, Math.sin(az) * 170).normalize();
+  const sr = (sunLight.shadow && sunLight.shadow.camera) ? sunLight.shadow.camera.right : 56;
+  const mapW = (sunLight.shadow && sunLight.shadow.mapSize && sunLight.shadow.mapSize.x) ? sunLight.shadow.mapSize.x : 1024;
+  let tx = px, ty = py, tz = pz;
+  if (typeof camera !== 'undefined' && camera && typeof camera.getWorldDirection === 'function') {
+    camera.getWorldDirection(_shCamFwd);
+    _shCamFwd.y = 0;
+    if (_shCamFwd.lengthSq() > 1e-4) {
+      _shCamFwd.normalize();
+      tx += _shCamFwd.x * (0.42 * sr);
+      tz += _shCamFwd.z * (0.42 * sr);
+    }
+  }
+  _shRight.crossVectors(_shWorldUp, _shSunDir);
+  if (_shRight.lengthSq() < 1e-6) _shRight.set(1, 0, 0);
+  else _shRight.normalize();
+  _shUp.crossVectors(_shSunDir, _shRight).normalize();
+  const texel = (2 * sr) / Math.max(1, mapW);
+  const sR = Math.round((tx * _shRight.x + ty * _shRight.y + tz * _shRight.z) / texel) * texel;
+  const sU = Math.round((tx * _shUp.x + ty * _shUp.y + tz * _shUp.z) / texel) * texel;
+  const sD = tx * _shSunDir.x + ty * _shSunDir.y + tz * _shSunDir.z;
+  sunTarget.position.set(
+    _shRight.x * sR + _shUp.x * sU + _shSunDir.x * sD,
+    _shRight.y * sR + _shUp.y * sU + _shSunDir.y * sD,
+    _shRight.z * sR + _shUp.z * sU + _shSunDir.z * sD
+  );
+  sunLight.position.set(
+    sunTarget.position.x + _shSunDir.x * 140,
+    sunTarget.position.y + _shSunDir.y * 140,
+    sunTarget.position.z + _shSunDir.z * 140
+  );
   if (isDay) {
-    sunLight.intensity = 1.65 * Math.min(1, el * 3) * dim;
+    sunLight.intensity = 2.25 * Math.min(1, el * 3) * dim;
     sunLight.color.setHex(0xfff1dc).lerp(_lcA.setHex(0xffa95c), duskF); // warm near horizon
   } else {
     sunLight.intensity = 0.28 * (1 - over * 0.6);
@@ -708,9 +748,9 @@ function updateLighting(dt, time, px, py, pz) {
   }
 
   // sky ambient — balanced fill so shadows retain depth without crushing
-  hemiLight.intensity = (0.14 + 0.34 * dayF) * (1 + over * 0.28);
-  hemiLight.color.setHex(0x16233c).lerp(_lcB.setHex(0x9ec0e0), dayF).lerp(_lcC.setHex(0xe59c5c), duskF * 0.6);
-  hemiLight.groundColor.setHex(0x0c0f14).lerp(_lcA.setHex(0x3f4c34), dayF);
+  hemiLight.intensity = (0.10 + 0.24 * dayF) * (1 + over * 0.28);
+  hemiLight.color.setHex(0x16233c).lerp(_lcB.setHex(0x7ca8dc), dayF).lerp(_lcC.setHex(0xe59c5c), duskF * 0.6);
+  hemiLight.groundColor.setHex(0x0c0f14).lerp(_lcA.setHex(0x463a2a), dayF);
 
   // Live ground-bounce color for seamless terrain-to-prop-base harmony
   if (typeof MAT_PIPELINE_SHARED_UNIFORMS !== 'undefined' && MAT_PIPELINE_SHARED_UNIFORMS.uGroundBounceColor) {
@@ -756,8 +796,12 @@ function updateLighting(dt, time, px, py, pz) {
   horizon.lerp(_lcD.setHex(0x636c77), Math.min(1, over * 0.72 + rainF * 0.42));
   scene.background.copy(horizon);
   scene.fog.color.copy(horizon);
-  scene.fog.near = 55 - rainF * 25;
-  scene.fog.far = 1180 - over * 320 - rainF * 620;
+  if ('density' in scene.fog) {
+    scene.fog.density = 0.00105 + over * 0.00115 + rainF * 0.0020;
+  } else {
+    scene.fog.near = 55 - rainF * 25;
+    scene.fog.far = 1180 - over * 320 - rainF * 620;
+  }
   stars.material.opacity = nightF * 0.9 * (1 - over);
 
   // ---- sky bodies — sun rides the day arc, moon the night arc; both
@@ -891,7 +935,7 @@ function updateLighting(dt, time, px, py, pz) {
   MAT_EMBER().emissiveIntensity = 1.3 + 0.5 * Math.sin(time * 9) + 0.3 * Math.sin(time * 27.7);
 
   // mood exposure — calibrated so bright surfaces never clip chalk-white
-  renderer.toneMappingExposure = 0.94 - over * 0.06 - rainF * 0.10;
+  renderer.toneMappingExposure = 0.72 - over * 0.06 - rainF * 0.08;
 
   if (clockEl) {
     const hh = Math.floor(dayTime * 24), mm = Math.floor((dayTime * 24 - hh) * 60);

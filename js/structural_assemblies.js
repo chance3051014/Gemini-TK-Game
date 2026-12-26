@@ -211,6 +211,11 @@
       flatShading: true,
       side: THREE.FrontSide,
     });
+    if (typeof MAT_PIPELINE_SYNC_MATS !== 'undefined' && MAT_PIPELINE_SYNC_MATS) {
+      _debrisMat.userData.pbrEnvScale = 0.18 / 0.73;
+      MAT_PIPELINE_SYNC_MATS.add(_debrisMat);
+      if (typeof MAT_PIPELINE_SYNC_VER !== 'undefined') MAT_PIPELINE_SYNC_VER++;
+    }
     return _debrisMat;
   }
 
@@ -839,6 +844,14 @@
       const imMat = mat.clone();
       imMat.vertexColors = false;
       imMat.side = THREE.FrontSide;
+      if (typeof MAT_PIPELINE_SYNC_MATS !== 'undefined' && MAT_PIPELINE_SYNC_MATS && imMat.isMeshStandardMaterial) {
+        if (!imMat.userData) imMat.userData = {};
+        imMat.userData.pbrEnvScale = (poolRole === 'glazing')
+          ? 1.55
+          : ((imMat.envMapIntensity != null ? imMat.envMapIntensity : 0.35) / 0.73);
+        MAT_PIPELINE_SYNC_MATS.add(imMat);
+        if (typeof MAT_PIPELINE_SYNC_VER !== 'undefined') MAT_PIPELINE_SYNC_VER++;
+      }
       const im = new THREE.InstancedMesh(geo, imMat, n);
       im.name = name;
       im.castShadow = !!castShad;
@@ -3080,6 +3093,9 @@
           const m = mats[mi];
           if (m && !disposedMats.has(m)) {
             disposedMats.add(m);
+            if (typeof MAT_PIPELINE_SYNC_MATS !== 'undefined' && MAT_PIPELINE_SYNC_MATS) {
+              MAT_PIPELINE_SYNC_MATS.delete(m);
+            }
             if (typeof m.dispose === 'function') {
               try { m.dispose(); } catch (_) {}
             }
@@ -3097,6 +3113,9 @@
       _debrisGeo = null;
     }
     if (_debrisMat) {
+      if (typeof MAT_PIPELINE_SYNC_MATS !== 'undefined' && MAT_PIPELINE_SYNC_MATS) {
+        MAT_PIPELINE_SYNC_MATS.delete(_debrisMat);
+      }
       try { _debrisMat.dispose(); } catch (_) {}
       _debrisMat = null;
     }
