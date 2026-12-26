@@ -19,16 +19,15 @@
 (function initStructuralAssemblies(global) {
   'use strict';
 
-  const GRAVITY = 9.82;
   const MAX_DYNAMIC_BODIES = 110;   // caps active loose collapsed building panels/columns/slabs
   const MAX_FRACTURED_DEBRIS = 48;  // caps active fractured concrete rubble chunks
   const RUBBLE_FADE_DUR = 1.0;      // smooth shrink/fade duration (s) before despawn
   const RUBBLE_MAX_AGE = 36.0;      // settled loose rubble auto-cleanup age when excess builds up
 
   // Physics settling & damping constants for jitter-free collapsed piles
-  const COMP_SLEEP_SPEED = 0.44;
-  const DEBRIS_SLEEP_SPEED = 0.40;
-  const SETTLE_SLEEP_TIME = 0.45;
+  const COMP_SLEEP_SPEED = 0.16;
+  const DEBRIS_SLEEP_SPEED = 0.18;
+  const SETTLE_SLEEP_TIME = 0.55;
   const TK_THROW_WINDOW_SEC = 3.2;
 
   const _assemblies = [];           // per-building modular structural assembly
@@ -40,15 +39,20 @@
   const _jointRebarStubs = [];      // kept empty (legacy decorative rebar stubs removed)
   const _rebarPickables = [];       // kept empty (legacy decorative rebar pickables removed)
   const _debrisPickables = [];      // TK-grabbable fractured concrete debris records (kind: 'struct_debris')
-  const _fadingDebris = [];         // excess old fractured debris chunks smoothly fading & disposing
+  const _fadingDebris = [];         // excess old fractured debris chunks smoothly shrinking/sinking out
+  const _compoundChunks = [];       // active compound upper-story collapse Cannon.js bodies
+  const _pendingCompoundCollapses = []; // groaned/telegraphed upper-story compound collapse schedules
+  const _pendingCompoundSplits = []; // queued compound-body impact splits executed safely post-step
+  const _shardExtMatCache = new Map(); // cached per-style/color exterior cladding materials (zero churn)
 
   let _pools = null;                // 5 GPU-InstancedMesh pools for all modular city buildings
   let _dynRoot = null;              // root group for dynamic fractured concrete debris
   let _debrisMat = null;
-  let _debrisGeo = null;
+  let _fractureKits = null;         // pre-baked normalized kits: { wall_panel, slab, column }
   let _compSeq = 1;
   let _jointSeq = 1;
   let _debrisSeq = 1;
+  let _compoundSeq = 1;
   let _simTime = 0;                 // pause-safe accumulated simulation clock (s)
 
   // Reusable scratch math objects (zero per-frame GC)
@@ -219,22 +223,308 @@
     return _debrisMat;
   }
 
-  // Jagged outward-wound concrete debris chunk geometry (strict FrontSide, faceted rubble silhouette)
-  function _getFracturedDebrisGeometry() {
-    if (_debrisGeo) return _debrisGeo;
-    const g = new THREE.DodecahedronGeometry(0.52, 0);
-    const pos = g.attributes.position;
-    for (let i = 0; i < pos.count; i++) {
-      const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
-      const jitter = 0.78 + _hash(i * 31 + Math.round(vx * 17) + Math.round(vz * 23)) * 0.44;
-      pos.setXYZ(i, vx * jitter, vy * (0.72 + jitter * 0.22), vz * jitter);
+  // =========================================================================
+  // 1B. PRE-BAKED ROLE-MATCHED VORONOI FRACTURE KITS (ZERO RUNTIME TRIANGULATION)
+  // =========================================================================
+  function _clipHalfPlane2D(poly, mx, my, nx, ny) {
+    const out = [];
+    const n = poly.length;
+    for (let i = 0; i < n; i++) {
+      const a = poly[i];
+      const b = poly[(i + 1) % n];
+      const da = (a[0] - mx) * nx + (a[1] - my) * ny;
+      const db = (b[0] - mx) * nx + (b[1] - my) * ny;
+      const aIn = da >= -1e-6;
+      const bIn = db >= -1e-6;
+      if (aIn && bIn) {
+        out.push(b);
+      } else if (aIn && !bIn) {
+        const denom = da - db;
+        const t = Math.abs(denom) > 1e-8 ? da / denom : 0.5;
+        out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+      } else if (!aIn && bIn) {
+        const denom = da - db;
+        const t = Math.abs(denom) > 1e-8 ? da / denom : 0.5;
+        out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+        out.push(b);
+      }
     }
-    pos.needsUpdate = true;
-    g.computeVertexNormals();
-    g.computeBoundingBox();
-    g.computeBoundingSphere();
-    _debrisGeo = g;
-    return _debrisGeo;
+    const clean = [];
+    for (let i = 0; i < out.length; i++) {
+      const p = out[i];
+      const prev = clean.length ? clean[clean.length - 1] : out[out.length - 1];
+      if (Math.hypot(p[0] - prev[0], p[1] - prev[1]) > 1e-5) clean.push(p);
+    }
+    return clean;
+  }
+
+  function _polyInfo2D(poly) {
+    let area2 = 0, cx = 0, cy = 0;
+    const n = poly.length;
+    for (let i = 0; i < n; i++) {
+      const a = poly[i], b = poly[(i + 1) % n];
+      const cross = a[0] * b[1] - b[0] * a[1];
+      area2 += cross;
+      cx += (a[0] + b[0]) * cross;
+      cy += (a[1] + b[1]) * cross;
+    }
+    const area = Math.abs(area2) * 0.5;
+    if (area < 1e-5) return { area: 0, cx: 0, cy: 0 };
+    const inv = 1 / (3 * area2);
+    return { area, cx: cx * inv, cy: cy * inv };
+  }
+
+  function _clipUnitSquareVoronoi(seeds) {
+    const unitSq = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+    const cells = [];
+    for (let i = 0; i < seeds.length; i++) {
+      let poly = unitSq;
+      const si = seeds[i];
+      for (let j = 0; j < seeds.length; j++) {
+        if (i === j) continue;
+        const sj = seeds[j];
+        const nx = si[0] - sj[0];
+        const ny = si[1] - sj[1];
+        if (nx * nx + ny * ny < 1e-6) continue;
+        poly = _clipHalfPlane2D(poly, (si[0] + sj[0]) * 0.5, (si[1] + sj[1]) * 0.5, nx, ny);
+        if (poly.length < 3) break;
+      }
+      if (poly.length < 3) continue;
+      const info = _polyInfo2D(poly);
+      if (info.area < 0.04) continue;
+      cells.push({ poly, cx: info.cx, cy: info.cy, area: info.area });
+    }
+    return cells;
+  }
+
+  function _kitRand(seed) {
+    let s = (seed >>> 0) || 1;
+    return () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+  }
+
+  function _pushOutwardTri(pos, nrm, uv, a, b, c, uva, uvb, uvc) {
+    const e1x = b[0] - a[0], e1y = b[1] - a[1], e1z = b[2] - a[2];
+    const e2x = c[0] - a[0], e2y = c[1] - a[1], e2z = c[2] - a[2];
+    let nx = e1y * e2z - e1z * e2y;
+    let ny = e1z * e2x - e1x * e2z;
+    let nz = e1x * e2y - e1y * e2x;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    nx /= len; ny /= len; nz /= len;
+    pos.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+    nrm.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+    uv.push(uva[0], uva[1], uvb[0], uvb[1], uvc[0], uvc[1]);
+  }
+
+  function _buildSingleVoronoiCellGeo(cell, seed, rotateToXZ) {
+    const vf = (typeof VORONOI_FRACTURE !== 'undefined' && VORONOI_FRACTURE &&
+                typeof VORONOI_FRACTURE.buildVoronoiShardGeometry === 'function')
+      ? VORONOI_FRACTURE : null;
+    const poly = cell.poly;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (let p = 0; p < poly.length; p++) {
+      const lx = poly[p][0] - cell.cx;
+      const ly = poly[p][1] - cell.cy;
+      if (lx < minX) minX = lx; if (lx > maxX) maxX = lx;
+      if (ly < minY) minY = ly; if (ly > maxY) maxY = ly;
+    }
+
+    let geo;
+    if (vf) {
+      // Scale 2x so cell area >= 0.30 and buildVoronoiShardGeometry always bakes bent hex rebar stubs
+      const cell2x = {
+        poly: poly.map((pt) => [pt[0] * 2.0, pt[1] * 2.0]),
+        cx: cell.cx * 2.0,
+        cy: cell.cy * 2.0,
+        area: cell.area * 4.0,
+      };
+      const rand = _kitRand(seed);
+      const built = vf.buildVoronoiShardGeometry(cell2x, 0.55, rand, 0.5);
+      geo = built.geo;
+      // Normalize back into unit [-0.5, 0.5]^3 (rebar stubs extend slightly past cleavage edges)
+      const pAttr = geo.attributes.position;
+      const zScale = 1.0 / 0.55;
+      for (let vi = 0; vi < pAttr.count; vi++) {
+        pAttr.setXYZ(vi, pAttr.getX(vi) * 0.5, pAttr.getY(vi) * 0.5, pAttr.getZ(vi) * zScale);
+      }
+      pAttr.needsUpdate = true;
+      if (rotateToXZ) geo.rotateX(-Math.PI * 0.5);
+      geo.computeVertexNormals();
+      geo.computeBoundingBox();
+      geo.computeBoundingSphere();
+    } else {
+      // Pure-JS fallback prism matching exact Voronoi cell polygon if voronoi_fracture.js is absent
+      const pos = [], nrm = [], uv = [];
+      const g0Start = 0;
+      const fc = [0, 0, 0.5];
+      for (let k = 0; k < poly.length; k++) {
+        const a = poly[k], b = poly[(k + 1) % poly.length];
+        _pushOutwardTri(pos, nrm, uv, fc, [a[0] - cell.cx, a[1] - cell.cy, 0.5], [b[0] - cell.cx, b[1] - cell.cy, 0.5], [0.5, 0.5], [0, 0], [1, 0]);
+      }
+      const g0Count = pos.length / 3 - g0Start;
+      const g1Start = pos.length / 3;
+      const bc = [0, 0, -0.5];
+      for (let k = 0; k < poly.length; k++) {
+        const a = poly[k], b = poly[(k + 1) % poly.length];
+        const ax = a[0] - cell.cx, ay = a[1] - cell.cy;
+        const bx = b[0] - cell.cx, by = b[1] - cell.cy;
+        _pushOutwardTri(pos, nrm, uv, [ax, ay, 0.5], [ax, ay, -0.5], [bx, by, -0.5], [0, 0], [0, 1], [1, 1]);
+        _pushOutwardTri(pos, nrm, uv, [ax, ay, 0.5], [bx, by, -0.5], [bx, by, 0.5], [0, 0], [1, 1], [1, 0]);
+        _pushOutwardTri(pos, nrm, uv, bc, [bx, by, -0.5], [ax, ay, -0.5], [0.5, 0.5], [1, 1], [0, 0]);
+      }
+      const g1Count = pos.length / 3 - g1Start;
+      geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geo.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+      geo.addGroup(g0Start, g0Count, 0);
+      geo.addGroup(g1Start, g1Count, 1);
+      if (rotateToXZ) geo.rotateX(-Math.PI * 0.5);
+      geo.computeBoundingBox();
+      geo.computeBoundingSphere();
+    }
+
+    const hX = Math.max(0.10, (maxX - minX) * 0.5);
+    const hY = Math.max(0.10, (maxY - minY) * 0.5);
+    return {
+      geo,
+      offset: rotateToXZ ? { x: cell.cx, y: 0, z: -cell.cy } : { x: cell.cx, y: cell.cy, z: 0 },
+      normHalf: rotateToXZ ? { x: hX, y: 0.5, z: hY } : { x: hX, y: hY, z: 0.5 },
+      massFrac: Math.max(0.12, cell.area),
+    };
+  }
+
+  function _buildVoronoiKitFromSeeds(seeds, seedBase, rotateToXZ) {
+    const cells = _clipUnitSquareVoronoi(seeds);
+    const pieces = [];
+    for (let i = 0; i < cells.length; i++) {
+      pieces.push(_buildSingleVoronoiCellGeo(cells[i], seedBase + i * 977, rotateToXZ));
+    }
+    return pieces;
+  }
+
+  function _buildColumnFractureKit() {
+    const pushHex = (typeof VORONOI_FRACTURE !== 'undefined' && VORONOI_FRACTURE &&
+                     typeof VORONOI_FRACTURE.pushHexRod === 'function')
+      ? VORONOI_FRACTURE.pushHexRod : null;
+    // 3 diagonally sheared stacked prism sections partitioning y in [-0.5, 0.5]
+    const sections = [
+      { y0: -0.50, y1: -0.14, sx0: 0,    sz0: 0,     sx1:  0.22, sz1: -0.12, rebarUp: true,  rebarDn: false },
+      { y0: -0.14, y1:  0.18, sx0: 0.22, sz0: -0.12, sx1: -0.18, sz1:  0.20, rebarUp: true,  rebarDn: true  },
+      { y0:  0.18, y1:  0.50, sx0: -0.18, sz0: 0.20, sx1:  0,    sz1:  0,    rebarUp: false, rebarDn: true  },
+    ];
+    const corners = [[-0.5, 0.5], [0.5, 0.5], [0.5, -0.5], [-0.5, -0.5]];
+    const rebarXZ = [[-0.22, -0.22], [0.22, -0.22], [0.22, 0.22], [-0.22, 0.22]];
+    const pieces = [];
+
+    for (let si = 0; si < sections.length; si++) {
+      const s = sections[si];
+      const cy = (s.y0 + s.y1) * 0.5;
+      const h = s.y1 - s.y0;
+      const bPts = [];
+      const tPts = [];
+      for (let c = 0; c < 4; c++) {
+        const cx = corners[c][0], cz = corners[c][1];
+        bPts.push([cx, s.y0 + s.sx0 * cx + s.sz0 * cz - cy, cz]);
+        tPts.push([cx, s.y1 + s.sx1 * cx + s.sz1 * cz - cy, cz]);
+      }
+      const pos = [], nrm = [], uv = [];
+      // Group 0: 4 exterior concrete vertical faces (strict outward CCW)
+      const g0Start = 0;
+      for (let c = 0; c < 4; c++) {
+        const nc = (c + 1) % 4;
+        _pushOutwardTri(pos, nrm, uv, bPts[c], bPts[nc], tPts[nc], [0, 0], [1, 0], [1, h]);
+        _pushOutwardTri(pos, nrm, uv, bPts[c], tPts[nc], tPts[c], [0, 0], [1, h], [0, h]);
+      }
+      const g0Count = pos.length / 3 - g0Start;
+
+      // Group 1: slanted cleavage top & bottom caps
+      const g1Start = pos.length / 3;
+      _pushOutwardTri(pos, nrm, uv, tPts[0], tPts[1], tPts[2], [0, 1], [1, 1], [1, 0]);
+      _pushOutwardTri(pos, nrm, uv, tPts[0], tPts[2], tPts[3], [0, 1], [1, 0], [0, 0]);
+      _pushOutwardTri(pos, nrm, uv, bPts[0], bPts[2], bPts[1], [0, 1], [1, 0], [1, 1]);
+      _pushOutwardTri(pos, nrm, uv, bPts[0], bPts[3], bPts[2], [0, 1], [0, 0], [1, 0]);
+      const g1Count = pos.length / 3 - g1Start;
+
+      // Group 2: protruding axial steel rebar rods extending from sheared cleavage planes
+      const g2Start = pos.length / 3;
+      if (pushHex) {
+        for (let r = 0; r < rebarXZ.length; r++) {
+          const rx = rebarXZ[r][0], rz = rebarXZ[r][1];
+          const yBot = s.y0 + s.sx0 * rx + s.sz0 * rz - cy;
+          const yTop = s.y1 + s.sx1 * rx + s.sz1 * rz - cy;
+          if (s.rebarUp) {
+            pushHex(pos, nrm, uv, [rx, yTop - 0.04, rz], [rx + (r & 1 ? 0.06 : -0.05), yTop + 0.14 + (r % 2) * 0.05, rz + 0.04], 0.036);
+          }
+          if (s.rebarDn) {
+            pushHex(pos, nrm, uv, [rx, yBot + 0.04, rz], [rx - (r & 1 ? 0.05 : -0.06), yBot - 0.14 - ((r + 1) % 2) * 0.05, rz - 0.04], 0.036);
+          }
+        }
+      }
+      const g2Count = pos.length / 3 - g2Start;
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geo.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+      geo.addGroup(g0Start, g0Count, 0);
+      geo.addGroup(g1Start, g1Count, 1);
+      if (g2Count > 0) geo.addGroup(g2Start, g2Count, 2);
+      geo.computeBoundingBox();
+      geo.computeBoundingSphere();
+
+      pieces.push({
+        geo,
+        offset: { x: 0, y: cy, z: 0 },
+        normHalf: { x: 0.5, y: h * 0.5, z: 0.5 },
+        massFrac: h,
+      });
+    }
+    return pieces;
+  }
+
+  function _ensureFractureKits() {
+    if (_fractureKits) return _fractureKits;
+    _fractureKits = {
+      wall_panel: _buildVoronoiKitFromSeeds([[-0.24, 0.22], [0.25, 0.24], [-0.22, -0.25], [0.24, -0.22]], 4101, false),
+      slab:       _buildVoronoiKitFromSeeds([[-0.26, 0.20], [0.22, 0.26], [-0.20, -0.26], [0.26, -0.20]], 7331, true),
+      column:     _buildColumnFractureKit(),
+    };
+    return _fractureKits;
+  }
+
+  function _getShardMaterialsForComp(comp) {
+    const key = (comp.poolKey || 'concrete') + '_' + ((comp.colorHex || 0x76726a) & 0xffffff);
+    let arr = _shardExtMatCache.get(key);
+    if (arr) return arr;
+
+    let extMat;
+    if (_pools && _pools[comp.poolKey] && _pools[comp.poolKey].material &&
+        typeof _pools[comp.poolKey].material.clone === 'function') {
+      extMat = _pools[comp.poolKey].material.clone();
+      if (extMat.color && typeof comp.colorHex === 'number') extMat.color.setHex(comp.colorHex);
+      extMat.vertexColors = false;
+      extMat.side = THREE.FrontSide;
+      if (typeof MAT_PIPELINE_SYNC_MATS !== 'undefined' && MAT_PIPELINE_SYNC_MATS && extMat.isMeshStandardMaterial) {
+        if (!extMat.userData) extMat.userData = {};
+        if (extMat.userData.pbrEnvScale == null) {
+          extMat.userData.pbrEnvScale = (extMat.envMapIntensity != null ? extMat.envMapIntensity : 0.35) / 0.73;
+        }
+        MAT_PIPELINE_SYNC_MATS.add(extMat);
+        if (typeof MAT_PIPELINE_SYNC_VER !== 'undefined') MAT_PIPELINE_SYNC_VER++;
+      }
+    } else {
+      extMat = _getFracturedDebrisMaterial();
+    }
+
+    const vf = (typeof VORONOI_FRACTURE !== 'undefined' && VORONOI_FRACTURE) ? VORONOI_FRACTURE : null;
+    const coreMat = (vf && vf.getFractureCoreMaterial) ? vf.getFractureCoreMaterial() : _getFracturedDebrisMaterial();
+    const rebarMat = (vf && vf.getRebarMaterial) ? vf.getRebarMaterial() : _getFracturedDebrisMaterial();
+    arr = [extMat, coreMat, rebarMat];
+    _shardExtMatCache.set(key, arr);
+    return arr;
   }
 
   // =========================================================================
@@ -458,7 +748,7 @@
           shade: isPerim ? floorShade : floorShade * 0.82,
           poolKey: 'columns',
           maxHp: fl === 0 ? 48 : 38,
-          mass: 11.2,
+          mass: 180,
           seizeMass: 11.2, // Lv 1 TK (12 kg cap) can pull individual columns free to trigger collapse!
           loadWeight: isPerim ? 1.0 : 1.15,
         });
@@ -484,7 +774,7 @@
           dx: span, dy: wallH, dz: wallT,
           colorHex: pal.wall, shade: floorShade,
           poolKey: wallPoolKey,
-          maxHp: 26, mass: 9.0, seizeMass: 9.0, loadWeight: 0.28,
+          maxHp: 26, mass: 120, seizeMass: 9.0, loadWeight: 0.28,
         });
         // -Z exterior face (localYaw = PI -> panel +Z faces -Z)
         addComp({
@@ -493,7 +783,7 @@
           dx: span, dy: wallH, dz: wallT,
           colorHex: pal.wall, shade: floorShade * 0.94,
           poolKey: wallPoolKey,
-          maxHp: 26, mass: 9.0, seizeMass: 9.0, loadWeight: 0.28,
+          maxHp: 26, mass: 120, seizeMass: 9.0, loadWeight: 0.28,
         });
       }
 
@@ -509,7 +799,7 @@
           dx: span, dy: wallH, dz: wallT,
           colorHex: pal.wall, shade: floorShade * 0.97,
           poolKey: wallPoolKey,
-          maxHp: 26, mass: 9.0, seizeMass: 9.0, loadWeight: 0.28,
+          maxHp: 26, mass: 120, seizeMass: 9.0, loadWeight: 0.28,
         });
         // -X exterior face (localYaw = -PI/2 -> panel +Z faces -X)
         addComp({
@@ -518,7 +808,7 @@
           dx: span, dy: wallH, dz: wallT,
           colorHex: pal.wall, shade: floorShade * 0.91,
           poolKey: wallPoolKey,
-          maxHp: 26, mass: 9.0, seizeMass: 9.0, loadWeight: 0.28,
+          maxHp: 26, mass: 120, seizeMass: 9.0, loadWeight: 0.28,
         });
       }
 
@@ -538,7 +828,7 @@
             shade: isRoof ? 0.92 : floorShade * 0.96,
             poolKey: 'slabs',
             maxHp: 90,
-            mass: 24.0,
+            mass: 420,
             seizeMass: 11.6, // standard TK grab can also rip free individual concrete floor/roof slabs
             loadWeight: 0,
           });
@@ -764,6 +1054,7 @@
   // Build all modular structural building assemblies in 5 InstancedMesh draw calls
   function buildCityAssemblies(plan, root, helpers) {
     disposeStructuralAssemblies();
+    _ensureFractureKits();
 
     const sampleElev = helpers.sampleFootprintElevation;
     const getMat = helpers.getMaterial;
@@ -958,8 +1249,9 @@
       body.type = CANNON.Body.DYNAMIC;
       body.collisionFilterGroup = 1;
       body.collisionFilterMask = -1;
-      body.linearDamping = 0.12;
-      body.angularDamping = 0.16;
+      body._customPhysics = true;
+      body.linearDamping = 0.04;
+      body.angularDamping = 0.18;
       body.allowSleep = true;
       body.sleepSpeedLimit = COMP_SLEEP_SPEED;
       body.sleepTimeLimit = SETTLE_SLEEP_TIME;
@@ -1014,8 +1306,9 @@
       body.collisionFilterGroup = 1;
       body.collisionFilterMask = -1;
       body.updateMassProperties();
-      body.linearDamping = 0.12;
-      body.angularDamping = 0.16;
+      body._customPhysics = true;
+      body.linearDamping = 0.04;
+      body.angularDamping = 0.18;
       // Keep Cannon's native auto-sleep disabled so airborne/arc-apex blocks NEVER freeze mid-air;
       // _dampAndSleepBody explicitly calls body.sleep() ONLY after grounded/supported settling.
       body.allowSleep = false;
@@ -1084,12 +1377,8 @@
     }
     const di = _debrisPickables.indexOf(db);
     if (di >= 0) _debrisPickables.splice(di, 1);
-    if (db.mesh && db.mesh.material && typeof db.mesh.material.clone === 'function') {
-      db._fadeMat = db.mesh.material.clone();
-      db._fadeMat.transparent = true;
-      db.mesh.material = db._fadeMat;
-    }
     db._baseScale = db.mesh ? db.mesh.scale.clone() : new THREE.Vector3(1, 1, 1);
+    db._baseY = db.mesh ? db.mesh.position.y : 0;
     _fadingDebris.push(db);
   }
 
@@ -1162,89 +1451,88 @@
     return null;
   }
 
-  // Spawn jagged matte concrete fractured debris chunks (individually TK-grabbable dynamic rigid bodies
-  // with momentum damping, sleeping thresholds, and originBuildingId for neighbor-collapse isolation)
+  // Spawn exact pre-baked Voronoi structural shards matching the shattered member (zero fake pebbles,
+  // zero runtime triangulation, shared 3-material array [exterior cladding, concrete core, baked rebar]).
   function _spawnFracturedDebrisChunks(comp, originPt, outNormal, count, opts) {
+    if (!opts || !opts.shatter) return [];
     const root = _ensureDynRoot();
     if (!root) return [];
-    const maxN = (opts && opts.shatter) ? 9 : 4;
-    const n = Math.max(1, Math.min(maxN, count || 2));
-    const geo = _getFracturedDebrisGeometry();
-    const mat = _getFracturedDebrisMaterial();
-    const spawned = [];
-    const basePt = originPt ? originPt : comp.pos;
-    const isShatter = !!(opts && opts.shatter);
+    const kits = _ensureFractureKits();
+    const isCol = (comp.role === 'column_perimeter' || comp.role === 'column_interior');
+    const isSlab = (comp.role === 'slab' || comp.role === 'roof_slab');
+    const kit = isCol ? kits.column : (isSlab ? kits.slab : kits.wall_panel);
+    if (!kit || !kit.length) return [];
 
-    for (let i = 0; i < n; i++) {
-      const seed = _debrisSeq * 17 + i * 31;
-      const sx = isShatter ? (0.34 + _hash(seed + 1) * 0.44) : (0.42 + _hash(seed + 1) * 0.42);
-      const sy = isShatter ? (0.24 + _hash(seed + 2) * 0.34) : (0.28 + _hash(seed + 2) * 0.28);
-      const sz = isShatter ? (0.32 + _hash(seed + 3) * 0.42) : (0.40 + _hash(seed + 3) * 0.40);
-      const mesh = new THREE.Mesh(geo, mat);
+    const mats = _getShardMaterialsForComp(comp);
+    const spawned = [];
+    const baseVel = (opts && opts.baseVel) || ((comp.body && comp.body.velocity) ? comp.body.velocity : null);
+    const bvx = baseVel && _isFiniteCoord(baseVel.x) ? baseVel.x : 0;
+    const bvy = baseVel && _isFiniteCoord(baseVel.y) ? baseVel.y : 0;
+    const bvz = baseVel && _isFiniteCoord(baseVel.z) ? baseVel.z : 0;
+    const nx = outNormal ? outNormal.x : 0;
+    const ny = outNormal ? outNormal.y : 0;
+    const nz = outNormal ? outNormal.z : 0;
+
+    for (let i = 0; i < kit.length; i++) {
+      const piece = kit[i];
+      const mesh = new THREE.Mesh(piece.geo, mats);
       const id = 'SDB_' + (_debrisSeq++);
-      mesh.name = 'FRACTURED_DEBRIS_' + id;
-      mesh.scale.set(sx, sy, sz);
+      mesh.name = 'VORONOI_STRUCT_' + id;
+      mesh.scale.set(comp.dims.x, comp.dims.y, comp.dims.z);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
 
-      let pos;
-      if (isShatter) {
-        // Distribute shattered concrete chunks across the shattered column or panel's volume
-        const lx = (_hash(seed + 4) - 0.5) * comp.dims.x * 0.78;
-        const ly = (_hash(seed + 5) - 0.5) * comp.dims.y * 0.78;
-        const lz = (_hash(seed + 6) - 0.5) * Math.max(0.35, comp.dims.z * 0.78);
-        pos = new THREE.Vector3(lx, ly, lz).applyQuaternion(comp.quat).add(comp.pos);
-        if (outNormal) pos.addScaledVector(outNormal, 0.25);
-      } else {
-        const spreadX = (_hash(seed + 4) - 0.5) * 1.1;
-        const spreadY = (_hash(seed + 5) - 0.3) * 0.8;
-        const spreadZ = (_hash(seed + 6) - 0.5) * 1.1;
-        const ox = outNormal ? outNormal.x * 0.45 : 0;
-        const oy = outNormal ? outNormal.y * 0.45 : 0.25;
-        const oz = outNormal ? outNormal.z * 0.45 : 0;
-        pos = new THREE.Vector3(basePt.x + ox + spreadX, basePt.y + oy + spreadY, basePt.z + oz + spreadZ);
-      }
-
-      const quat = new THREE.Quaternion().setFromEuler(new THREE.Euler(
-        _hash(seed + 7) * Math.PI * 2,
-        _hash(seed + 8) * Math.PI * 2,
-        _hash(seed + 9) * Math.PI * 2
-      ));
+      // Exact partitioned sub-centroid inside comp's OBB
+      _vA.set(
+        piece.offset.x * comp.dims.x,
+        piece.offset.y * comp.dims.y,
+        piece.offset.z * comp.dims.z
+      ).applyQuaternion(comp.quat);
+      const pos = new THREE.Vector3(comp.pos.x + _vA.x, comp.pos.y + _vA.y, comp.pos.z + _vA.z);
+      const quat = comp.quat.clone();
       mesh.position.copy(pos);
       mesh.quaternion.copy(quat);
 
-      const mass = Math.round((3.4 + (sx + sy + sz) * 2.0) * 10) / 10;
+      const hx = Math.max(0.12, piece.normHalf.x * comp.dims.x * 0.94);
+      const hy = Math.max(0.12, piece.normHalf.y * comp.dims.y * 0.94);
+      const hz = Math.max(0.12, piece.normHalf.z * comp.dims.z * 0.94);
+      const mass = Math.max(8, Math.round(comp.mass * piece.massFrac));
+      const seizeMass = Math.min(11.4, Math.max(3.5, (comp.seizeMass || 10) * piece.massFrac));
+
       let body = null;
       if (typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD && typeof CANNON !== 'undefined') {
         body = new CANNON.Body({
           mass,
           material: typeof PHYS_MAT_PROP !== 'undefined' ? PHYS_MAT_PROP : undefined,
         });
-        body.addShape(new CANNON.Box(new CANNON.Vec3(sx * 0.45, sy * 0.45, sz * 0.45)));
+        body.addShape(new CANNON.Box(new CANNON.Vec3(hx, hy, hz)));
         body.position.set(pos.x, pos.y, pos.z);
         body.quaternion.set(quat.x, quat.y, quat.z, quat.w);
         body.type = CANNON.Body.DYNAMIC;
         body.collisionFilterGroup = 1;
         body.collisionFilterMask = -1;
-        // Higher momentum damping + gravity-validated sleeping via _dampAndSleepBody (never sleep mid-air)
-        body.linearDamping = 0.36;
-        body.angularDamping = 0.44;
+        body._customPhysics = true;
+        body.linearDamping = 0.06;
+        body.angularDamping = 0.22;
         body.allowSleep = false;
         body.sleepSpeedLimit = DEBRIS_SLEEP_SPEED;
         body.sleepTimeLimit = SETTLE_SLEEP_TIME;
-        // Bleed spall energy on fracture so debris scatters realistically without triggering neighboring collapses
-        const speed = isShatter ? (1.8 + _hash(seed + 10) * 2.4) : (2.2 + _hash(seed + 10) * 2.4);
-        const rx = (_hash(seed + 11) - 0.5) * 1.4;
-        const rz = (_hash(seed + 13) - 0.5) * 1.4;
+
+        // Inherit member velocity + modest cleavage separation (1.0–2.4 m/s)
+        const offLen = _vA.length();
+        const rx = offLen > 1e-4 ? (_vA.x / offLen) : 0;
+        const ry = offLen > 1e-4 ? (_vA.y / offLen) : 0.2;
+        const rz = offLen > 1e-4 ? (_vA.z / offLen) : 0;
+        const sep = 1.0 + _hash(_debrisSeq * 13 + i * 29) * 1.4;
         body.velocity.set(
-          (outNormal ? outNormal.x : (_hash(seed + 11) - 0.5)) * speed + rx,
-          1.0 + _hash(seed + 12) * 1.8,
-          (outNormal ? outNormal.z : (_hash(seed + 13) - 0.5)) * speed + rz
+          bvx + (nx * 0.55 + rx * 0.45) * sep,
+          bvy + (ny * 0.45 + ry * 0.35 + 0.18) * sep,
+          bvz + (nz * 0.55 + rz * 0.45) * sep
         );
         body.angularVelocity.set(
-          (_hash(seed + 14) - 0.5) * 4.5,
-          (_hash(seed + 15) - 0.5) * 4.5,
-          (_hash(seed + 16) - 0.5) * 4.5
+          (_hash(_debrisSeq * 7 + i * 19) - 0.5) * 2.4,
+          (_hash(_debrisSeq * 11 + i * 23) - 0.5) * 1.8,
+          (_hash(_debrisSeq * 17 + i * 31) - 0.5) * 2.4
         );
         PHYS_WORLD.addBody(body);
       }
@@ -1263,10 +1551,10 @@
         quat,
         _lastValidPos: pos.clone(),
         _lastValidQuat: quat.clone(),
-        dims: { x: sx * 0.95, y: sy * 0.95, z: sz * 0.95 },
-        halfExtents: { x: sx * 0.48, y: sy * 0.48, z: sz * 0.48 },
+        dims: { x: hx * 2, y: hy * 2, z: hz * 2 },
+        halfExtents: { x: hx, y: hy, z: hz },
         mass,
-        seizeMass: mass,
+        seizeMass,
         settleTime: 0,
         dead: false,
         lastHitT: -10,
@@ -1476,41 +1764,83 @@
         const failY = asm.gy + (fl === 0 ? 0.5 : (b.groundHeight || 4.0) + (fl - 1) * (b.floorHeight || 3.3));
         const tiltRate = 0.28 + Math.min(0.65, ecc * 1.4 + (1 - remRatio) * 0.55);
 
-        // Snap support joints from floor `fl` all the way to roof and launch staggered tilt + pancake collapse!
+        // Groan/sag telegraph on upper stories (0.22–0.32 s) before releasing them as heavy
+        // compound quadrant Cannon.js bodies (dramatically fewer dynamic bodies + coherent topple).
+        const groanDelay = 0.22 + _hash(b.x * 19 + b.z * 31) * 0.10;
         for (let upFl = fl; upFl < asm.floors; upFl++) {
           const upFb = asm.floorBuckets[upFl];
           upFb.collapsed = true;
           const floorDelta = upFl - fl;
-          // Stagger each upper story slightly (75ms/floor) so lower story drops & tilts first,
-          // then upper floors slam downward onto it (authentic pancake progression!)
-          const delaySec = floorDelta * 0.075;
 
-          for (let ci = 0; ci < upFb.all.length; ci++) {
-            const comp = upFb.all[ci];
-            _breakComponentJoints(comp);
-            if (comp.state !== 'supported') continue;
-
-            const hAbove = Math.max(0.4, comp.pos.y - failY);
-            // Tangential topple velocity v = omega x r (upper stories swing faster toward undermined side)
-            const toppleHoriz = Math.min(6.5, hAbove * tiltRate * 0.45);
-            const dropBias = (comp.role === 'slab' || comp.role === 'roof_slab') ? -1.4 : -0.65;
-            const jitter = (_hash(comp.instIdx * 17 + floorDelta) - 0.5) * 0.65;
-
-            const vel = new THREE.Vector3(
-              asm.leanWorld.x * toppleHoriz + jitter,
-              dropBias - floorDelta * 0.35,
-              asm.leanWorld.z * toppleHoriz - jitter
-            );
-            const angVel = new THREE.Vector3(
-              asm.tiltAxis.x * tiltRate + (jitter * 0.4),
-              jitter * 0.25,
-              asm.tiltAxis.z * tiltRate - (jitter * 0.4)
-            );
-
-            if (delaySec <= 0.001) {
+          if (floorDelta === 0) {
+            for (let ci = 0; ci < upFb.all.length; ci++) {
+              const comp = upFb.all[ci];
+              _breakComponentJoints(comp);
+              if (comp.state !== 'supported') continue;
+              const hAbove = Math.max(0.4, comp.pos.y - failY);
+              const toppleHoriz = Math.min(6.5, hAbove * tiltRate * 0.45);
+              const dropBias = (comp.role === 'slab' || comp.role === 'roof_slab') ? -1.4 : -0.65;
+              const jitter = (_hash(comp.instIdx * 17) - 0.5) * 0.65;
+              const vel = new THREE.Vector3(
+                asm.leanWorld.x * toppleHoriz + jitter,
+                dropBias,
+                asm.leanWorld.z * toppleHoriz - jitter
+              );
+              const angVel = new THREE.Vector3(
+                asm.tiltAxis.x * tiltRate + (jitter * 0.4),
+                jitter * 0.25,
+                asm.tiltAxis.z * tiltRate - (jitter * 0.4)
+              );
               _activateComponentDynamic(comp, vel, angVel);
-            } else {
-              _scheduleCollapseRelease(comp, delaySec, vel, angVel);
+            }
+          } else {
+            // Telegraph overstress darkening on upper floor during the groan window
+            const groups = [];
+            for (let si = 0; si < upFb.slabs.length; si++) {
+              const sl = upFb.slabs[si];
+              if (sl.state === 'supported') groups.push({ anchorX: sl.pos.x, anchorZ: sl.pos.z, comps: [sl] });
+            }
+            if (!groups.length) {
+              groups.push({ anchorX: b.x - b.w * 0.25, anchorZ: b.z, comps: [] });
+              groups.push({ anchorX: b.x + b.w * 0.25, anchorZ: b.z, comps: [] });
+            }
+            for (let ci = 0; ci < upFb.all.length; ci++) {
+              const comp = upFb.all[ci];
+              _breakComponentJoints(comp);
+              if (comp.state !== 'supported') continue;
+              _tintComponentInstance(comp, 0.78);
+              if (comp.role === 'slab' || comp.role === 'roof_slab') continue;
+              let bestG = groups[0], bestD2 = Infinity;
+              for (let gi = 0; gi < groups.length; gi++) {
+                const g = groups[gi];
+                if (g.comps.length >= 5) continue;
+                const d2 = (comp.pos.x - g.anchorX) ** 2 + (comp.pos.z - g.anchorZ) ** 2;
+                if (d2 < bestD2) { bestD2 = d2; bestG = g; }
+              }
+              bestG.comps.push(comp);
+            }
+            const releaseAt = now + groanDelay + (floorDelta - 1) * 0.11;
+            for (let gi = 0; gi < groups.length; gi++) {
+              const g = groups[gi];
+              if (!g.comps.length) continue;
+              const hAbove = Math.max(0.4, g.comps[0].pos.y - failY);
+              const toppleHoriz = Math.min(6.5, hAbove * tiltRate * 0.45);
+              const jitter = (_hash(g.comps[0].instIdx * 17 + floorDelta) - 0.5) * 0.5;
+              _pendingCompoundCollapses.push({
+                asm,
+                comps: g.comps,
+                releaseAt,
+                vel: new THREE.Vector3(
+                  asm.leanWorld.x * toppleHoriz + jitter,
+                  -1.15 - floorDelta * 0.30,
+                  asm.leanWorld.z * toppleHoriz - jitter
+                ),
+                angVel: new THREE.Vector3(
+                  asm.tiltAxis.x * tiltRate + jitter * 0.25,
+                  jitter * 0.15,
+                  asm.tiltAxis.z * tiltRate - jitter * 0.25
+                ),
+              });
             }
           }
         }
@@ -1532,8 +1862,227 @@
   }
 
   // =========================================================================
-  // 5. COMPONENT INTERACTION: STRESS SHATTER, IMPACT ISOLATION, DAMAGE & TK RIP
+  // 4B. COMPOUND UPPER-STORY COLLAPSE CHUNKS (QUADRANTS -> SPLIT ON IMPACT)
   // =========================================================================
+  function _onCompoundChunkCollide(chunk, ev) {
+    if (!chunk || chunk.splitQueued || chunk.disposed || !ev || !ev.contact) return;
+    const contact = ev.contact;
+    const other = contact.bi === chunk.body ? contact.bj : contact.bi;
+    if (!other) return;
+
+    let impactSpeed = 0;
+    if (contact.getImpactVelocityAlongNormal) {
+      const v = contact.getImpactVelocityAlongNormal();
+      impactSpeed = _isFiniteCoord(v) ? Math.abs(v) : 0;
+    } else if (chunk.body && chunk.body.velocity) {
+      const cv = chunk.body.velocity;
+      impactSpeed = (_isFiniteCoord(cv.x) && _isFiniteCoord(cv.y) && _isFiniteCoord(cv.z)) ? cv.length() : 0;
+    }
+    if (!Number.isFinite(impactSpeed) || impactSpeed < 5.2) return;
+
+    const stress = _computeImpactStress(impactSpeed, Math.min(420, chunk.mass || 240), false);
+    if (stress < chunk.stressThreshold && impactSpeed < 6.8) return;
+
+    chunk.splitQueued = true;
+    const bp = chunk.body.position;
+    let hx = bp.x, hy = bp.y, hz = bp.z;
+    if (contact.ri && contact.bi === chunk.body) {
+      hx += contact.ri.x; hy += contact.ri.y; hz += contact.ri.z;
+    } else if (contact.rj && contact.bj === chunk.body) {
+      hx += contact.rj.x; hy += contact.rj.y; hz += contact.rj.z;
+    }
+    const cv = chunk.body.velocity;
+    let dx = cv.x, dy = cv.y, dz = cv.z;
+    const dl = Math.hypot(dx, dy, dz);
+    if (dl > 1e-4) { dx /= dl; dy /= dl; dz /= dl; } else { dx = 0; dy = -1; dz = 0; }
+
+    _pendingCompoundSplits.push({ chunk, hx, hy, hz, dx, dy, dz, stress });
+  }
+
+  function _activateCompoundChunk(spec) {
+    const alive = [];
+    for (let i = 0; i < spec.comps.length; i++) {
+      const c = spec.comps[i];
+      if (c && c.state === 'supported') alive.push(c);
+    }
+    if (!alive.length) return null;
+    if (alive.length === 1) {
+      return _activateComponentDynamic(alive[0], spec.vel, spec.angVel);
+    }
+
+    let totalMass = 0, cx = 0, cy = 0, cz = 0;
+    let maxHeX = 0.5, maxHeY = 0.5, maxHeZ = 0.5;
+    for (let i = 0; i < alive.length; i++) {
+      const c = alive[i];
+      const m = c.mass || 120;
+      totalMass += m;
+      cx += c.pos.x * m;
+      cy += c.pos.y * m;
+      cz += c.pos.z * m;
+    }
+    cx /= totalMass; cy /= totalMass; cz /= totalMass;
+
+    if (typeof PHYS_WORLD === 'undefined' || !PHYS_WORLD || typeof CANNON === 'undefined') return null;
+    const body = new CANNON.Body({
+      mass: totalMass,
+      material: typeof PHYS_MAT_PROP !== 'undefined' ? PHYS_MAT_PROP : undefined,
+    });
+    const members = [];
+    for (let i = 0; i < alive.length; i++) {
+      const c = alive[i];
+      if (c.body) {
+        try { PHYS_WORLD.removeBody(c.body); } catch (_) {}
+        c.body = null;
+      }
+      const rx = c.pos.x - cx, ry = c.pos.y - cy, rz = c.pos.z - cz;
+      const hx = Math.max(0.10, c.halfExtents.x * 0.96);
+      const hy = Math.max(0.10, c.halfExtents.y * 0.96);
+      const hz = Math.max(0.10, c.halfExtents.z * 0.96);
+      maxHeX = Math.max(maxHeX, Math.abs(rx) + hx);
+      maxHeY = Math.max(maxHeY, Math.abs(ry) + hy);
+      maxHeZ = Math.max(maxHeZ, Math.abs(rz) + hz);
+      body.addShape(
+        new CANNON.Box(new CANNON.Vec3(hx, hy, hz)),
+        new CANNON.Vec3(rx, ry, rz),
+        new CANNON.Quaternion(c.quat.x, c.quat.y, c.quat.z, c.quat.w)
+      );
+      members.push({
+        comp: c,
+        relPos: new THREE.Vector3(rx, ry, rz),
+        relQuat: c.quat.clone(),
+      });
+    }
+    body.position.set(cx, cy, cz);
+    body.quaternion.set(0, 0, 0, 1);
+    body.type = CANNON.Body.DYNAMIC;
+    body.collisionFilterGroup = 1;
+    body.collisionFilterMask = -1;
+    body._customPhysics = true;
+    body.linearDamping = 0.04;
+    body.angularDamping = 0.18;
+    body.allowSleep = false;
+    body.sleepSpeedLimit = COMP_SLEEP_SPEED;
+    body.sleepTimeLimit = SETTLE_SLEEP_TIME;
+    if (spec.vel) body.velocity.set(spec.vel.x, spec.vel.y, spec.vel.z);
+    if (spec.angVel) body.angularVelocity.set(spec.angVel.x, spec.angVel.y, spec.angVel.z);
+
+    const chunk = {
+      id: 'CC_' + (_compoundSeq++),
+      assembly: spec.asm,
+      buildingId: spec.asm ? spec.asm.buildingId : null,
+      body,
+      members,
+      mass: totalMass,
+      halfExtents: { x: maxHeX, y: maxHeY, z: maxHeZ },
+      stressThreshold: 11.5,
+      settleTime: 0,
+      splitQueued: false,
+      disposed: false,
+      lastHitT: -10,
+      _syncedSleeping: false,
+    };
+    body.userData = {
+      structCompound: chunk,
+      originBuildingId: chunk.buildingId,
+      isCollapseDebris: true,
+    };
+    body.addEventListener('collide', (ev) => _onCompoundChunkCollide(chunk, ev));
+    PHYS_WORLD.addBody(body);
+
+    for (let i = 0; i < members.length; i++) {
+      const c = members[i].comp;
+      c.state = 'compound';
+      c.compoundChunk = chunk;
+      c.body = body;
+      c.settleTime = 0;
+    }
+    _compoundChunks.push(chunk);
+    return chunk;
+  }
+
+  function _splitCompoundChunk(chunk, hx, hy, hz, dx, dy, dz, stress) {
+    if (!chunk || chunk.disposed) return;
+    chunk.disposed = true;
+    const ci = _compoundChunks.indexOf(chunk);
+    if (ci >= 0) _compoundChunks.splice(ci, 1);
+
+    const body = chunk.body;
+    const bp = body ? body.position : null;
+    const bq = body ? body.quaternion : null;
+    const lv = body ? body.velocity : null;
+    const av = body ? body.angularVelocity : null;
+    const lvx = lv && _isFiniteCoord(lv.x) ? lv.x : 0;
+    const lvy = lv && _isFiniteCoord(lv.y) ? lv.y : 0;
+    const lvz = lv && _isFiniteCoord(lv.z) ? lv.z : 0;
+    const avx = av && _isFiniteCoord(av.x) ? av.x : 0;
+    const avy = av && _isFiniteCoord(av.y) ? av.y : 0;
+    const avz = av && _isFiniteCoord(av.z) ? av.z : 0;
+
+    if (bp && bq) {
+      _pos.set(bp.x, bp.y, bp.z);
+      _quat.set(bq.x, bq.y, bq.z, bq.w);
+    }
+
+    if (body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+      try { PHYS_WORLD.removeBody(body); } catch (_) {}
+    }
+    chunk.body = null;
+
+    const hitPt = new THREE.Vector3(hx, hy, hz);
+    const impactDir = new THREE.Vector3(dx, dy, dz);
+    const members = chunk.members;
+    const dists = [];
+
+    for (let i = 0; i < members.length; i++) {
+      const m = members[i];
+      const c = m.comp;
+      c.compoundChunk = null;
+      c.body = null;
+      if (c.state === 'broken') continue;
+      if (bp && bq) {
+        c.pos.copy(m.relPos).applyQuaternion(_quat).add(_pos);
+        c.quat.copy(_quat).multiply(m.relQuat);
+        _writeComponentInstance(c);
+      }
+      c.state = 'supported';
+      const d2 = (c.pos.x - hx) * (c.pos.x - hx) + (c.pos.y - hy) * (c.pos.y - hy) + (c.pos.z - hz) * (c.pos.z - hz);
+      dists.push({ comp: c, d2, rel: m.relPos });
+    }
+    dists.sort((a, b) => a.d2 - b.d2);
+
+    let shattered = 0;
+    for (let i = 0; i < dists.length; i++) {
+      const c = dists[i].comp;
+      if (c.state !== 'supported') continue;
+      const rx = c.pos.x - (bp ? bp.x : c.pos.x);
+      const ry = c.pos.y - (bp ? bp.y : c.pos.y);
+      const rz = c.pos.z - (bp ? bp.z : c.pos.z);
+      _vA.set(
+        lvx + (avy * rz - avz * ry),
+        lvy + (avz * rx - avx * rz),
+        lvz + (avx * ry - avy * rx)
+      );
+      _vB.set(avx, avy, avz);
+      if (shattered < 2 && stress >= c.stressThreshold * 0.85) {
+        const b = _activateComponentDynamic(c, _vA, _vB, true);
+        if (b && b.velocity) b.velocity.set(_vA.x, _vA.y, _vA.z);
+        shatterComponent(c, hitPt, impactDir, stress);
+        shattered++;
+      } else {
+        _activateComponentDynamic(c, _vA, _vB, true);
+      }
+    }
+    _enforceDynamicBodyCap();
+  }
+
+  function _processPendingCompoundSplits() {
+    if (!_pendingCompoundSplits.length) return;
+    const q = _pendingCompoundSplits.splice(0, _pendingCompoundSplits.length);
+    for (let i = 0; i < q.length; i++) {
+      const s = q[i];
+      _splitCompoundChunk(s.chunk, s.hx, s.hy, s.hz, s.dx, s.dy, s.dz, s.stress);
+    }
+  }
   function _isRecentTkThrow(body) {
     if (!body || !body.__tkThrowT) return false;
     return (_now() - body.__tkThrowT) < TK_THROW_WINDOW_SEC;
@@ -1563,9 +2112,16 @@
     // Break structural support joints connected to this concrete element
     _breakComponentJoints(comp);
 
+    // Capture hit point & parent velocity BEFORE clearing body / running shard loop (scratch-safe)
+    const ptRef = hitPoint || comp.pos;
+    const ptx = ptRef.x, pty = ptRef.y, ptz = ptRef.z;
+    const prevBody = comp.body;
+    const parentVel = (prevBody && prevBody.velocity)
+      ? { x: prevBody.velocity.x, y: prevBody.velocity.y, z: prevBody.velocity.z }
+      : null;
+
     // Hide the shattered component's concrete/glazing/embedded-rebar instances and remove its collider
     comp.state = 'broken';
-    const prevBody = comp.body;
     _wakeNeighborsAround(comp.pos, comp.halfExtents, prevBody);
     if (prevBody && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
       try { PHYS_WORLD.removeBody(prevBody); } catch (_) {}
@@ -1575,17 +2131,14 @@
     if (dynIdx >= 0) _dynamicComps.splice(dynIdx, 1);
     _writeComponentInstance(comp);
 
-    // Spawn 6-8 smaller jagged concrete debris chunks with damped spall momentum
+    // Spawn the 3-4 pre-baked role-matched Voronoi structural pieces inheriting parent velocity
     const dir = (impactDir && impactDir.lengthSq && impactDir.lengthSq() > 1e-4)
       ? impactDir.clone().normalize()
       : new THREE.Vector3(0, 0.35, 1).applyQuaternion(comp.quat).normalize();
-    const isCol = (comp.role === 'column_perimeter' || comp.role === 'column_interior');
-    const chunkCount = isCol ? 6 : (comp.role === 'wall_panel' ? 7 : 8);
-    const debris = _spawnFracturedDebrisChunks(comp, hitPoint || comp.pos, dir, chunkCount, { shatter: true });
+    const debris = _spawnFracturedDebrisChunks(comp, ptRef, dir, 0, { shatter: true, baseVel: parentVel });
 
-    const pt = hitPoint || comp.pos;
-    if (typeof fxDebris === 'function') fxDebris(pt.x, pt.y, pt.z, 0x706a64, 16);
-    if (typeof fxSparks === 'function') fxSparks(pt.x, pt.y, pt.z);
+    if (typeof fxDebris === 'function') fxDebris(ptx, pty, ptz, 0x706a64, 16);
+    if (typeof fxSparks === 'function') fxSparks(ptx, pty, ptz);
     if (typeof audioBreak === 'function') audioBreak();
     if (typeof shakeCamera === 'function') shakeCamera(0.24);
 
@@ -1662,22 +2215,26 @@
     const stress = _computeImpactStress(impactSpeed, other.mass, isTkThrown);
     if (stress < 7.5) return;
 
-    const contactPt = new THREE.Vector3(other.position.x, other.position.y, other.position.z);
+    let hx = other.position.x, hy = other.position.y, hz = other.position.z;
     if (contact.ri && contact.bi === other) {
-      contactPt.set(other.position.x + contact.ri.x, other.position.y + contact.ri.y, other.position.z + contact.ri.z);
+      hx += contact.ri.x; hy += contact.ri.y; hz += contact.ri.z;
     } else if (contact.rj && contact.bj === other) {
-      contactPt.set(other.position.x + contact.rj.x, other.position.y + contact.rj.y, other.position.z + contact.rj.z);
+      hx += contact.rj.x; hy += contact.rj.y; hz += contact.rj.z;
     }
-    const dir = new THREE.Vector3(other.velocity.x, other.velocity.y, other.velocity.z);
-    if (dir.lengthSq() < 1e-4) dir.set(asm.building.x - other.position.x, 0, asm.building.z - other.position.z);
-    dir.normalize();
+    let dx = other.velocity.x, dy = other.velocity.y, dz = other.velocity.z;
+    let dl = Math.hypot(dx, dy, dz);
+    if (dl < 1e-4) {
+      dx = asm.building.x - other.position.x; dy = 0; dz = asm.building.z - other.position.z;
+      dl = Math.hypot(dx, dy, dz) || 1;
+    }
+    dx /= dl; dy /= dl; dz /= dl;
 
     _pendingImpacts.push({
       asm,
       comp: null,
       other,
-      hitPoint: contactPt,
-      impactDir: dir,
+      hx, hy, hz,
+      dx, dy, dz,
       impactSpeed,
       stress,
       isTkThrown,
@@ -1739,21 +2296,9 @@
       return;
     }
 
-    // Falling debris from the same collapsing pile: preserve natural gravity fall & tilt mid-air,
-    // and bleed bounce/spin aggressively once near ground/rubble so collapsed piles settle without jitter
+    // Falling debris from the same collapsing pile: preserve full downward crush momentum
+    // (artificial mid-air/contact velocity braking removed so upper slabs hammer lower bays naturally).
     if (comp.state === 'dynamic' && !isTkThrown && !selfTkThrown) {
-      if (comp.body && comp.body.type === CANNON.Body.DYNAMIC) {
-        const gy = comp.assembly ? comp.assembly.gy : 0;
-        const nearGround = comp.pos.y <= gy + comp.halfExtents.y + 0.85;
-        if (nearGround) {
-          comp.body.velocity.scale(0.58, comp.body.velocity);
-          comp.body.angularVelocity.scale(0.56, comp.body.angularVelocity);
-        } else {
-          comp.body.velocity.x *= 0.90;
-          comp.body.velocity.z *= 0.90;
-          if (comp.body.velocity.y > 0) comp.body.velocity.y *= 0.45;
-        }
-      }
       // Only shatter a free-falling concrete panel/column if it slams down VERY hard (> 1.45x threshold)
       const slamStress = _computeImpactStress(impactSpeed, comp.mass, false);
       if (slamStress < comp.stressThreshold * 1.45) return;
@@ -1761,8 +2306,8 @@
         asm: comp.assembly,
         comp,
         other,
-        hitPoint: comp.pos.clone(),
-        impactDir: new THREE.Vector3(0, -1, 0),
+        hx: comp.pos.x, hy: comp.pos.y, hz: comp.pos.z,
+        dx: 0, dy: -1, dz: 0,
         impactSpeed,
         stress: slamStress,
         isTkThrown: false,
@@ -1774,21 +2319,23 @@
     const stress = _computeImpactStress(impactSpeed, impactorMass, isTkThrown || selfTkThrown);
     if (stress < 7.5) return;
 
-    const contactPt = comp.pos.clone();
+    let hx = comp.pos.x, hy = comp.pos.y, hz = comp.pos.z;
     if (other.position) {
-      contactPt.lerp(new THREE.Vector3(other.position.x, other.position.y, other.position.z), 0.35);
+      hx += (other.position.x - hx) * 0.35;
+      hy += (other.position.y - hy) * 0.35;
+      hz += (other.position.z - hz) * 0.35;
     }
     const velSrc = (other.mass > 0 && other.velocity && other.velocity.lengthSquared() > 0.25) ? other.velocity : comp.body.velocity;
-    const dir = new THREE.Vector3(velSrc.x, velSrc.y, velSrc.z);
-    if (dir.lengthSq() < 1e-4) dir.set(0, 0, 1);
-    dir.normalize();
+    let dx = velSrc.x, dy = velSrc.y, dz = velSrc.z;
+    const dl = Math.hypot(dx, dy, dz);
+    if (dl > 1e-4) { dx /= dl; dy /= dl; dz /= dl; } else { dx = 0; dy = 0; dz = 1; }
 
     _pendingImpacts.push({
       asm: comp.assembly,
       comp,
       other,
-      hitPoint: contactPt,
-      impactDir: dir,
+      hx, hy, hz,
+      dx, dy, dz,
       impactSpeed,
       stress,
       isTkThrown: isTkThrown || selfTkThrown,
@@ -1806,7 +2353,9 @@
       const asm = ev.asm;
       if (!asm || asm.rootHeld) continue;
 
-      const comp = ev.comp || _findNearestComponentAt(asm, ev.hitPoint);
+      _vA.set(ev.hx, ev.hy, ev.hz);
+      _vB.set(ev.dx, ev.dy, ev.dz);
+      const comp = ev.comp || _findNearestComponentAt(asm, _vA);
       if (!comp || comp.state === 'broken') continue;
       if (now - comp.lastHitT < 0.08) continue;
 
@@ -1817,21 +2366,37 @@
       }
 
       if (ev.stress >= comp.stressThreshold) {
-        // Above concrete stress threshold -> SHATTER this specific panel/column into smaller debris chunks
-        // and leave its internal rusted steel rebar exposed & bent/sheared at the break point!
-        shatterComponent(comp, ev.hitPoint, ev.impactDir, ev.stress);
+        // Above concrete stress threshold -> SHATTER this specific panel/column into real Voronoi kit pieces
+        shatterComponent(comp, _vA, _vB, ev.stress);
       } else {
         // Below shatter threshold -> apply localized concrete stress damage (darkening/cracking)
         const dmg = ev.stress * 3.2;
-        const imp = ev.impactDir.clone().multiplyScalar(Math.min(7.5, ev.impactSpeed * 0.55));
-        damageComponent(comp, dmg, imp, ev.hitPoint);
+        const imp = _vB.clone().multiplyScalar(Math.min(7.5, ev.impactSpeed * 0.55));
+        damageComponent(comp, dmg, imp, _vA);
       }
     }
   }
 
+  function _removeCompBody(comp) {
+    if (!comp) return;
+    comp.state = 'broken';
+    const prevBody = comp.body;
+    if (prevBody && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+      try { PHYS_WORLD.removeBody(prevBody); } catch (_) {}
+      comp.body = null;
+    }
+    const dynIdx = _dynamicComps.indexOf(comp);
+    if (dynIdx >= 0) _dynamicComps.splice(dynIdx, 1);
+    _writeComponentInstance(comp);
+  }
+
   // Direct external impact hook (called by thrown props / explosions / tests / TK swings)
   function applyImpactToComponent(comp, impactSpeed, impactorMass, hitPoint, impactDir, opts) {
-    if (!comp || comp.state === 'broken') return null;
+    if (!comp) return null;
+    if (typeof STRUCTURAL_GRAPH !== 'undefined' && STRUCTURAL_GRAPH && typeof STRUCTURAL_GRAPH.handleImpact === 'function') {
+      return STRUCTURAL_GRAPH.handleImpact(comp, impactSpeed, impactorMass, hitPoint, impactDir, opts);
+    }
+    if (comp.state === 'broken') return null;
     const isTkThrown = !!(opts && opts.isTkThrown);
     const originId = opts && opts.originBuildingId;
     if (originId && originId !== comp.buildingId && !isTkThrown) {
@@ -1913,8 +2478,6 @@
         }
 
         _breakComponentJoints(comp);
-        const outDir = impulseVec ? impulseVec.clone().normalize() : new THREE.Vector3(0, 1, 0);
-        _spawnFracturedDebrisChunks(comp, hitPoint || comp.pos, outDir, 2);
         const vel = impulseVec ? impulseVec.clone() : new THREE.Vector3(0, 1.5, 0);
         const angVel = new THREE.Vector3(
           (_hash(comp.instIdx * 3) - 0.5) * 4.2,
@@ -1965,19 +2528,32 @@
 
   // Called by LMB TK Grab when player seizes an individual column, wall panel, or slab!
   function ripComponent(comp, hitPoint, hitNormal) {
-    if (!comp || comp.state === 'broken') return null;
+    if (!comp) return null;
+    if (comp.kind === 'graph_subpiece' && typeof STRUCTURAL_GRAPH !== 'undefined' && STRUCTURAL_GRAPH && typeof STRUCTURAL_GRAPH.ripSubPiece === 'function') {
+      return STRUCTURAL_GRAPH.ripSubPiece(comp, hitPoint, hitNormal);
+    }
+    if (comp.state === 'broken') return null;
+    if (comp.state === 'compound' && comp.compoundChunk) {
+      const pt = hitPoint || comp.pos;
+      const n = hitNormal || _up;
+      _splitCompoundChunk(comp.compoundChunk, pt.x, pt.y, pt.z, n.x, n.y, n.z, 0);
+      return comp;
+    }
     _wakeNeighborsAround(comp.pos, comp.halfExtents, comp.body);
     if (comp.state === 'supported') {
       comp.hp = 0;
       _breakComponentJoints(comp);
-      _spawnFracturedDebrisChunks(comp, hitPoint || comp.pos, hitNormal, 3);
       const pop = hitNormal ? hitNormal.clone().multiplyScalar(1.6) : new THREE.Vector3(0, 1.2, 0);
       _activateComponentDynamic(comp, pop, new THREE.Vector3(0.4, 0.3, 0.4));
       if (hitPoint && typeof fxDebris === 'function') fxDebris(hitPoint.x, hitPoint.y, hitPoint.z, 0x6f6a64, 12);
       if (hitPoint && typeof fxSparks === 'function') fxSparks(hitPoint.x, hitPoint.y, hitPoint.z);
       if (typeof audioBreak === 'function') audioBreak();
       if (typeof tkEncounterNoteCollateral === 'function') tkEncounterNoteCollateral(2);
-      evaluateAssemblyStability(comp.assembly);
+      if (typeof STRUCTURAL_GRAPH !== 'undefined' && STRUCTURAL_GRAPH && typeof STRUCTURAL_GRAPH.onComponentDetached === 'function') {
+        STRUCTURAL_GRAPH.onComponentDetached(comp, hitPoint);
+      } else {
+        evaluateAssemblyStability(comp.assembly);
+      }
     }
     return comp;
   }
@@ -2074,10 +2650,7 @@
     asm.rootNode.position.set(rx, ry, rz);
     asm.rootNode.quaternion.copy(rq);
 
-    // Foundation tear dust + sparks + debris chunks at the base
-    if (hitPoint && members.length > 0) {
-      _spawnFracturedDebrisChunks(members[0], new THREE.Vector3(b.x, asm.gy + 0.8, b.z), new THREE.Vector3(0, 1, 0), 3);
-    }
+    // Foundation tear dust + sparks at the base (zero fake pebbles)
     if (typeof fxDebris === 'function') fxDebris(b.x, asm.gy + 1.0, b.z, 0x6f6a64, 24);
     if (typeof fxSparks === 'function') fxSparks(b.x, asm.gy + 0.9, b.z);
     if (typeof audioBreak === 'function') audioBreak();
@@ -2214,10 +2787,6 @@
     }
     _enforceDynamicBodyCap();
 
-    // Spawn a few fractured concrete debris chunks at the live base tear line
-    if (members.length > 0) {
-      _spawnFracturedDebrisChunks(members[0].comp, new THREE.Vector3(rootPos.x, asm.gy + 1.2, rootPos.z), new THREE.Vector3(0, 1, 0), 3);
-    }
     if (typeof fxDebris === 'function') fxDebris(rootPos.x, Math.max(asm.gy + 1.5, rootPos.y * 0.6), rootPos.z, 0x6f6a64, 24);
     if (typeof shakeCamera === 'function') shakeCamera(0.48);
     return { releasedCount };
@@ -2272,9 +2841,6 @@
       }
     }
 
-    if (asm.components.length > 0) {
-      _spawnFracturedDebrisChunks(asm.components[0], hitPoint || new THREE.Vector3(b.x, asm.gy + 2.0, b.z), dir, 3);
-    }
     if (typeof fxDebris === 'function') fxDebris(b.x, asm.gy + 2.5, b.z, 0x6f6a64, 26);
     if (typeof fxSparks === 'function') fxSparks(b.x, asm.gy + 2.0, b.z);
     if (typeof audioBreak === 'function') audioBreak();
@@ -2337,9 +2903,6 @@
           _tintComponentInstance(comp, Math.max(0.58, 0.60 + 0.40 * Math.max(0, comp.hp / comp.maxHp)));
           if (comp.hp <= 0) {
             _breakComponentJoints(comp);
-            if ((comp.instIdx & 1) === 0) {
-              _spawnFracturedDebrisChunks(comp, comp.pos, new THREE.Vector3(dx * invD, 0.4, dz * invD), 2);
-            }
             _activateComponentDynamic(comp, imp, new THREE.Vector3(
               (_hash(comp.instIdx * 5) - 0.5) * 4.0,
               (_hash(comp.instIdx * 9) - 0.5) * 3.0,
@@ -2479,6 +3042,15 @@
             body: comp.body,
           };
         }
+      }
+    }
+
+    // Phase 2b: Raycast pinned & dynamic localized Voronoi sub-pieces from STRUCTURAL_GRAPH
+    if (typeof STRUCTURAL_GRAPH !== 'undefined' && STRUCTURAL_GRAPH && typeof STRUCTURAL_GRAPH.raycastSubPieces === 'function') {
+      const subHit = STRUCTURAL_GRAPH.raycastSubPieces(origin, dir, bestT);
+      if (subHit && subHit.dist < bestT) {
+        bestT = subHit.dist;
+        bestHit = subHit;
       }
     }
 
@@ -2653,9 +3225,6 @@
     }
 
     rec._syncedSleeping = false;
-    body.velocity.x *= airDrag;
-    body.velocity.z *= airDrag;
-    body.angularVelocity.scale(spinDrag, body.angularVelocity);
 
     // Ground / sidewalk contact anchoring + inelastic concrete impact bounce + heavy contact friction
     // Use actual rotated world-space AABB vertical half-extent so upright base columns/walls
@@ -2684,7 +3253,7 @@
         if (typeof fxDebris === 'function') fxDebris(bp.x, groundY + 0.25, bp.z, 0x6c6862, 4);
       }
       if (body.velocity.y < 0) {
-        const rebound = -body.velocity.y * bounceK;
+        const rebound = (Math.abs(body.velocity.y) >= 4.0) ? (-body.velocity.y * bounceK) : 0;
         body.velocity.y = rebound > 0.35 ? rebound : 0;
       }
       // Tall upright columns/walls must keep overturning angular momentum so they
@@ -2746,6 +3315,26 @@
   function despawnBody(body) {
     if (!body || !body.userData) return false;
     const ud = body.userData;
+    if (ud.structCompound) {
+      const ch = ud.structCompound;
+      if (!ch.disposed) {
+        ch.disposed = true;
+        const ci = _compoundChunks.indexOf(ch);
+        if (ci >= 0) _compoundChunks.splice(ci, 1);
+        if (ch.body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+          try { PHYS_WORLD.removeBody(ch.body); } catch (_) {}
+        }
+        ch.body = null;
+        for (let i = 0; i < ch.members.length; i++) {
+          const c = ch.members[i].comp;
+          c.compoundChunk = null;
+          c.body = null;
+          c.state = 'broken';
+          _writeComponentInstance(c);
+        }
+      }
+      return true;
+    }
     if (ud.structComp) {
       const comp = ud.structComp;
       comp.state = 'broken';
@@ -2794,8 +3383,12 @@
     _simTime += stepDt;
     const now = _simTime;
 
-    // 7.0. Process queued high-stress Cannon.js collision impacts safely post-step
+    // 7.0. Process queued high-stress Cannon.js collision impacts & compound splits safely post-step
     _processPendingImpacts();
+    _processPendingCompoundSplits();
+    if (typeof STRUCTURAL_GRAPH !== 'undefined' && STRUCTURAL_GRAPH && typeof STRUCTURAL_GRAPH.update === 'function') {
+      STRUCTURAL_GRAPH.update(stepDt);
+    }
 
     // 7.1. Sync any currently held whole-building root assemblies right after Cannon.js physics steps
     for (let a = 0; a < _assemblies.length; a++) {
@@ -2823,6 +3416,49 @@
       }
     }
     if (releasedScheduled) _enforceDynamicBodyCap();
+
+    // 7a2. Release groaned upper-story compound collapse chunks on schedule
+    for (let i = _pendingCompoundCollapses.length - 1; i >= 0; i--) {
+      const pc = _pendingCompoundCollapses[i];
+      if (now >= pc.releaseAt) {
+        _pendingCompoundCollapses.splice(i, 1);
+        _activateCompoundChunk(pc);
+      }
+    }
+
+    // 7a3. Sync active compound upper-story collapse chunks to InstancedMesh pools (zero allocs)
+    for (let i = _compoundChunks.length - 1; i >= 0; i--) {
+      const ch = _compoundChunks[i];
+      if (ch.disposed || !ch.body) { _compoundChunks.splice(i, 1); continue; }
+      const body = ch.body;
+      const bp = body.position, bq = body.quaternion;
+      if (!_isFiniteCoord(bp.x) || !_isFiniteCoord(bp.y) || !_isFiniteCoord(bp.z) ||
+          !_isFiniteCoord(bq.x) || !_isFiniteCoord(bq.y) || !_isFiniteCoord(bq.z) || !_isFiniteCoord(bq.w) ||
+          (bq.x === 0 && bq.y === 0 && bq.z === 0 && bq.w === 0)) {
+        _compoundChunks.splice(i, 1);
+        continue;
+      }
+      const oob = (body.type === CANNON.Body.DYNAMIC)
+        ? _dampAndSleepBody(ch, body, ch.halfExtents, stepDt, 1, 1, COMP_SLEEP_SPEED, 0.02, now)
+        : false;
+      if (oob || bp.y < -20.0) {
+        despawnBody(body);
+        continue;
+      }
+      const isSleeping = (body.sleepState === CANNON.Body.SLEEPING);
+      if (isSleeping && ch._syncedSleeping) continue;
+      _pos.set(bp.x, bp.y, bp.z);
+      _quat.set(bq.x, bq.y, bq.z, bq.w);
+      for (let mi = 0; mi < ch.members.length; mi++) {
+        const m = ch.members[mi];
+        const c = m.comp;
+        if (c.state === 'broken') continue;
+        c.pos.copy(m.relPos).applyQuaternion(_quat).add(_pos);
+        c.quat.copy(_quat).multiply(m.relQuat);
+        _writeComponentInstance(c);
+      }
+      ch._syncedSleeping = isSleeping;
+    }
 
     // 7b. Sync dynamic Cannon.js structural bodies back into the InstancedMesh pools
     const compAirDrag = Math.exp(-stepDt * 0.12);
@@ -2855,7 +3491,7 @@
 
       let oob = false;
       if (body.type === CANNON.Body.DYNAMIC) {
-        oob = _dampAndSleepBody(comp, body, comp.halfExtents, stepDt, compAirDrag, compSpinDrag, COMP_SLEEP_SPEED, 0.10, now);
+        oob = _dampAndSleepBody(comp, body, comp.halfExtents, stepDt, compAirDrag, compSpinDrag, COMP_SLEEP_SPEED, 0.02, now);
       }
 
       if (oob || bp.y < -20.0) {
@@ -2951,7 +3587,7 @@
 
       let oob = false;
       if (body.type === CANNON.Body.DYNAMIC) {
-        oob = _dampAndSleepBody(db, body, db.halfExtents, stepDt, debAirDrag, debSpinDrag, DEBRIS_SLEEP_SPEED, 0.10, now);
+        oob = _dampAndSleepBody(db, body, db.halfExtents, stepDt, debAirDrag, debSpinDrag, DEBRIS_SLEEP_SPEED, 0.02, now);
       }
       if (oob || bp.y < -20.0) {
         despawnBody(body);
@@ -2992,17 +3628,11 @@
       const frac = Math.min(1, db.fadeT / RUBBLE_FADE_DUR);
       if (frac >= 1) {
         if (db.mesh && db.mesh.parent) db.mesh.parent.remove(db.mesh);
-        if (db._fadeMat) {
-          try { db._fadeMat.dispose(); } catch (_) {}
-          db._fadeMat = null;
-        }
         _fadingDebris.splice(i, 1);
-      } else {
-        const s = Math.max(0.05, 1 - frac * 0.65);
-        if (db.mesh && db._baseScale) {
-          db.mesh.scale.set(db._baseScale.x * s, db._baseScale.y * s, db._baseScale.z * s);
-        }
-        if (db._fadeMat) db._fadeMat.opacity = Math.max(0, 1 - frac);
+      } else if (db.mesh && db._baseScale) {
+        const s = Math.max(0.03, 1 - frac * 0.97);
+        db.mesh.scale.set(db._baseScale.x * s, db._baseScale.y * s, db._baseScale.z * s);
+        db.mesh.position.y = (db._baseY || db.mesh.position.y) - frac * 0.35;
       }
     }
   }
@@ -3038,7 +3668,6 @@
     for (let i = 0; i < _fadingDebris.length; i++) {
       const db = _fadingDebris[i];
       if (db.mesh && db.mesh.parent) db.mesh.parent.remove(db.mesh);
-      if (db._fadeMat) { try { db._fadeMat.dispose(); } catch (_) {} db._fadeMat = null; }
     }
     _fadingDebris.length = 0;
     _fadingComps.length = 0;
@@ -3108,10 +3737,40 @@
       _pools = null;
     }
 
-    if (_debrisGeo) {
-      try { _debrisGeo.dispose(); } catch (_) {}
-      _debrisGeo = null;
+    for (let i = _compoundChunks.length - 1; i >= 0; i--) {
+      const ch = _compoundChunks[i];
+      ch.disposed = true;
+      if (ch.body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+        try { PHYS_WORLD.removeBody(ch.body); } catch (_) {}
+      }
+      ch.body = null;
     }
+    _compoundChunks.length = 0;
+    _pendingCompoundCollapses.length = 0;
+    _pendingCompoundSplits.length = 0;
+
+    if (_fractureKits) {
+      for (const k of ['wall_panel', 'slab', 'column']) {
+        const list = _fractureKits[k];
+        if (!list) continue;
+        for (let i = 0; i < list.length; i++) {
+          if (list[i] && list[i].geo && list[i].geo.dispose) {
+            try { list[i].geo.dispose(); } catch (_) {}
+          }
+        }
+      }
+      _fractureKits = null;
+    }
+    _shardExtMatCache.forEach((arr) => {
+      const m = arr && arr[0];
+      if (m && m !== _debrisMat) {
+        if (typeof MAT_PIPELINE_SYNC_MATS !== 'undefined' && MAT_PIPELINE_SYNC_MATS) {
+          MAT_PIPELINE_SYNC_MATS.delete(m);
+        }
+        try { m.dispose(); } catch (_) {}
+      }
+    });
+    _shardExtMatCache.clear();
     if (_debrisMat) {
       if (typeof MAT_PIPELINE_SYNC_MATS !== 'undefined' && MAT_PIPELINE_SYNC_MATS) {
         MAT_PIPELINE_SYNC_MATS.delete(_debrisMat);
@@ -3129,6 +3788,9 @@
 
   function restoreAssembly(asm) {
     if (!asm) return false;
+    if (typeof STRUCTURAL_GRAPH !== 'undefined' && STRUCTURAL_GRAPH && typeof STRUCTURAL_GRAPH.clearAssembly === 'function') {
+      STRUCTURAL_GRAPH.clearAssembly(asm);
+    }
     if (typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
       if (asm.rootBody) {
         try { PHYS_WORLD.removeBody(asm.rootBody); } catch (_) {}
@@ -3141,12 +3803,27 @@
       asm.rootNode.position.copy(asm.initRootPos);
       asm.rootNode.quaternion.copy(asm.initRootQuat);
     }
+    for (let i = _compoundChunks.length - 1; i >= 0; i--) {
+      const ch = _compoundChunks[i];
+      if (ch.assembly === asm) {
+        ch.disposed = true;
+        if (ch.body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+          try { PHYS_WORLD.removeBody(ch.body); } catch (_) {}
+        }
+        ch.body = null;
+        _compoundChunks.splice(i, 1);
+      }
+    }
+    for (let i = _pendingCompoundCollapses.length - 1; i >= 0; i--) {
+      if (_pendingCompoundCollapses[i].asm === asm) _pendingCompoundCollapses.splice(i, 1);
+    }
     for (let ci = 0; ci < asm.components.length; ci++) {
       const c = asm.components[ci];
-      if (c.body && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
+      if (c.body && !c.compoundChunk && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
         try { PHYS_WORLD.removeBody(c.body); } catch (_) {}
-        c.body = null;
       }
+      c.compoundChunk = null;
+      c.body = null;
       const di = _dynamicComps.indexOf(c);
       if (di >= 0) _dynamicComps.splice(di, 1);
       c.state = 'supported';
@@ -3224,6 +3901,9 @@
   }
 
   function resetStructuralAssemblies() {
+    if (typeof STRUCTURAL_GRAPH !== 'undefined' && STRUCTURAL_GRAPH && typeof STRUCTURAL_GRAPH.reset === 'function') {
+      STRUCTURAL_GRAPH.reset();
+    }
     for (let a = 0; a < _assemblies.length; a++) {
       restoreAssembly(_assemblies[a]);
     }
@@ -3264,6 +3944,25 @@
     getJointRebarStubs: () => _jointRebarStubs,
     getRebarPickables: () => _rebarPickables,
     getDebrisPickables: () => _debrisPickables,
+    _internal: {
+      activateComponentDynamic: _activateComponentDynamic,
+      breakComponentJoints: _breakComponentJoints,
+      writeComponentInstance: _writeComponentInstance,
+      tintComponentInstance: _tintComponentInstance,
+      getShardMaterialsForComp: _getShardMaterialsForComp,
+      getDynRoot: _ensureDynRoot,
+      clipUnitSquareVoronoi: _clipUnitSquareVoronoi,
+      buildSingleVoronoiCellGeo: _buildSingleVoronoiCellGeo,
+      promoteAssemblyToPhysics,
+      evictBuildingSpatial: _evictBuildingSpatial,
+      enforceDynamicBodyCap: _enforceDynamicBodyCap,
+      dampAndSleepBody: _dampAndSleepBody,
+      raycastOBB: _raycastOBB,
+      computeImpactStress: _computeImpactStress,
+      spawnFracturedDebrisChunks: _spawnFracturedDebrisChunks,
+      wakeNeighborsAround: _wakeNeighborsAround,
+      removeCompBody: _removeCompBody,
+    },
   };
 
   global.STRUCTURAL_ASSEMBLIES = api;

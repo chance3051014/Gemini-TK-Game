@@ -98,18 +98,31 @@ function mat(key, make) {
 // spin/slide naturally, tip flat onto faces instead of balancing on edges,
 // and settle cleanly to full sleep without micro-jitter.
 const PHYS_DEFAULTS = {
-  linearDamping: 0.18,
-  angularDamping: 0.42,
+  linearDamping: 0.04,
+  angularDamping: 0.18,
   sleepSpeedLimit: 0.22,
   sleepTimeLimit: 0.65,
-  friction: 0.72,
-  restitution: 0.08,
-  groundBounce: 0.10,
+  friction: 0.82,
+  restitution: 0.02,
+  groundBounce: 0.02,
   groundBounceMinVy: 2.8,
 };
 
-function applyDynamicBodyDefaults(b) {
-  if (!b || b._customPhysics) return b;
+function applyDynamicBodyDefaults(b, opts) {
+  if (!b) return b;
+  if (opts && typeof opts === 'object') {
+    b._customPhysics = true;
+    b.linearDamping = opts.linearDamping !== undefined ? opts.linearDamping : PHYS_DEFAULTS.linearDamping;
+    b.angularDamping = opts.angularDamping !== undefined ? opts.angularDamping : PHYS_DEFAULTS.angularDamping;
+    b.sleepSpeedLimit = opts.sleepSpeedLimit !== undefined ? opts.sleepSpeedLimit : PHYS_DEFAULTS.sleepSpeedLimit;
+    b.sleepTimeLimit = opts.sleepTimeLimit !== undefined ? opts.sleepTimeLimit : PHYS_DEFAULTS.sleepTimeLimit;
+    if (b.collisionFilterMask === 1) b.collisionFilterMask = -1;
+    return b;
+  }
+  if (b._customPhysics) {
+    if (b.collisionFilterMask === 1) b.collisionFilterMask = -1;
+    return b;
+  }
   b.linearDamping = PHYS_DEFAULTS.linearDamping;
   b.angularDamping = PHYS_DEFAULTS.angularDamping;
   b.sleepSpeedLimit = PHYS_DEFAULTS.sleepSpeedLimit;
@@ -1022,7 +1035,7 @@ function stepPhysicsStability(dt) {
   _gvFrameStamp++;
   const dts = Math.min(dt || 1 / 60, 0.05);
   const bodies = PHYS_WORLD.bodies;
-  const ramp = Math.exp(-4.5 * dts);
+  const ramp = Math.exp(-3.5 * dts);
   const DYNAMIC = CANNON.Body.DYNAMIC;
   const SLEEPING = CANNON.Body.SLEEPING;
   const toDespawn = _gvToDespawn;
@@ -1083,8 +1096,8 @@ function stepPhysicsStability(dt) {
           av.z += sup.alignZ * 6.0 * dts;
         }
       }
-    } else if (Math.abs(v.y) < 0.25) {
-      // Smooth low-speed settle ramp when flat on a verified support surface
+    } else if (gv.supported && Math.abs(v.y) < 0.18) {
+      // Smooth low-speed settle ramp only when flat on a verified support surface (zero free-flight drag)
       v.x *= ramp; v.z *= ramp;
       av.x *= ramp; av.y *= ramp; av.z *= ramp;
     }
@@ -1412,27 +1425,44 @@ function initWorld() {
   PHYS_WORLD.allowSleep = true;
   if (typeof CANNON.GSSolver === 'function') {
     const gs = new CANNON.GSSolver();
-    gs.iterations = 8;
-    gs.tolerance = 0.008;
+    gs.iterations = 10;
+    gs.tolerance = 0.004;
+    const _gsKeepEqs = [];
+    const _gsFricEqs = [];
     const _origGsSolve = gs.solve.bind(gs);
     gs.solve = function (dt, world) {
       const eqs = this.equations;
-      // Cap equations to 2400 to maintain a strict < 8ms solver budget even during massive collapses
+      // Cap equations to 2400 while ALWAYS prioritizing normal ContactEquation/constraint rows
+      // over FrictionEquation rows so slabs never fall through floors during heavy collapses.
       if (eqs.length > 2400) {
-        eqs.length = 2400;
+        _gsKeepEqs.length = 0;
+        _gsFricEqs.length = 0;
+        const FricCtor = CANNON.FrictionEquation;
+        for (let i = 0; i < eqs.length; i++) {
+          const eq = eqs[i];
+          if (FricCtor && eq instanceof FricCtor) _gsFricEqs.push(eq);
+          else _gsKeepEqs.push(eq);
+        }
+        eqs.length = 0;
+        const keepLim = Math.min(2400, _gsKeepEqs.length);
+        for (let i = 0; i < keepLim; i++) eqs.push(_gsKeepEqs[i]);
+        const fricLim = Math.min(2400 - eqs.length, _gsFricEqs.length);
+        for (let i = 0; i < fricLim; i++) eqs.push(_gsFricEqs[i]);
+        _gsKeepEqs.length = 0;
+        _gsFricEqs.length = 0;
       }
       return _origGsSolve(dt, world);
     };
     PHYS_WORLD.solver = gs;
   }
   PHYS_WORLD.quatNormalizeFast = true;
-  PHYS_WORLD.quatNormalizeSkip = 2;
+  PHYS_WORLD.quatNormalizeSkip = 0;
   PHYS_WORLD.defaultContactMaterial.friction = PHYS_DEFAULTS.friction;
   PHYS_WORLD.defaultContactMaterial.restitution = PHYS_DEFAULTS.restitution;
-  PHYS_WORLD.defaultContactMaterial.contactEquationStiffness = 1e7;
-  PHYS_WORLD.defaultContactMaterial.contactEquationRelaxation = 4;
-  PHYS_WORLD.defaultContactMaterial.frictionEquationStiffness = 1e7;
-  PHYS_WORLD.defaultContactMaterial.frictionEquationRelaxation = 4;
+  PHYS_WORLD.defaultContactMaterial.contactEquationStiffness = 5e6;
+  PHYS_WORLD.defaultContactMaterial.contactEquationRelaxation = 5;
+  PHYS_WORLD.defaultContactMaterial.frictionEquationStiffness = 5e6;
+  PHYS_WORLD.defaultContactMaterial.frictionEquationRelaxation = 5;
 
   buildFarShell();
   if (!(typeof WORLD_CLEAN_SLATE !== 'undefined' && WORLD_CLEAN_SLATE)) initMinimap();

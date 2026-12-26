@@ -65,11 +65,13 @@ function initPlayer() {
     }
     if (!e.repeat && !player.dead && document.pointerLockElement === canvas &&
         (typeof playerControlActive !== 'function' || playerControlActive())) {
-      if (e.code === 'Digit6') fpEquipWeapon(fpWeapon && fpWeapon.desired === 'gun' ? 'none' : 'gun');
-      else if (e.code === 'Digit7') fpEquipWeapon(fpWeapon && fpWeapon.desired === 'club' ? 'none' : 'club');
-      else if (e.code === 'KeyX') fpCycleWeapon();
-      else if (e.code === 'KeyV') fpTriggerWeaponAttack();
-      else if (e.code === 'KeyC' && !player.hover) player.crouched = !player.crouched;
+      if (e.code === 'KeyX') {
+        if (typeof invCycleHotbar === 'function') invCycleHotbar(1);
+        else fpCycleWeapon();
+      } else if (e.code === 'KeyV') {
+        if (fpWeapon && fpWeapon.desired === 'gun') fpGunBash();
+        else fpEquipWeapon('gun');
+      } else if (e.code === 'KeyC' && !player.hover) player.crouched = !player.crouched;
     }
   });
   window.addEventListener('keyup', (e) => { keys[e.code] = false; });
@@ -226,7 +228,7 @@ function updatePlayer(dt, time) {
   player.vel.z += player.trac.z * dt;
   if (player.grounded && keys['Space']) {
     player.crouched = false;
-    player.vel.y = JUMP_VEL;
+    player.vel.y = JUMP_VEL * 0.82;
     player.grounded = false;
     const _rfJ = (typeof weather !== 'undefined' && weather) ? (weather.rainF || 0) : 0;
     audioStep(_playerSurface(false), { speed: 6.5, crouch: false, sprint: false, rainF: _rfJ });
@@ -560,6 +562,18 @@ function updateCamera(dt, time) {
 
   camera.position.set(player.pos.x, player.pos.y + eyeH + bob, player.pos.z);
   camera.rotation.set(player.pitch, player.yaw, 0);
+
+  // Subtle forward lunge/dip camera motion during Slot [6] sledgehammer swings
+  if (typeof Sledgehammer !== 'undefined' && typeof Sledgehammer.getCameraOffset === 'function') {
+    const co = Sledgehammer.getCameraOffset();
+    if (Math.abs(co.fwd) + Math.abs(co.dip) + Math.abs(co.pitch) + Math.abs(co.roll) > 0.0002) {
+      camera.position.x -= Math.sin(player.yaw) * co.fwd;
+      camera.position.z -= Math.cos(player.yaw) * co.fwd;
+      camera.position.y += co.dip;
+      camera.rotation.x += co.pitch;
+      camera.rotation.z += co.roll;
+    }
+  }
 
   // hover FX — energy shimmer underfoot + speed motes streaming behind
   if (player.hover) {
@@ -2173,19 +2187,20 @@ function _buildFpClubModel(mats) {
 
 function initViewmodel() {
   scene.add(camera); // camera children (arms) must be in the scene graph
-  const mats = _buildRebelHandMaterials();
+  const useHP = typeof HandPoses !== 'undefined' && HandPoses && HandPoses.buildMaterials && HandPoses.buildArmRig;
+  const mats = useHP ? HandPoses.buildMaterials() : _buildRebelHandMaterials();
   gloveMat = mats.leather;
   vmGlowMat = mats.glow;
 
-  // ---- Camera-attached first-person organic SkinnedMesh rebel hands ----
+  // ---- Camera-attached first-person articulated hand rig (rebuilt via HandPoses) ----
   vmGroup = new THREE.Group();
   vmGroup.name = 'rebelHandsMount';
   vmActionRoot = new THREE.Group();
   vmActionRoot.name = 'rebelHandsActionRoot';
   vmGroup.add(vmActionRoot);
 
-  const armL = _buildRebelSkinnedArm(-1, mats);
-  const armR = _buildRebelSkinnedArm( 1, mats);
+  const armL = useHP ? HandPoses.buildArmRig(-1, mats) : _buildRebelSkinnedArm(-1, mats);
+  const armR = useHP ? HandPoses.buildArmRig( 1, mats) : _buildRebelSkinnedArm( 1, mats);
   vmActionRoot.add(armL.shoulder, armR.shoulder);
   vmArmL = armL.shoulder;
   vmArmR = armR.shoulder;
@@ -2205,12 +2220,21 @@ function initViewmodel() {
   const clubModel = _buildFpClubModel(weaponMats);
   weaponGripPivot.add(gunModel.root, clubModel.root);
 
+  // Mount Slot [6] Sledgehammer directly in vmActionRoot (same space as armL/armR)
+  // so HandPoses can lock BOTH hands onto its moving gripRight / gripLeft shaft markers.
+  const sledgeModel = (typeof Sledgehammer !== 'undefined' && typeof Sledgehammer.buildModel === 'function')
+    ? Sledgehammer.buildModel()
+    : null;
+  if (sledgeModel) vmActionRoot.add(sledgeModel);
+
   fpWeapon = {
     pivot: weaponGripPivot,
+    sledgePivot: sledgeModel,
+    sledge: sledgeModel,
     mats: weaponMats,
     gun: gunModel,
     club: clubModel,
-    desired: 'none',       // 'none' | 'gun' | 'club'
+    desired: 'none',       // 'none' | 'gun' | 'sledge' | 'club'
     active: 'none',        // currently mounted visible weapon
     lastEquipped: 'gun',
     equipW: 0,             // 0 = holstered, 1 = fully raised
@@ -2233,13 +2257,20 @@ function initViewmodel() {
     muzzleT: 0,
     muzzleDur: 0.065,
     triggerPull: 0,
-    // Club melee wind-up / strike / follow-through arc
+    // Club melee wind-up / strike / follow-through arc (retired from hotbar)
     swingActive: false,
     swingT: 0,
     swingDur: 0.44,
     swingHitDone: false,
     swingDir: 1,           // alternates +1 / -1 subtle combo arc
     swingPhase: 'idle',    // 'idle' | 'windup' | 'strike' | 'followthrough'
+    // Sidearm close-range bash ([V] while holding Slot [5])
+    bashActive: false,
+    bashT: 0,
+    bashDur: 0.32,
+    bashCd: 0,
+    bashHitDone: false,
+    bashPulse: 0,
   };
 
   fpHands = {
@@ -2274,10 +2305,20 @@ function initViewmodel() {
   };
 
   vmGroup.visible = false; // hidden until gameplay starts
+  // Place all viewmodel renderables on layer 1 so postfx.js draws them in a dedicated
+  // depth-cleared pass (near=0.01, far=10) with zero camera.near or wall clipping.
+  vmGroup.traverse((o) => {
+    if (o.isMesh || o.isSprite || o.isPoints || o.isLine) {
+      o.layers.set(1);
+      o.frustumCulled = false;
+    }
+  });
   camera.add(vmGroup);
   // Apply canonical resting skeleton pose immediately so frame 0 is clean
-  _fpApplyArmRig(armL, 0, 0);
-  _fpApplyArmRig(armR, 0, 0);
+  if (!useHP) {
+    _fpApplyArmRig(armL, 0, 0);
+    _fpApplyArmRig(armR, 0, 0);
+  }
 
   // ---- lower body & head: yaw-only rig so looking down reveals real legs ----
   const skin = mats.skin;
@@ -2408,21 +2449,27 @@ const _wpHitPt = new THREE.Vector3();
 
 function fpEquipWeapon(kind) {
   if (!fpWeapon) return false;
-  const k = (kind === 'gun' || kind === 'club') ? kind : 'none';
+  const k = (kind === 'gun' || kind === 'sledge') ? kind : 'none';
   if (k !== 'none' && typeof invUnequipGravel === 'function') invUnequipGravel();
   if (k !== 'none' && typeof invUnequipShield === 'function') invUnequipShield();
   if (k !== 'none' && typeof invUnequipDebrisBall === 'function') invUnequipDebrisBall();
-  if (fpWeapon.desired === k && fpWeapon.active === k && fpWeapon.transition === 'idle') return false;
+  if (fpWeapon.desired === k && fpWeapon.active === k && fpWeapon.transition === 'idle') {
+    if (typeof Sledgehammer !== 'undefined') Sledgehammer.equip(k === 'sledge');
+    if (typeof uiRefreshHotbar === 'function') uiRefreshHotbar();
+    return false;
+  }
   fpWeapon.desired = k;
   if (k !== 'none') fpWeapon.lastEquipped = k;
   fpWeapon.swingActive = false;
   fpWeapon.swingPhase = 'idle';
+  fpWeapon.bashActive = false;
+  fpWeapon.bashPulse = 0;
 
   if (fpWeapon.active === 'none' && k !== 'none') {
     fpWeapon.active = k;
     fpWeapon.transition = 'drawing';
     fpWeapon.transT = 0;
-    fpWeapon.transDur = 0.25;
+    fpWeapon.transDur = k === 'sledge' ? 0.28 : 0.25;
   } else if (fpWeapon.active === k && k !== 'none') {
     fpWeapon.transition = 'drawing';
     fpWeapon.transT = fpWeapon.equipW * 0.22;
@@ -2433,20 +2480,20 @@ function fpEquipWeapon(kind) {
     fpWeapon.transDur = 0.20;
   }
 
-  if (typeof audioWeaponEquip === 'function') audioWeaponEquip(k);
+  if (typeof Sledgehammer !== 'undefined') Sledgehammer.equip(k === 'sledge');
+  if (typeof audioWeaponEquip === 'function') audioWeaponEquip(k === 'sledge' ? 'club' : k);
   if (typeof uiToast === 'function') {
-    if (k === 'gun') uiToast('SIDEARM EQUIPPED', 'LMB / V fire · 6/X holster · TK auto-tucks');
-    else if (k === 'club') uiToast('WAR CLUB EQUIPPED', 'LMB / V swing · 7/X holster · TK auto-tucks');
+    if (k === 'gun') uiToast('SIDEARM EQUIPPED', 'LMB fire · V bash · 5/X holster · TK auto-tucks');
+    else if (k === 'sledge') uiToast('SLEDGEHAMMER EQUIPPED', 'LMB swing · RMB overhead slam · 6/X holster');
     else uiToast('WEAPON HOLSTERED', 'telekinesis hands ready');
   }
+  if (typeof uiRefreshHotbar === 'function') uiRefreshHotbar();
   return true;
 }
 
 function fpCycleWeapon() {
   if (!fpWeapon) return 'none';
-  const order = ['none', 'gun', 'club'];
-  const idx = order.indexOf(fpWeapon.desired);
-  const next = order[(idx + 1) % order.length];
+  const next = fpWeapon.desired === 'gun' ? 'sledge' : (fpWeapon.desired === 'sledge' ? 'none' : 'gun');
   fpEquipWeapon(next);
   return next;
 }
@@ -2457,7 +2504,7 @@ function fpWeaponCanFireOnLMB() {
   return true;
 }
 
-function fpTriggerWeaponAttack() {
+function fpTriggerWeaponAttack(mode) {
   if (!fpWeapon || player.dead) return false;
   if (fpWeapon.desired === 'none') {
     fpEquipWeapon(fpWeapon.lastEquipped || 'gun');
@@ -2465,6 +2512,7 @@ function fpTriggerWeaponAttack() {
   }
   if (fpWeapon.active !== fpWeapon.desired || fpWeapon.equipW < 0.65 || fpWeapon.tkTuck > 0.35) return false;
   if (fpWeapon.active === 'gun') return fpFireGun();
+  if (fpWeapon.active === 'sledge' && typeof Sledgehammer !== 'undefined') return Sledgehammer.startSwing(mode || 'horizontal');
   if (fpWeapon.active === 'club') return fpSwingClub();
   return false;
 }
@@ -2717,6 +2765,108 @@ function fpSwingClub() {
   fpWeapon.swingHitDone = false;
   fpWeapon.swingDir = -fpWeapon.swingDir; // alternate slight diagonal angle
   fpWeapon.swingPhase = 'windup';
+  if (typeof audioClubSwing === 'function') audioClubSwing();
+  return true;
+}
+
+function _fpGunBashHitCheck() {
+  if (typeof camera === 'undefined' || !camera) return 0;
+  camera.getWorldPosition(_wpRayOrigin);
+  camera.getWorldDirection(_wpRayDir);
+  const reach = 2.65;
+  let hits = 0;
+
+  if (typeof enemies !== 'undefined' && Array.isArray(enemies)) {
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (!e || e.dead || !e.body) continue;
+      const bp = e.body.position;
+      const dx = bp.x - _wpRayOrigin.x;
+      const dy = (bp.y + 0.1) - _wpRayOrigin.y;
+      const dz = bp.z - _wpRayOrigin.z;
+      const d = Math.hypot(dx, dy, dz);
+      if (d > reach || d < 0.01) continue;
+      const dot = (dx * _wpRayDir.x + dy * _wpRayDir.y + dz * _wpRayDir.z) / d;
+      if (dot < 0.45) continue;
+      _wpHitPt.set(bp.x, bp.y + 0.2, bp.z);
+      if (typeof enemyPush === 'function') {
+        enemyPush(e, _wpRayDir.x * 9.5, 2.8, _wpRayDir.z * 9.5, 24, _wpHitPt);
+      } else if (typeof damageEnemy === 'function') {
+        damageEnemy(e, 24, _wpHitPt);
+      }
+      e.attackCd = Math.max(e.attackCd || 0, 0.85);
+      if (typeof fxImpact === 'function') fxImpact(_wpHitPt.x, _wpHitPt.y, _wpHitPt.z, 12);
+      if (typeof uiHitMarker === 'function') uiHitMarker(!!e.dead);
+      if (typeof triggerHitStop === 'function') triggerHitStop(0.032);
+      hits++;
+    }
+  }
+
+  if (typeof cars !== 'undefined' && Array.isArray(cars)) {
+    for (let i = 0; i < cars.length; i++) {
+      const car = cars[i];
+      if (!car || car.dead || !car.body) continue;
+      const bp = car.body.position;
+      const dx = bp.x - _wpRayOrigin.x, dy = bp.y - _wpRayOrigin.y, dz = bp.z - _wpRayOrigin.z;
+      const d = Math.hypot(dx, dy, dz);
+      if (d > reach + 1.2 || d < 0.01) continue;
+      const dot = (dx * _wpRayDir.x + dy * _wpRayDir.y + dz * _wpRayDir.z) / d;
+      if (dot < 0.42) continue;
+      _wpHitPt.set(bp.x, bp.y + 0.35, bp.z);
+      if (typeof damageCar === 'function') damageCar(car, 12, _wpHitPt);
+      if (typeof fxSparks === 'function') fxSparks(_wpHitPt.x, _wpHitPt.y, _wpHitPt.z);
+      if (typeof uiHitMarker === 'function') uiHitMarker(!!car.dead);
+      hits++;
+    }
+  }
+
+  if (typeof propBodies !== 'undefined' && Array.isArray(propBodies)) {
+    for (let i = 0; i < propBodies.length; i++) {
+      const rec = propBodies[i];
+      if (!rec || rec.dead || !rec.body) continue;
+      const bp = rec.body.position;
+      const dx = bp.x - _wpRayOrigin.x, dy = bp.y - _wpRayOrigin.y, dz = bp.z - _wpRayOrigin.z;
+      const d = Math.hypot(dx, dy, dz);
+      if (d > reach + (rec.radius || 0.4) || d < 0.01) continue;
+      const dot = (dx * _wpRayDir.x + dy * _wpRayDir.y + dz * _wpRayDir.z) / d;
+      if (dot < 0.45) continue;
+      const b = rec.body;
+      if (typeof b.wakeUp === 'function') b.wakeUp();
+      const imp = Math.min(14, 130 / Math.max(8, b.mass || 12));
+      b.velocity.x += _wpRayDir.x * imp;
+      b.velocity.y += Math.max(1.8, _wpRayDir.y * imp + 1.6);
+      b.velocity.z += _wpRayDir.z * imp;
+      if (typeof fxImpact === 'function') fxImpact(bp.x, bp.y, bp.z, 10);
+      hits++;
+    }
+  }
+
+  if (hits > 0) {
+    shakeCamera(0.13);
+    if (typeof audioClubHit === 'function') audioClubHit(false);
+    else if (typeof audioBreak === 'function') audioBreak();
+  }
+  return hits;
+}
+
+function fpGunBash() {
+  if (!fpWeapon || player.dead) return false;
+  if (fpWeapon.active !== 'gun' || fpWeapon.equipW < 0.55 || fpWeapon.tkTuck > 0.35) return false;
+  if (fpWeapon.bashCd > 0 || fpWeapon.bashActive) return false;
+  fpWeapon.bashActive = true;
+  fpWeapon.bashT = 0;
+  fpWeapon.bashCd = 0.55;
+  fpWeapon.bashHitDone = false;
+  fpWeapon.bashPulse = 0;
+  if (player.grounded && typeof camera !== 'undefined' && camera) {
+    camera.getWorldDirection(_wpRayDir);
+    const fl = Math.hypot(_wpRayDir.x, _wpRayDir.z);
+    if (fl > 1e-4) {
+      player.vel.x += (_wpRayDir.x / fl) * 4.2;
+      player.vel.z += (_wpRayDir.z / fl) * 4.2;
+    }
+  }
+  _fpSpr.kickV += 5.5;
   if (typeof audioClubSwing === 'function') audioClubSwing();
   return true;
 }
@@ -3041,6 +3191,18 @@ function getFpPalmWorldPos(side, out) {
   return dst;
 }
 
+// Pre-allocated scratch payload passed to HandPoses.update() (zero per-frame GC)
+const _hpState = {
+  left: null, right: null, time: 0,
+  activeSlot: 0, gravelVariant: 'scatter', shieldState: 'idle',
+  debrisBallRatio: 0, massPinPulse: 0,
+  tkHolding: false, grabState: 'idle', heldMassRatio: 0, tkCharge01: 0,
+  weaponPoseW: 0, weaponActive: 'none',
+  gunTriggerPull: 0, gunFireRec: 0, gunFirePitch: 0, gunBashPulse: 0,
+  swing: 0, idleSway: 0, sprint: 0, hover: 0,
+  actionActive: false, actionName: 'idle', actionU: 0, actionStrength: 1,
+};
+
 function fpUpdateRebelHands(dt, swing, sprintK, idleSway, time) {
   if (!fpHands) return;
   const h = Math.min(Math.max(dt || 0.016, 0.001), 0.05);
@@ -3157,6 +3319,7 @@ function fpUpdateRebelHands(dt, swing, sprintK, idleSway, time) {
   let wpArmDelta = null;
   if (wp) {
     if (wp.fireCd > 0) wp.fireCd = Math.max(0, wp.fireCd - h);
+    if (wp.bashCd > 0) wp.bashCd = Math.max(0, wp.bashCd - h);
     if (wp.triggerPull > 0) wp.triggerPull = Math.max(0, wp.triggerPull - h * 9.5);
 
     // 1) Equip / holster transition state machine
@@ -3282,33 +3445,54 @@ function fpUpdateRebelHands(dt, swing, sprintK, idleSway, time) {
       }
     }
 
+    // 4b) Sidearm close-range bash envelope ([V] while holding gun)
+    let bashP = 0;
+    if (wp.bashActive) {
+      wp.bashT += h;
+      const bu = Math.min(1, wp.bashT / Math.max(0.05, wp.bashDur));
+      bashP = _fpBell(bu, 0.36);
+      if (!wp.bashHitDone && bu >= 0.32) {
+        wp.bashHitDone = true;
+        _fpGunBashHitCheck();
+      }
+      if (bu >= 1) {
+        wp.bashActive = false;
+        wp.bashT = 0;
+        bashP = 0;
+      }
+    }
+    wp.bashPulse = bashP;
+
     // 5) Compute effective weapon pose blend & apply local weaponGripPivot transform
     wpPoseW = wp.equipW * (1 - wp.tkTuck);
     bl.weaponPose = wpPoseW;
 
     const showVis = wp.active !== 'none' && wpPoseW > 0.08;
     if (wp.gun && wp.gun.root) wp.gun.root.visible = showVis && wp.active === 'gun';
-    if (wp.club && wp.club.root) wp.club.root.visible = showVis && wp.active === 'club';
+    if (wp.club && wp.club.root) wp.club.root.visible = false;
+    if (typeof Sledgehammer !== 'undefined' && typeof Sledgehammer.update === 'function') {
+      Sledgehammer.update(h, tSec, (showVis && wp.active === 'sledge') ? wpPoseW : 0);
+    }
 
     const stowAmt = 1 - wpPoseW;
     const gunRecZ = wp.active === 'gun' ? wp.fireRec * 0.028 : 0;
     const gunRecX = wp.active === 'gun' ? wp.firePitch * 0.24 : 0;
     const gunRecRoll = wp.active === 'gun' ? wp.fireRoll : 0;
-    const clubPitch = wp.active === 'club' ? (-0.28 + swWind * 0.52 - swSlash * 1.15 - swFollow * 0.22) : 0;
-    const clubYaw   = wp.active === 'club' ? (0.14 - swWind * 0.25 + swSlash * 0.55) : 0;
-    const clubRoll  = wp.active === 'club' ? (0.16 - swWind * 0.22 + swSlash * 0.38) : 0;
+    const bashPitch = wp.active === 'gun' ? (-bashP * 0.48) : 0;
+    const bashYaw = wp.active === 'gun' ? (bashP * 0.55) : 0;
+    const bashRoll = wp.active === 'gun' ? (bashP * 0.38) : 0;
 
     // Weapon grip pivot rides directly on wrist_R; scale stays strictly positive
     const pvScale = Math.max(0.05, 0.22 + wpPoseW * 0.78);
     wp.pivot.position.set(
-      -0.004 + stowAmt * 0.018,
-      -0.022 - stowAmt * 0.032,
-      -cfg.palmL * 0.54 + gunRecZ + stowAmt * 0.045
+      -0.004 + stowAmt * 0.018 - bashP * 0.032,
+      -0.022 - stowAmt * 0.032 + bashP * 0.014,
+      -cfg.palmL * 0.54 + gunRecZ + stowAmt * 0.045 - bashP * 0.065
     );
     wp.pivot.rotation.set(
-      gunRecX + clubPitch - stowAmt * 0.65,
-      clubYaw,
-      Math.PI * 0.5 + gunRecRoll + clubRoll
+      gunRecX + bashPitch - stowAmt * 0.65,
+      bashYaw,
+      Math.PI * 0.5 + gunRecRoll + bashRoll
     );
     wp.pivot.scale.set(pvScale, pvScale, pvScale);
 
@@ -3317,19 +3501,19 @@ function fpUpdateRebelHands(dt, swing, sprintK, idleSway, time) {
       const stowDip = (1 - wp.equipW);
       if (wp.active === 'gun') {
         wpArmDelta = {
-          px: -0.056 + bl.sprint * 0.018,
-          py:  0.058 - stowDip * 0.16 - bl.sprint * 0.028 + wp.firePitch * 0.018,
-          pz: -0.032 + wp.fireRec * 0.036 + stowDip * 0.04,
-          rx:  0.14 - stowDip * 0.55 - bl.sprint * 0.18 + wp.firePitch * 0.20,
-          ry:  0.16 + bl.sprint * 0.26,
-          rz: -1.16 + bl.sprint * 0.16,
-          forearmRoll: -0.22,
-          wristX: 0.04 + wp.firePitch * 0.18 - stowDip * 0.35,
-          wristY: -0.06,
-          wristZ: -0.05,
-          curl: 0.88,
+          px: -0.056 + bl.sprint * 0.018 - bashP * 0.088,
+          py:  0.058 - stowDip * 0.16 - bl.sprint * 0.028 + wp.firePitch * 0.018 + bashP * 0.026,
+          pz: -0.032 + wp.fireRec * 0.036 + stowDip * 0.04 - bashP * 0.115,
+          rx:  0.14 - stowDip * 0.55 - bl.sprint * 0.18 + wp.firePitch * 0.20 - bashP * 0.18,
+          ry:  0.16 + bl.sprint * 0.26 + bashP * 0.44,
+          rz: -1.16 + bl.sprint * 0.16 - bashP * 0.34,
+          forearmRoll: -0.22 - bashP * 0.30,
+          wristX: 0.04 + wp.firePitch * 0.18 - stowDip * 0.35 - bashP * 0.34,
+          wristY: -0.06 + bashP * 0.26,
+          wristZ: -0.05 - bashP * 0.18,
+          curl: 0.88 + bashP * 0.08,
           splay: -0.06,
-          thumbCurl: 0.56,
+          thumbCurl: 0.56 + bashP * 0.16,
           thumbSpread: 0.22,
         };
       } else if (wp.active === 'club') {
@@ -3354,7 +3538,53 @@ function fpUpdateRebelHands(dt, swing, sprintK, idleSway, time) {
     }
   }
 
-  // Drive both organic SkinnedMesh skeletons
+  // Delegate articulated per-finger pose blending to HandPoses when loaded
+  if (typeof HandPoses !== 'undefined' && HandPoses && typeof HandPoses.update === 'function') {
+    const tks = (typeof window !== 'undefined' && window.TK_STATE) ? window.TK_STATE : null;
+    _hpState.left = fpHands.left;
+    _hpState.right = fpHands.right;
+    _hpState.time = Number.isFinite(time) ? time : 0;
+    _hpState.activeSlot = tks ? tks.activeSlot : 0;
+    _hpState.gravelVariant = tks ? tks.gravelVariant : 'scatter';
+    _hpState.shieldState = tks ? tks.shieldState : 'idle';
+    _hpState.debrisBallRatio = tks ? tks.debrisBallRatio : dbFrac;
+    _hpState.massPinPulse = tks ? tks.massPinPulse : 0;
+    _hpState.tkHolding = tks ? tks.tkHolding : !!held;
+    _hpState.grabState = tks ? tks.grabState : 'idle';
+    _hpState.heldMassRatio = massTension;
+    _hpState.tkCharge01 = tks ? tks.tkCharge01 : 0;
+    _hpState.weaponPoseW = wpPoseW;
+    _hpState.weaponActive = wp ? wp.active : 'none';
+    _hpState.gunTriggerPull = wp ? (wp.triggerPull || 0) : 0;
+    _hpState.gunFireRec = wp ? (wp.fireRec || 0) : 0;
+    _hpState.gunFirePitch = wp ? (wp.firePitch || 0) : 0;
+    _hpState.gunBashPulse = wp ? (wp.bashPulse || 0) : 0;
+    _hpState.sledge = (typeof Sledgehammer !== 'undefined' && typeof Sledgehammer.getPoseState === 'function')
+      ? Sledgehammer.getPoseState() : null;
+    _hpState.swing = swing || 0;
+    _hpState.idleSway = idleSway || 0;
+    _hpState.sprint = bl.sprint || 0;
+    _hpState.hover = bl.hover || 0;
+    _hpState.actionActive = !!act.active;
+    _hpState.actionName = act.active ? act.name : 'idle';
+    _hpState.actionU = (act.active && act.dur > 0) ? (act.t / act.dur) : 0;
+    _hpState.actionStrength = act.strength || 1;
+    HandPoses.update(h, _hpState);
+
+    const hm = fpHands.mats;
+    const heavyGlow = Math.max(bl.heavyHold, bl.heavyReady * 0.55, bl.debrisBall * (0.55 + dbFrac * 0.65),
+      _hpState.tkCharge01 * 0.9, _hpState.massPinPulse * 0.9);
+    const targetEmissive = 0.04 + bl.holdR * 0.55 + heavyGlow * 0.50 + bl.glowPulse * 0.65;
+    if (hm && hm.hand) {
+      hm.hand.emissiveIntensity = _fpDamp(hm.hand.emissiveIntensity, targetEmissive, 14, h);
+      if (bl.debrisBall > 0.35) hm.hand.emissive.setHex(dbState && dbState.mod === 'heavy' ? 0x6cd8ff : 0xf2b562);
+      else if (pullMode) hm.hand.emissive.setHex(0x8a4dff);
+      else hm.hand.emissive.setHex(0x1fb6d4);
+    }
+    return;
+  }
+
+  // Drive both organic SkinnedMesh skeletons (legacy fallback)
   const arms = [fpHands.left, fpHands.right];
 
   for (let i = 0; i < 2; i++) {

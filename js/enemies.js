@@ -1821,6 +1821,22 @@ function enemyWallHit(e) {
       const dmg = (impact - (minImpact - 0.5)) * mult;
       const pt = { x: best.cx, y: p.y, z: best.cz };
       const wallHitDir = (best && isFinite(best.nx + best.nz)) ? { x: -best.nx, y: 0, z: -best.nz } : null;
+      // High-speed TK-thrown NPCs dent/crack (and shatter weakened) modular building panels
+      if (impact > 10.0 && now - (e._lastStructHitT || -10) > 0.12 &&
+          typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES &&
+          typeof STRUCTURAL_ASSEMBLIES.raycastComponents === 'function' &&
+          typeof STRUCTURAL_ASSEMBLIES.applyImpactToComponent === 'function') {
+        e._lastStructHitT = now;
+        const orig = new THREE.Vector3(p.x, p.y, p.z);
+        const dir = new THREE.Vector3(-best.nx, 0.08, -best.nz).normalize();
+        const hit = STRUCTURAL_ASSEMBLIES.raycastComponents(orig, dir, 2.4);
+        if (hit && hit.rec && !(hit.assembly && hit.assembly.storyProtected) && !(hit.building && hit.building.storyProtected)) {
+          const eMass = (e.stats && e.stats.mass) || 75;
+          STRUCTURAL_ASSEMBLIES.applyImpactToComponent(
+            hit.rec, impact, eMass, hit.point, dir, { isTkThrown: true }
+          );
+        }
+      }
       damageEnemy(e, dmg, pt, wallHitDir);
       if (typeof fxSparks === 'function') fxSparks(pt.x, pt.y, pt.z);
       if (typeof fxDebris === 'function' && impact > 9) fxDebris(pt.x, pt.y, pt.z, 0xc8c0b4);
@@ -2929,6 +2945,22 @@ function updateEnemies(dt, time, playerPos) {
               p.z += wHit.nz * (wHit.depth + 0.02);
               const vn = e.kbx * wHit.nx + e.kbz * wHit.nz;
               if (vn < 0) {
+                const impact = -vn;
+                if (impact > 10.0 && _enemySimT - (e._lastStructHitT || -10) > 0.12 &&
+                    typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES &&
+                    typeof STRUCTURAL_ASSEMBLIES.raycastComponents === 'function' &&
+                    typeof STRUCTURAL_ASSEMBLIES.applyImpactToComponent === 'function') {
+                  e._lastStructHitT = _enemySimT;
+                  const orig = new THREE.Vector3(p.x, p.y, p.z);
+                  const dir = new THREE.Vector3(-wHit.nx, 0.08, -wHit.nz).normalize();
+                  const hit = STRUCTURAL_ASSEMBLIES.raycastComponents(orig, dir, 2.4);
+                  if (hit && hit.rec && !(hit.assembly && hit.assembly.storyProtected) && !(hit.building && hit.building.storyProtected)) {
+                    const eMass = (e.stats && e.stats.mass) || 75;
+                    STRUCTURAL_ASSEMBLIES.applyImpactToComponent(
+                      hit.rec, impact, eMass, hit.point, dir, { isTkThrown: true }
+                    );
+                  }
+                }
                 e.kbx -= wHit.nx * vn * 1.25;
                 e.kbz -= wHit.nz * vn * 1.25;
               }

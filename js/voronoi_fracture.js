@@ -32,7 +32,7 @@
   const MAX_ACTIVE_SHARDS = 88;
   const MAX_ACTIVE_CRATERS = 64;
   const BUILDING_HIT_COOLDOWN = 0.22;
-  const GRAVITY_ACCEL = 9.82;
+  const GRAVITY_ACCEL = (typeof GRAVITY === 'number' ? GRAVITY : 14.8);
   const PROPAGATE_SECONDARY_FRACTURE = false; // fragments bleed momentum; never cascade secondary failure
 
   const _shards = [];
@@ -1640,10 +1640,11 @@
         body.position.set(wx, wy, wz);
         body.quaternion.set(basis.quat.x, basis.quat.y, basis.quat.z, basis.quat.w);
         if (typeof applyDynamicBodyDefaults === 'function') {
-          applyDynamicBodyDefaults(body, { linearDamping: 0.28, angularDamping: 0.36, sleepSpeedLimit: 0.26, sleepTimeLimit: 0.7 });
+          applyDynamicBodyDefaults(body, { linearDamping: 0.06, angularDamping: 0.22, sleepSpeedLimit: 0.18, sleepTimeLimit: 0.55 });
         } else {
-          body.linearDamping = 0.28;
-          body.angularDamping = 0.36;
+          body._customPhysics = true;
+          body.linearDamping = 0.06;
+          body.angularDamping = 0.22;
         }
 
         const radialDir = new THREE.Vector3(
@@ -1941,10 +1942,7 @@
     // Step logical gravitational settling of remaining fractured structures
     _stepStructuralGravity(stepDt);
 
-    // Step dynamic Voronoi shards with continuous momentum bleed & inelastic contact
-    const airDrag = Math.exp(-stepDt * 1.15);
-    const spinDrag = Math.exp(-stepDt * 1.65);
-
+    // Step dynamic Voronoi shards (no free-flight drag; dead-thud ground settle only)
     for (let i = _shards.length - 1; i >= 0; i--) {
       const s = _shards[i];
       if (s.dead || !s.body) { _shards.splice(i, 1); continue; }
@@ -1953,17 +1951,14 @@
       const bq = body.quaternion;
 
       if (body.type === CANNON.Body.DYNAMIC) {
-        body.velocity.x *= airDrag;
-        body.velocity.z *= airDrag;
-        if (body.velocity.y > 0) body.velocity.y *= Math.exp(-stepDt * 0.45);
-        body.angularVelocity.scale(spinDrag, body.angularVelocity);
-
         _bleedShardOnBuildingContact(s, now);
 
         const floorY = (typeof surfaceHeightAt === 'function' ? surfaceHeightAt(bp.x, bp.z) : 0) + s.halfExtents.y * 0.72;
         if (bp.y <= floorY) {
           bp.y = floorY;
-          if (body.velocity.y < 0) body.velocity.y = -body.velocity.y * 0.16;
+          if (body.velocity.y < 0) {
+            body.velocity.y = (Math.abs(body.velocity.y) >= 4.0) ? (-body.velocity.y * 0.03) : 0;
+          }
           body.velocity.x *= 0.72;
           body.velocity.z *= 0.72;
           body.angularVelocity.scale(0.76, body.angularVelocity);
@@ -2080,6 +2075,9 @@
   const api = {
     computeVoronoiFractureCells,
     buildVoronoiShardGeometry,
+    pushHexRod: _pushHexRod,
+    getFractureCoreMaterial: _getFractureCoreMaterial,
+    getRebarMaterial: _getRebarMaterial,
     computeFacadeBasis,
     raycastBuildings,
     fractureBuildingAt,

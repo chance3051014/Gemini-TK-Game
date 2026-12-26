@@ -13,10 +13,24 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: #0a0e14;
 #crosshair { position: absolute; left: 50%; top: 50%; width: 0; height: 0; }
 #crossDot { position: absolute; left: -3px; top: -3px; width: 6px; height: 6px;
   border-radius: 50%; background: #d6f3ff; box-shadow: 0 0 4px rgba(0,0,0,.75);
-  opacity: 1; transition: opacity .12s; }
+  opacity: 1; transition: opacity .12s, background .10s, transform .10s, box-shadow .10s; }
+#crossDot.sledge-in-range { background: #ffb86c; transform: scale(1.38);
+  outline: 1px solid rgba(255,184,108,.55); outline-offset: 2px;
+  box-shadow: 0 0 7px rgba(255,176,92,.85), 0 0 3px rgba(0,0,0,.85); }
 #crossRing { position: absolute; left: -11px; top: -11px; width: 22px; height: 22px;
   border: 2px solid #66e0ff; border-radius: 50%; opacity: 0;
   box-shadow: 0 0 8px #66e0ff; transition: opacity .12s; }
+#tkChargeBar { position: absolute; left: -19px; top: 18px; width: 38px; height: 3px;
+  background: rgba(6,10,16,.72); border: 1px solid rgba(150,210,245,.34);
+  border-radius: 1px; opacity: 0; pointer-events: none; transition: opacity .09s; }
+#tkChargeBar.visible { opacity: 1; }
+#tkChargeFill { position: relative; height: 100%; width: 0%;
+  background: rgba(190,232,250,.88); transition: background .08s; }
+#tkChargeBar.tier1 #tkChargeFill { background: #74e2ff; box-shadow: 0 0 6px rgba(116,226,255,.7); }
+#tkChargeBar.tier2 #tkChargeFill { background: #ffcf70; box-shadow: 0 0 8px rgba(255,207,112,.85); }
+#tkChargeBar.tier2 { border-color: rgba(255,207,112,.82); }
+#tkChargeTick { position: absolute; left: 55%; top: -1px; width: 1px; height: 5px;
+  background: rgba(220,240,255,.65); pointer-events: none; }
 #hitMarker { position: absolute; left: -10px; top: -10px; width: 20px; height: 20px;
   opacity: 0; pointer-events: none; transform: rotate(45deg); }
 #hitMarker::before, #hitMarker::after { content: ''; position: absolute; background: #f2fbff;
@@ -289,6 +303,20 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: #0a0e14;
 .masspin-fill { display: block; height: 100%; width: 0%;
   background: #7cd8ff; transition: width 70ms linear; }
 .inv-slot.masspin-slot.cooling .masspin-fill { background: rgba(155,200,225,.58); }
+.inv-slot.gun-slot { opacity: .90; border-color: rgba(205,195,175,.36); }
+.inv-slot.gun-slot.active { opacity: 1; border-color: rgba(255,212,135,.92);
+  border-bottom: 2px solid #ffd487;
+  background: rgba(42,32,18,.84);
+  box-shadow: 0 0 14px rgba(255,200,115,.28); color: #fff6e6; }
+.inv-slot.gun-slot .inv-count { color: #d8c8ad; font-size: 8.5px; letter-spacing: .5px; }
+.inv-slot.gun-slot.active .inv-count { color: #ffd98f; }
+.inv-slot.sledge-slot { opacity: .90; border-color: rgba(182,174,162,.38); }
+.inv-slot.sledge-slot.active { opacity: 1; border-color: rgba(255,184,108,.92);
+  border-bottom: 2px solid #ffb86c;
+  background: rgba(44,30,20,.86);
+  box-shadow: 0 0 14px rgba(255,156,72,.28); color: #fff2e2; }
+.inv-slot.sledge-slot .inv-count { color: #c7bdb0; font-size: 8.2px; letter-spacing: .4px; }
+.inv-slot.sledge-slot.active .inv-count { color: #ffcb8a; }
 #massPinTint { position: fixed; inset: 0; pointer-events: none; z-index: 3;
   opacity: 0; transition: opacity 220ms ease-out;
   background: radial-gradient(circle at 50% 50%,

@@ -36,7 +36,7 @@ const HOVER_SPEED_CAP = 85.0;     // hard ceiling on hover speed
 const HOVER_ACCEL = 3.4;          // horizontal ease rate toward wish velocity
 const HOVER_VACCEL = 6.0;         // vertical ease rate — arrests falls fast
 const HOVER_SINK = 0;             // idle vertical drift while hovering — 0 = true hover
-const GRAVITY = 22;
+const GRAVITY = 14.8;
 const MOUSE_SENS = 0.0023;
 const STEP_UP = 0.55;             // max ledge the player can walk up
 

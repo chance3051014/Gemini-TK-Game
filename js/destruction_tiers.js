@@ -109,7 +109,7 @@
     _sharedMats = {
       bark: new THREE.MeshStandardMaterial({ color: 0x5c4632, roughness: 0.94, metalness: 0.02, flatShading: true }),
       pine: new THREE.MeshStandardMaterial({ color: 0x264422, roughness: 0.88, metalness: 0.0, flatShading: true }),
-      debris: new THREE.MeshStandardMaterial({ color: 0x706c66, roughness: 0.90, metalness: 0.12 }),
+      debris: new THREE.MeshStandardMaterial({ color: 0x6e7173, roughness: 0.94, metalness: 0.0, envMapIntensity: 0.36 }),
       crackDecal: new THREE.MeshBasicMaterial({
         map: _crackTex,
         transparent: true,

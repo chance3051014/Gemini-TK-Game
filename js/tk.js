@@ -23,10 +23,49 @@ const tk = {
   heavyGrab: false,  // R toggles (or Alt+LMB): target whole building root assemblies to lift, tilt & topple
   holds: [],         // MMB pins — objects frozen in place, draining tk/sec each
   pendingThrow: 0,   // legacy field (guided RMB-hold chain retired)
+  throwCharge: { active: false, t: 0, charge01: 0, tier: 0 }, // hold-RMB throw charge
   guided: [],        // legacy array (soft homing handled by tk.homing)
   homing: [],        // active projectile-only soft enemy homing entries (never touches camera)
   tetherSrc: null,   // shift+click armed tether source candidate {kind,rec,body,point}
 };
+
+// Shared pose/HUD state read by Pass 5 (js/hand_poses.js)
+const TK_STATE = {
+  activeSlot: 0,           // 0 bare | 1 gravel | 2 shield | 3 ball | 4 massPin | 5 gun
+  gravelVariant: 'scatter', // 'scatter' | 'slug'
+  shieldState: 'idle',     // 'idle' | 'orbiting' | 'throwing'
+  debrisBallRatio: 0,      // 0..1 buildup ratio while charging
+  massPinPulse: 0,         // 0..1 activation pulse
+  tkHolding: false,
+  heldMass: 0,
+  grabState: 'idle',       // 'idle' | 'in_place' | 'dragging' | 'charging'
+  tkCharge01: 0,
+  tkChargeTier: 0,
+  shieldMod: 'wide',
+  debrisBallMod: 'burst',
+  gunEquipped: false,
+  gunBashPulse: 0,
+};
+if (typeof window !== 'undefined') window.TK_STATE = TK_STATE;
+let _prevMassPinActive = false;
+const _attachCamPos = new THREE.Vector3();
+const _attachCamDir = new THREE.Vector3();
+
+function tkMaxChargeCap() {
+  const L = (typeof prog !== 'undefined' && prog && prog.level) ? prog.level : 1;
+  if (L >= 25) return 1.0;  // Tier 2 / heavy launch unlocked at Lv 25+
+  if (L >= 10) return 0.55; // Tier 1 charge unlocked at Lv 10+
+  return 0;                 // Lv 1–9: crisp instant tap throw only
+}
+
+function _resetThrowCharge() {
+  if (!tk.throwCharge) return;
+  tk.throwCharge.active = false;
+  tk.throwCharge.t = 0;
+  tk.throwCharge.charge01 = 0;
+  tk.throwCharge.tier = 0;
+  if (typeof uiSetThrowCharge === 'function') uiSetThrowCharge(0, 0, false);
+}
 
 let selBox, beamLine, beamTip, tkLight, raycaster;
 let arcLine, arcMarker, arcGeo;
@@ -163,10 +202,105 @@ function tkMaxSpeedForMass(mass, isTether) {
 
 function tkMaxThrowSpeedForMass(mass) {
   const m = mass || 10;
-  if (m >= 1000) return 8.5;
-  if (m >= 250) return 14.0;
-  if (m >= 85) return 22.0;
-  return 55.0;
+  if (m >= 1000) return 32.0;
+  if (m >= 250) return 46.0;
+  if (m >= 85) return 50.0;
+  return 70.0;
+}
+
+// Zero-alloc 16-slot post-release CCD sweep list to stop fast TK throws tunneling
+// through 0.30m concrete walls/slabs and ground terrain.
+const _tkThrownCcd = [];
+const _TK_CCD_MAX_SLOTS = 16;
+const _ccdOrigin = new THREE.Vector3();
+const _ccdDir = new THREE.Vector3();
+
+function registerTkThrownCcd(body, rec, mass) {
+  if (!body || body.type !== CANNON.Body.DYNAMIC) return;
+  let minHalf = 0.25;
+  const sh = body.shapes && body.shapes[0];
+  if (sh) {
+    if (sh.halfExtents) {
+      minHalf = Math.min(sh.halfExtents.x, sh.halfExtents.y, sh.halfExtents.z);
+    } else if (sh.radius) {
+      minHalf = sh.radius;
+    }
+  }
+  minHalf = Math.max(0.12, minHalf);
+  const t0 = nowSec();
+  for (let i = 0; i < _tkThrownCcd.length; i++) {
+    if (_tkThrownCcd[i].body === body) {
+      _tkThrownCcd[i].rec = rec;
+      _tkThrownCcd[i].mass = mass || body.mass || 10;
+      _tkThrownCcd[i].minHalf = minHalf;
+      _tkThrownCcd[i].t0 = t0;
+      return;
+    }
+  }
+  if (_tkThrownCcd.length >= _TK_CCD_MAX_SLOTS) _tkThrownCcd.shift();
+  _tkThrownCcd.push({ body, rec, mass: mass || body.mass || 10, minHalf, t0 });
+}
+
+function stepTkThrownCcd(dt) {
+  if (!_tkThrownCcd.length) return;
+  const now = nowSec();
+  const stepDt = Math.min(0.05, Math.max(0.001, dt || 0.0133));
+  const hasStructRay = (typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES &&
+                        typeof STRUCTURAL_ASSEMBLIES.raycastComponents === 'function');
+  const hasSurf = (typeof surfaceHeightAt === 'function');
+
+  for (let i = _tkThrownCcd.length - 1; i >= 0; i--) {
+    const slot = _tkThrownCcd[i];
+    const b = slot.body;
+    if (!b || !b.world || b.type !== CANNON.Body.DYNAMIC || b.sleepState === CANNON.Body.SLEEPING || (now - slot.t0) >= 2.0) {
+      _tkThrownCcd.splice(i, 1);
+      continue;
+    }
+    const v = b.velocity;
+    const bp = b.position;
+    if (!v || !bp) { _tkThrownCcd.splice(i, 1); continue; }
+    const spd = Math.hypot(v.x, v.y, v.z);
+    if (!Number.isFinite(spd) || spd < 1.0) continue;
+    const stepDist = spd * stepDt;
+    if (stepDist <= slot.minHalf * 0.8) continue;
+
+    const invS = 1 / spd;
+    _ccdOrigin.set(bp.x, bp.y, bp.z);
+    _ccdDir.set(v.x * invS, v.y * invS, v.z * invS);
+
+    if (hasStructRay) {
+      const hit = STRUCTURAL_ASSEMBLIES.raycastComponents(_ccdOrigin, _ccdDir, stepDist + slot.minHalf);
+      if (hit && hit.rec && hit.rec !== slot.rec) {
+        bp.set(
+          hit.point.x - _ccdDir.x * slot.minHalf,
+          hit.point.y - _ccdDir.y * slot.minHalf,
+          hit.point.z - _ccdDir.z * slot.minHalf
+        );
+        b.aabbNeedsUpdate = true;
+        if (typeof STRUCTURAL_ASSEMBLIES.applyImpactToComponent === 'function') {
+          STRUCTURAL_ASSEMBLIES.applyImpactToComponent(hit.rec, spd, slot.mass || b.mass || 10, hit.point, _ccdDir, { isTkThrown: true, hitNormal: hit.normal });
+        }
+        v.scale(0.35, v);
+        _tkThrownCcd.splice(i, 1);
+        continue;
+      }
+    }
+
+    if (hasSurf && v.y < -2.0) {
+      const nx = bp.x + v.x * stepDt;
+      const ny = bp.y + v.y * stepDt;
+      const nz = bp.z + v.z * stepDt;
+      const groundY = surfaceHeightAt(nx, nz);
+      if (ny - slot.minHalf < groundY) {
+        bp.y = groundY + slot.minHalf;
+        b.aabbNeedsUpdate = true;
+        v.y = 0;
+        v.x *= 0.55;
+        v.z *= 0.55;
+        _tkThrownCcd.splice(i, 1);
+      }
+    }
+  }
 }
 
 function tkMaxAngVelForMass(mass) {
@@ -180,12 +314,12 @@ function tkMaxAngVelForMass(mass) {
 // point-grip hold tuning — the seized surface point rides the hold point
 // and spring+gravity torque pivots the body around it (pendulum grip)
 const GRIP_TQ_SPRING = 6.5;  // spring pull contribution to grip torque
-const GRIP_TQ_GRAV = 9.8;    // gravity torque — produces the natural swing
+const GRIP_TQ_GRAV = (typeof GRAVITY === 'number' ? GRAVITY : 14.8);    // unified gravity torque
 const GRIP_TQ_SCALE = 0.55;  // overall torque responsiveness
 const GRIP_ANG_DAMP = 4.5;   // rotational damping /s
 const GRIP_ANG_MAX = 6;      // rad/s clamp on grip spin
 const GRIP_LIFT = 0.03;      // terrain margin for the lowest-corner clamp
-const BUILDING_ROT_LOCK = 1.25; // m — building blocks stay perfectly aligned
+const BUILDING_ROT_LOCK = 0.25; // m — smooth torque ramp engages past this pull offset
                               // until pulled this far from the seize point;
                               // only then does grip torque get to pivot them
 const CLUSTER_DRAIN_K = 0.02; // seismic cluster drain/XP mass factor — tonnage needs scaling
@@ -355,6 +489,12 @@ function initTK() {
         if (typeof eastForestHatTriggerPull === 'function') eastForestHatTriggerPull();
         return;
       }
+      if (!e.altKey && !tk.held && !tk.heavyGrab &&
+          typeof fpWeapon !== 'undefined' && fpWeapon && fpWeapon.desired === 'sledge' &&
+          typeof fpWeaponCanFireOnLMB === 'function' && fpWeaponCanFireOnLMB()) {
+        if (typeof fpTriggerWeaponAttack === 'function') fpTriggerWeaponAttack('overhead');
+        return;
+      }
       // Core TK verbs unlock naturally by TK mastery level
       if (tk.pullMode) {
         if (!skillUnlocked('pull')) denySkill('pull');
@@ -364,7 +504,14 @@ function initTK() {
       } else if (tk.held) {
         const isHeavyHold = tk.held.kind === 'struct_root' || tk.held.kind === 'heavy_group';
         if (isHeavyHold || skillUnlocked('hurl')) {
-          releaseHeldThrow();
+          if (!isHeavyHold && tkMaxChargeCap() > 0 && tk.held.kind !== 'story_hat') {
+            tk.throwCharge.active = true;
+            tk.throwCharge.t = 0;
+            tk.throwCharge.charge01 = 0;
+            tk.throwCharge.tier = 0;
+          } else {
+            releaseHeldThrow(0);
+          }
         } else {
           denySkill('hurl');
         }
@@ -382,10 +529,15 @@ function initTK() {
       if (debrisBallState.charging) {
         releaseDebrisBall();
       }
-      if (tk.lmb) { tk.lmb = false; if (tk.held) releaseHeld(TK.throwBoost); }
+      if (tk.lmb) { tk.lmb = false; _resetThrowCharge(); if (tk.held) releaseHeld(TK.throwBoost); }
     }
     if (e.button === 2) {
       tk.rmb = false;
+      if (tk.throwCharge.active) {
+        const c01 = tk.throwCharge.charge01;
+        _resetThrowCharge();
+        if (tk.held) releaseHeldThrow(c01);
+      }
     }
   });
   document.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -393,6 +545,10 @@ function initTK() {
     if (document.pointerLockElement !== renderer.domElement) return;
     if (tk.held && tk.held.kind === 'story_hat' && typeof eastForestHatScroll === 'function') {
       if (eastForestHatScroll(e.deltaY)) return;
+    }
+    if (!tk.held && typeof invCycleHotbar === 'function') {
+      invCycleHotbar(Math.sign(e.deltaY));
+      return;
     }
     const maxD = Math.min(TK.holdRangeMax, tkRangeMax());
     tk.holdDist = Math.max(TK.holdRangeMin, Math.min(maxD, tk.holdDist - Math.sign(e.deltaY) * 1.2));
@@ -1680,6 +1836,19 @@ function seizeTarget(t, forceHeavyRoot) {
     else if (t.kind === 'lamp') lampGrab(t.rec);
     else if (t.kind === 'axe') axeGrab(t.rec);
   }
+  // True in-place grab: anchor object where it sits with zero initial auto-lift
+  // until the player actively moves/aims/scrolls/pulls or charges a throw.
+  t.body.velocity.set(0, 0, 0);
+  if (t.body.angularVelocity) t.body.angularVelocity.set(0, 0, 0);
+  camera.getWorldPosition(_attachCamPos);
+  camera.getWorldDirection(_attachCamDir);
+  tk.held.inPlaceLocked = true;
+  tk.held.attachCamPos = _attachCamPos.clone();
+  tk.held.attachCamDir = _attachCamDir.clone();
+  tk.held.attachHoldDist = tk.holdDist;
+  tk.held.attachWorldPt = t.point
+    ? t.point.clone()
+    : new THREE.Vector3(t.body.position.x, t.body.position.y, t.body.position.z);
   // Seismic Grip — an intact building block can seed a growing tear.
   // Only static blocks seed it (rubble grabs stay single-object), and
   // only with the skill unlocked; tether flights skip it entirely since
@@ -1837,6 +2006,9 @@ function releaseHeavyGroup(h, mode, boost) {
       if (h.isSmallMulti && launchSpd >= 6.0 && b.type === CANNON.Body.DYNAMIC) {
         registerTkHomingProjectile(b, m.rec, mMass, _camPos, _camDir);
       }
+      if (launchSpd >= 6.0 && b.type === CANNON.Body.DYNAMIC) {
+        registerTkThrownCcd(b, m.rec, mMass);
+      }
     }
   }
 
@@ -1902,7 +2074,7 @@ function releaseHeld(boost) {
   const speed = h.body.velocity ? Math.sqrt(h.body.velocity.x ** 2 + h.body.velocity.y ** 2 + h.body.velocity.z ** 2) : 0;
   if (h.body.velocity) {
     h.body.velocity.x *= boost; h.body.velocity.y *= boost; h.body.velocity.z *= boost;
-    if (boost > 0) h.body.velocity.y += 1.2; // slight pop so throws arc nicely
+    if (boost > 1.05 && speed > 3.5) h.body.velocity.y += 0.45; // subtle arc lift only when actively throwing
 
     // CCD & Velocity Guard: cap max throw speed and spin for massive objects
     const maxThrow = tkMaxThrowSpeedForMass(h.mass);
@@ -1960,6 +2132,7 @@ function releaseHeld(boost) {
       camera.getWorldPosition(_camPos);
       camera.getWorldDirection(_camDir);
       registerTkHomingProjectile(h.body, h.rec, h.mass || 1, _camPos, _camDir);
+      registerTkThrownCcd(h.body, h.rec, h.mass || 1);
     }
   }
   _awardStrainOrFlat(h.mass * speed * 0.12 + 2, h.body, h.mass); // throwing heavy things fast = big XP
@@ -2106,7 +2279,8 @@ function tryTether() {
 
 // RMB-throw launch velocity — shared by releaseHeldThrow and the arc
 // predictor so the preview can never drift from the real throw
-function throwHurlVelocity(h, out) {
+function throwHurlVelocity(h, out, charge01) {
+  const c01 = Math.max(0, Math.min(1, charge01 || 0));
   camera.getWorldPosition(_camPos);
   camera.getWorldDirection(_camDir);
   const dMult = tkDistMult(_camPos.distanceTo(h.body.position)); // far targets weaken
@@ -2115,21 +2289,28 @@ function throwHurlVelocity(h, out) {
   const lightMax = (typeof TK_FEEL !== 'undefined' && TK_FEEL.smallProp) ? TK_FEEL.smallProp.lightMassMax : 12.0;
   let speed;
   if (h.kind === 'car') {
-    speed = 19.0 + 6.0 * lvFrac;
+    speed = Math.min(48.0, (19.0 + 6.0 * lvFrac) + (12.0 + 11.0 * lvFrac) * c01);
   } else if (h.kind === 'enemy' && h.rec && !h.rec.boss) {
-    speed = (16.5 + 11.5 * lvFrac) * (0.85 + 0.15 * dMult);
-    if (speed > 29.0) speed = 29.0;
+    speed = (16.5 + 11.5 * lvFrac) * (0.85 + 0.15 * dMult) * (1.0 + 0.35 * c01);
+    if (speed > 38.0) speed = 38.0;
+  } else if (hMass >= 85 && h.kind !== 'struct_root') {
+    // Heavy structural members (120/180/420 kg slabs, columns, walls) & boulders:
+    // tap stays grounded (14–18 m/s); full charge at high TK scales up to 40–50 m/s.
+    const tapSpd = 14.0 + 4.0 * lvFrac;
+    const chargeBonus = (12.0 + 20.0 * lvFrac) * c01;
+    speed = Math.min(50.0, (tapSpd + chargeBonus) * (0.90 + 0.10 * dMult));
   } else {
     const pCap = 14 + 1.8 * (prog.level - 1);
     const power = Math.min(pCap, (26 * tkPowerMult() * dMult) / Math.sqrt(Math.max(1, hMass)));
     const massMax = tkMaxThrowSpeedForMass(Math.max(1, hMass));
+    const chargeMax = hMass < 85 ? (36.0 + 34.0 * lvFrac * c01) : massMax;
     const controlledCap = hMass < 85 ? (20.0 + 14.0 * lvFrac) : massMax;
-    const baseSpeed = Math.min(controlledCap, Math.min(massMax, (power * 2.4 + 5) * 0.5));
-    // Everyday small props (cans, bottles, stones, tools <= 12 kg) scale cleanly from
-    // crisp light throws at Lv 1 (18.5 m/s) to lethal high-velocity launches at Lv 20+ (44+ m/s).
+    const baseSpeed = Math.min(chargeMax, Math.min(controlledCap * (1.0 + 0.95 * c01), (power * 2.4 + 5) * 0.5 * (1.0 + 0.95 * c01)));
+    // Everyday small props (cans, bottles, stones, tools <= 12 kg) stay snappy on tap
+    // and scale cleanly up to 60–70 m/s on full charge at high TK level.
     if (hMass <= lightMax && typeof tkSmallPropLaunchSpeed === 'function' &&
         h.kind !== 'building' && h.kind !== 'struct_root') {
-      const spSpeed = tkSmallPropLaunchSpeed(hMass) * (0.92 + 0.08 * dMult);
+      const spSpeed = Math.min(chargeMax, tkSmallPropLaunchSpeed(hMass) * (0.92 + 0.08 * dMult) * (1.0 + (0.40 + 0.25 * lvFrac) * c01));
       const blend = hMass <= 3.0 ? 1.0 : Math.max(0, (lightMax - hMass) / Math.max(1, lightMax - 3.0));
       speed = baseSpeed * (1 - blend) + spSpeed * blend;
     } else {
@@ -2201,7 +2382,7 @@ function updateThrowArc(h) {
     arcMarker.visible = false;
     return;
   }
-  throwHurlVelocity(h, _arcV);
+  throwHurlVelocity(h, _arcV, tk.throwCharge.active ? tk.throwCharge.charge01 : 0);
   _arcP.copy(h.body.position);
   const clearance = holdClearance(h);
   const bounce = holdBounce(h);
@@ -2347,6 +2528,9 @@ function hurlRelease(h, spd) {
     if (h.kind === 'car') carRelease(h.rec, spd); else sentryRelease(h.rec);
   } else {
     _restoreDynamicBody(b, h.rec, h.mass);
+    if (spd >= 6.0 && b.type === CANNON.Body.DYNAMIC) {
+      registerTkThrownCcd(b, h.rec, h.mass || 1);
+    }
     if (h.kind === 'building') { h.rec.state = 'dynamic'; h.rec.collapse = false; if (typeof buildingRubbleRelease === 'function') buildingRubbleRelease(h.rec); }
     if (h.kind === 'drone') droneRelease(h.drone, spd);
     else { if (h.kind === 'lamp') lampRelease(h.rec); if (h.kind === 'axe') axeRelease(h.rec); audioThrow(spd); }
@@ -2358,10 +2542,11 @@ function hurlRelease(h, spd) {
 }
 
 // RMB while holding: aimed throw along the camera ray instead of a soft drop.
-function releaseHeldThrow() {
+function releaseHeldThrow(charge01) {
+  const c01 = Math.max(0, Math.min(1, charge01 || 0));
   const h = tk.held;
   if (!h) return;
-  if (h.kind === 'heavy_group') { releaseHeavyGroup(h, 'throw', TK.hurlBoost); return; }
+  if (h.kind === 'heavy_group') { releaseHeavyGroup(h, 'throw', TK.hurlBoost * (1 + 0.35 * c01)); return; }
   // a grown tear can't be aimed — it releases with carry momentum
   if (h.cluster && h.cluster.blocks.length > 1) { releaseHeld(TK.throwBoost); return; }
   if (h.kind === 'struct_root') {
@@ -2380,14 +2565,14 @@ function releaseHeldThrow() {
     if (typeof wantedWitnessTelekinesis === 'function') wantedWitnessTelekinesis('heavy_throw', rPos);
     return;
   }
-  throwHurlVelocity(h, _throwVel);
+  throwHurlVelocity(h, _throwVel, c01);
   h.body.velocity.copy(_throwVel);
   const throwSpd = h.body.velocity.length();
   const hPos = h.body.position;
   const hBody = h.body;
   const hRec = h.rec;
   const hMassVal = h.mass || 1;
-  const isHeavyThrow = !!(h.heavyPull || (h.mass || 0) >= 250);
+  const isHeavyThrow = !!(h.heavyPull || (h.mass || 0) >= 250 || c01 >= 0.45);
   hurlRelease(h, throwSpd);
   if (hBody && hBody.type === CANNON.Body.DYNAMIC && throwSpd >= 6.0) {
     camera.getWorldPosition(_camPos);
@@ -2395,10 +2580,13 @@ function releaseHeldThrow() {
     registerTkHomingProjectile(hBody, hRec, hMassVal, _camPos, _camDir);
   }
   if (typeof fpTriggerImpulse === 'function') {
-    fpTriggerImpulse(isHeavyThrow ? 'heavy_throw' : 'throw', Math.min(1.45, (isHeavyThrow ? 1.1 : 0.9) + throwSpd * 0.025));
+    fpTriggerImpulse(isHeavyThrow ? 'heavy_throw' : 'throw', Math.min(1.6, (isHeavyThrow ? 1.1 : 0.9) + throwSpd * 0.025 + c01 * 0.35));
   }
   if (typeof wantedWitnessTelekinesis === 'function') {
     wantedWitnessTelekinesis(isHeavyThrow ? 'heavy_throw' : 'throw', hPos, hBody);
+  }
+  if (c01 > 0.15 && typeof shakeCamera === 'function') {
+    shakeCamera(Math.min(0.28, 0.08 + c01 * 0.18));
   }
 }
 
@@ -2818,6 +3006,7 @@ function updateTK(dt, time) {
   }
   tk.shockCd = Math.max(0, tk.shockCd - dt);
   uiSetEnergy(tk.energy / tkEnergyMax());
+  stepTkThrownCcd(dt);
 
   // validate held object still exists
   if (tk.held) {
@@ -2887,6 +3076,54 @@ function updateTK(dt, time) {
   updateGravelPouch(dt, time);
   updateDebrisShield(dt, time);
   updateDebrisBall(dt, time);
+
+  // Level-gated hold-RMB throw charge update
+  if (tk.throwCharge.active) {
+    if (!tk.held || !tk.rmb) {
+      _resetThrowCharge();
+    } else {
+      const cap = tkMaxChargeCap();
+      tk.throwCharge.t += dt;
+      const c01 = tk.throwCharge.t >= 0.10
+        ? Math.min(cap, (tk.throwCharge.t - 0.10) / 1.05)
+        : 0;
+      const tier = c01 >= 0.85 ? 2 : (c01 >= 0.42 ? 1 : 0);
+      tk.throwCharge.charge01 = c01;
+      tk.throwCharge.tier = tier;
+      if (typeof uiSetThrowCharge === 'function') uiSetThrowCharge(c01, tier, c01 > 0.005);
+    }
+  }
+
+  // Expose live state flags for Pass 5 (js/hand_poses.js)
+  const mpSt = (typeof getMassPinState === 'function') ? getMassPinState() : null;
+  const mpActive = !!(mpSt && mpSt.active);
+  if (mpActive && !_prevMassPinActive) TK_STATE.massPinPulse = 1.0;
+  else TK_STATE.massPinPulse = Math.max(mpActive ? 0.35 : 0, TK_STATE.massPinPulse - dt * 2.2);
+  _prevMassPinActive = mpActive;
+
+  const gunEq = !!(typeof fpWeapon !== 'undefined' && fpWeapon && fpWeapon.desired === 'gun');
+  const sledgeEq = !!(typeof fpWeapon !== 'undefined' && fpWeapon && fpWeapon.desired === 'sledge');
+  TK_STATE.gunEquipped = gunEq;
+  TK_STATE.sledgeEquipped = sledgeEq;
+  TK_STATE.gunBashPulse = (typeof fpWeapon !== 'undefined' && fpWeapon) ? (fpWeapon.bashPulse || 0) : 0;
+  TK_STATE.gravelVariant = (typeof tkActiveMod === 'function' ? tkActiveMod('gravel') : 'scatter') === 'slug' ? 'slug' : 'scatter';
+  TK_STATE.shieldState = debrisShieldState.dispersing ? 'throwing' : (debrisShieldState.active ? 'orbiting' : 'idle');
+  TK_STATE.debrisBallRatio = debrisBallState.charging ? Math.max(0, Math.min(1, debrisBallState.chargeFrac || 0)) : 0;
+  TK_STATE.tkHolding = !!tk.held;
+  TK_STATE.heldMass = tk.held ? (tk.held.mass || (tk.held.rec && tk.held.rec.mass) || 10) : 0;
+  TK_STATE.shieldMod = (typeof tkActiveMod === 'function' ? tkActiveMod('shield') : 'wide');
+  TK_STATE.debrisBallMod = (typeof tkActiveMod === 'function' ? tkActiveMod('debrisBall') : 'burst');
+  TK_STATE.tkCharge01 = tk.throwCharge.active ? tk.throwCharge.charge01 : 0;
+  TK_STATE.tkChargeTier = tk.throwCharge.active ? tk.throwCharge.tier : 0;
+  TK_STATE.grabState = !tk.held ? 'idle' : (tk.throwCharge.active ? 'charging' : (tk.held.inPlaceLocked ? 'in_place' : 'dragging'));
+  if (sledgeEq) TK_STATE.activeSlot = 6;
+  else if (gunEq) TK_STATE.activeSlot = 5;
+  else if (mpActive) TK_STATE.activeSlot = 4;
+  else if (typeof invIsDebrisBallEquipped === 'function' && invIsDebrisBallEquipped()) TK_STATE.activeSlot = 3;
+  else if (typeof invIsShieldEquipped === 'function' && invIsShieldEquipped()) TK_STATE.activeSlot = 2;
+  else if (typeof invIsGravelEquipped === 'function' && invIsGravelEquipped()) TK_STATE.activeSlot = 1;
+  else TK_STATE.activeSlot = 0;
+
   if (tk.held) updateHold(dt, time);
   else {
     if (!tk.tetherSrc) beamLine.visible = false;
@@ -3196,6 +3433,28 @@ function updateHold(dt, time) {
       u2 * tr.from.z + 2 * u * te * tr.ctrl.z + te2 * tr.to.z);
   } else {
     _holdPoint.copy(_camPos).addScaledVector(_camDir, tk.holdDist);
+    // True in-place grab: hold object anchored where it sits until player aims, moves, scrolls, pulls, or charges
+    if (h.inPlaceLocked && h.attachWorldPt && h.attachCamPos && h.attachCamDir) {
+      const aimMoved = _camDir.dot(h.attachCamDir) < 0.9994;
+      const camMoved = _camPos.distanceToSquared(h.attachCamPos) > 0.0484; // > 0.22 m
+      const distScrolled = Math.abs(tk.holdDist - h.attachHoldDist) > 0.05;
+      if (aimMoved || camMoved || distScrolled || tk.pullMode || tk.throwCharge.active) {
+        h.inPlaceLocked = false;
+        tk.holdDist = Math.max(TK.holdRangeMin, Math.min(Math.min(TK.holdRangeMax, tkRangeMax()), _camPos.distanceTo(h.attachWorldPt)));
+        _holdPoint.copy(_camPos).addScaledVector(_camDir, tk.holdDist);
+      } else {
+        _holdPoint.copy(h.attachWorldPt);
+        b.velocity.set(0, 0, 0);
+        if (b.angularVelocity) b.angularVelocity.set(0, 0, 0);
+      }
+    }
+    if (!h.inPlaceLocked) {
+      // Subtle mass-scaled sag + slight pull-back while charging RMB throw
+      _holdPoint.y -= Math.min(0.42, 0.038 * Math.pow(Math.max(1, h.mass) / 10, 0.45));
+      if (tk.throwCharge.active && tk.throwCharge.charge01 > 0) {
+        _holdPoint.addScaledVector(_camDir, -0.55 * tk.throwCharge.charge01);
+      }
+    }
   }
 
   // seismic tear — the grip spreads on a timer for ANY cluster size
@@ -3302,35 +3561,48 @@ function updateHold(dt, time) {
     _tmpV.z -= ox * rY - oy * rX;
   }
 
-  // smooth velocity (kinematic bodies move by velocity)
-  const k = Math.min(1, dt * 9);
-  b.velocity.x += (_tmpV.x - b.velocity.x) * k;
-  b.velocity.y += (_tmpV.y - b.velocity.y) * k;
-  b.velocity.z += (_tmpV.z - b.velocity.z) * k;
+  // smooth velocity (mass-scaled inertia so heavier objects feel weighty)
+  if (h.inPlaceLocked && !tr) {
+    b.velocity.set(0, 0, 0);
+    if (b.angularVelocity) b.angularVelocity.set(0, 0, 0);
+  } else {
+    const massScale = 1 / Math.pow(Math.max(1, h.mass) / 10, 0.35);
+    const k = Math.min(1, dt * (9.0 * Math.max(0.24, Math.min(1.30, massScale))));
+    b.velocity.x += (_tmpV.x - b.velocity.x) * k;
+    b.velocity.y += (_tmpV.y - b.velocity.y) * k;
+    b.velocity.z += (_tmpV.z - b.velocity.z) * k;
+  }
 
   // Validation pass: NaN / Infinity Guard on held body velocity
   if (!Number.isFinite(b.velocity.x) || !Number.isFinite(b.velocity.y) || !Number.isFinite(b.velocity.z)) {
     b.velocity.set(0, 0, 0);
   }
 
-  // building blocks stay perfectly aligned near the seize point — grip
-  // torque (and any spin) only engages once the block is pulled
-  // BUILDING_ROT_LOCK metres from where it was grabbed
-  const rotLocked = h.kind === 'building' && h.grabOrigin &&
-    (b.position.x - h.grabOrigin.x) ** 2 +
-    (b.position.y - h.grabOrigin.y) ** 2 +
-    (b.position.z - h.grabOrigin.z) ** 2 < BUILDING_ROT_LOCK * BUILDING_ROT_LOCK;
+  // Smooth torque ramp past BUILDING_ROT_LOCK (0.25 m) instead of a stiff 1.25 m rail
+  let rotRamp = 1.0;
+  if (h.kind === 'building' && h.grabOrigin) {
+    const pullDist = Math.hypot(
+      b.position.x - h.grabOrigin.x,
+      b.position.y - h.grabOrigin.y,
+      b.position.z - h.grabOrigin.z
+    );
+    const rt = Math.max(0, Math.min(1, (pullDist - BUILDING_ROT_LOCK) / 0.35));
+    rotRamp = rt * rt * (3 - 2 * rt);
+  }
+  const rotLocked = rotRamp <= 0.001;
 
   // grip torque — spring pull + gravity about the center, integrated into
   // angularVelocity so the body swings and pivots like a real held object
-  if (hasGrip && h.gripI && !rotLocked) {
+  if (h.inPlaceLocked && !tr) {
+    if (b.angularVelocity) b.angularVelocity.set(0, 0, 0);
+  } else if (hasGrip && h.gripI && !rotLocked) {
     const iU = h.gripI;
     const ax = _gE.x * GRIP_TQ_SPRING, ay = _gE.y * GRIP_TQ_SPRING - GRIP_TQ_GRAV, az = _gE.z * GRIP_TQ_SPRING;
     // τ/m = r × a (specific torque — mass cancels)
     const tx = rY * az - rZ * ay;
     const ty = rZ * ax - rX * az;
     const tz = rX * ay - rY * ax;
-    const sc = GRIP_TQ_SCALE * dt / iU;
+    const sc = (GRIP_TQ_SCALE * rotRamp) * dt / iU;
     let wx = b.angularVelocity.x + tx * sc;
     let wy = b.angularVelocity.y + ty * sc;
     let wz = b.angularVelocity.z + tz * sc;
@@ -3359,8 +3631,8 @@ function updateHold(dt, time) {
   }
 
   // early-game strain: weak grips sag and crawl near the ground
-  if (h.kind === 'prop' && h.rec && !h.rec.dead) {
-    const gh = heightAt(b.position.x, b.position.z);
+  if (h.kind === 'prop' && h.rec && !h.rec.dead && !h.inPlaceLocked) {
+    const gh = (typeof surfaceHeightAt === 'function' ? surfaceHeightAt(b.position.x, b.position.z) : heightAt(b.position.x, b.position.z));
     const clearance = b.position.y - (gh + h.rec.support);
     if (clearance < 0.9) {
       const strain = (1 - liftQ) * (0.6 + 0.4 * (1 - Math.min(1, tk.energy / tkEnergyMax())));
@@ -3398,9 +3670,10 @@ function updateHold(dt, time) {
       }
     }
     if (minY !== undefined) {
-      const floor = heightAt(b.position.x, b.position.z) + GRIP_LIFT;
+      const floor = (typeof surfaceHeightAt === 'function' ? surfaceHeightAt(b.position.x, b.position.z) : heightAt(b.position.x, b.position.z)) + GRIP_LIFT;
       if (minY < floor) {
-        b.velocity.y += (floor - minY) * 10;
+        b.position.y += (floor - minY);
+        b.velocity.y = Math.max(0, b.velocity.y);
         b.angularVelocity.x *= 0.6; b.angularVelocity.z *= 0.6;
       }
     }
@@ -3410,8 +3683,9 @@ function updateHold(dt, time) {
   // Seismic clusters (even a 1-block seed) drain at the reduced cluster
   // rate: structure-tearing is a slow burn, not a per-kg fizzle.
   const drainK = h.cluster ? CLUSTER_DRAIN_K : (h.kind === 'enemy' ? 0.06 : 1);
-  tk.energy -= (TK.drainBase + h.mass * TK.drainPerMass * drainK) * tkDrainMult() * dt;
-  _awardStrainOrFlat(h.mass * dt * 0.5, b, h.mass, { continuous: true });
+  const drainMass = (h.kind === 'struct_comp' && h.rec && h.rec.seizeMass) ? h.rec.seizeMass : h.mass;
+  tk.energy -= (TK.drainBase + drainMass * TK.drainPerMass * drainK) * tkDrainMult() * dt;
+  _awardStrainOrFlat(drainMass * dt * 0.5, b, drainMass, { continuous: true });
   if (tk.energy <= 0) {
     tk.energy = 0;
     releaseHeld(TK.throwBoost * 0.8); // fizzle-release still throws a bit
@@ -4185,10 +4459,15 @@ function _updateGravelPalmPos() {
   _computeGravelBasis();
   if (typeof getFpPalmWorldPos === 'function' && typeof fpHands !== 'undefined' && fpHands) {
     getFpPalmWorldPos(1, _gvPalm);
-    _gvPalm.addScaledVector(_camDir, 0.105).addScaledVector(_gvUp, 0.065);
+    _gvPalm.addScaledVector(_camDir, 0.20).addScaledVector(_gvUp, 0.065);
+    // Keep orbiting gravel stones comfortably beyond camera.near (0.35 m) so none slice
+    const fwdDist = (_gvPalm.x - _camPos.x) * _camDir.x + (_gvPalm.y - _camPos.y) * _camDir.y + (_gvPalm.z - _camPos.z) * _camDir.z;
+    if (fwdDist < 0.62) {
+      _gvPalm.addScaledVector(_camDir, 0.62 - fwdDist);
+    }
   } else {
     _gvPalm.copy(_camPos)
-      .addScaledVector(_camDir, 0.60)
+      .addScaledVector(_camDir, 0.68)
       .addScaledVector(_gvRight, 0.22)
       .addScaledVector(_gvUp, -0.12);
   }
@@ -6230,90 +6509,11 @@ function _disposeRubbleEntry(entry) {
   entry.mesh = null;
 }
 
-function _spawnDebrisRubbleFragment(x, y, z, vx, vy, vz, size, colorHex) {
-  const cfg = _dbCfg();
-  const maxCap = cfg.maxRubbleBodies || 32;
-  // Ring-buffer eviction: strictly cap active newly-spawned Cannon bodies at maxCap (32)
-  while (debrisBallState.rubbleRing.length >= maxCap) {
-    const oldest = debrisBallState.rubbleRing.shift();
-    _disposeRubbleEntry(oldest);
-  }
-  const sz = Math.max(0.18, Math.min(1.15, size || 0.42));
-  const sx = sz * (0.85 + Math.random() * 0.50);
-  const sy = sz * (0.55 + Math.random() * 0.55);
-  const szZ = sz * (0.85 + Math.random() * 0.50);
-
-  let mesh = null;
-  if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
-    const rubbleSeed = Math.floor(Math.random() * 997);
-    const geo = _buildDisplacedRockGeo(0.5, 0, 0.24, rubbleSeed);
-    if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.roughenGeometry) {
-      AbilityMaterials.roughenGeometry(geo, 0.14, rubbleSeed + 31);
-    }
-    geo.scale(sx, sy, szZ);
-    const mat = new THREE.MeshStandardMaterial({
-      color: colorHex || 0x6b665f,
-      roughness: 1.0,
-      metalness: 0.0,
-      flatShading: true,
-      transparent: false,
-      opacity: 1.0,
-      side: THREE.FrontSide,
-    });
-    if (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyAbilitySurface) {
-      AbilityMaterials.applyAbilitySurface(mat, 'concrete', {
-        envMapIntensity: 0.40,
-        vertexColors: !!(geo.attributes && geo.attributes.color),
-      });
-    }
-    const rimHandle = (typeof AbilityMaterials !== 'undefined' && AbilityMaterials.applyRimGlow)
-      ? AbilityMaterials.applyRimGlow(mat, { color: 0x8be6ff, intensity: 0.36, power: 3.2 })
-      : null;
-    mesh = new THREE.Mesh(geo, mat);
-    if (rimHandle) mesh.userData._tkRimHandle = rimHandle;
-    mesh.position.set(x, y, z);
-    scene.add(mesh);
-  }
-
-  let body = null;
-  if (typeof CANNON !== 'undefined' && typeof PHYS_WORLD !== 'undefined' && PHYS_WORLD) {
-    const mass = Math.max(4, Math.min(160, sx * sy * szZ * 180));
-    body = new CANNON.Body({
-      mass,
-      shape: new CANNON.Box(new CANNON.Vec3(sx * 0.46, sy * 0.46, szZ * 0.46)),
-      linearDamping: 0.14,
-      angularDamping: 0.26,
-    });
-    body.position.set(x, y, z);
-    const clampV = (v) => (Number.isFinite(v) ? Math.max(-42, Math.min(42, v)) : 0);
-    body.velocity.set(clampV(vx), clampV(vy), clampV(vz));
-    body.angularVelocity.set(
-      (Math.random() - 0.5) * 9,
-      (Math.random() - 0.5) * 9,
-      (Math.random() - 0.5) * 9
-    );
-    body.allowSleep = true;
-    body.sleepSpeedLimit = 0.25;
-    body.sleepTimeLimit = 1.2;
-    PHYS_WORLD.addBody(body);
-  }
-
-  const entry = {
-    body,
-    mesh,
-    rimHandle: (mesh && mesh.userData && mesh.userData._tkRimHandle) ? mesh.userData._tkRimHandle : null,
-    age: 0,
-    lingerSec: cfg.rubbleLingerSec || 15.0,
-    fadeSec: cfg.rubbleFadeSec || 2.2,
-    fading: false,
-    disposed: false,
-  };
-  debrisBallState.rubbleRing.push(entry);
-  return entry;
-}
-
+// Decorative debris-ball rubble pebble spawning removed — detonations shatter real structural
+// members via STRUCTURAL_ASSEMBLIES.applyImpactToComponent or emit dust/smoke bursts only.
 function _updateDebrisRubbleRing(dt) {
   const ring = debrisBallState.rubbleRing;
+  if (!ring.length) return;
   for (let i = ring.length - 1; i >= 0; i--) {
     const r = ring[i];
     if (!r || r.disposed) { ring.splice(i, 1); continue; }
@@ -6321,35 +6521,6 @@ function _updateDebrisRubbleRing(dt) {
     if (r.age >= r.lingerSec + r.fadeSec) {
       _disposeRubbleEntry(r);
       ring.splice(i, 1);
-      continue;
-    }
-    if (r.age >= r.lingerSec) {
-      const f = Math.max(0, Math.min(1, (r.age - r.lingerSec) / Math.max(0.1, r.fadeSec)));
-      if (!r.fading) {
-        r.fading = true;
-        if (r.body) {
-          r.body.type = CANNON.Body.KINEMATIC;
-          r.body.collisionFilterMask = 0;
-          r.body.velocity.set(0, 0, 0);
-          r.body.angularVelocity.set(0, 0, 0);
-        }
-        if (r.mesh && r.mesh.material) {
-          r.mesh.material.transparent = true;
-          r.mesh.material.depthWrite = false;
-        }
-      }
-      if (r.mesh) {
-        r.mesh.position.y -= dt * 0.42;
-        if (r.mesh.material) r.mesh.material.opacity = Math.max(0, 1 - f);
-      }
-    } else if (r.body && r.mesh) {
-      r.mesh.position.set(r.body.position.x, r.body.position.y, r.body.position.z);
-      r.mesh.quaternion.set(r.body.quaternion.x, r.body.quaternion.y, r.body.quaternion.z, r.body.quaternion.w);
-      // Fade fresh detonation rim cleanly to 0 as rubble settles (unless held by Mass Pin)
-      if (r.rimHandle && !r.massPinned && typeof AbilityMaterials !== 'undefined' && AbilityMaterials.fadeRimTo) {
-        const tgt = r.age < 1.2 ? 0.36 * (1 - r.age / 1.2) : 0.0;
-        AbilityMaterials.fadeRimTo(r.rimHandle, tgt, dt, 6.0);
-      }
     }
   }
 }
@@ -6876,15 +7047,21 @@ function _applyDebrisBallBuildingHit(fl, buildingObj, kind, hitPt, hitNorm) {
     if ((canTopple && (clipLower || fl.mass >= 8000)) && typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES.toppleBuildingRoot && !asm.collapsed) {
       STRUCTURAL_ASSEMBLIES.toppleBuildingRoot(asm, pushDir, hitPt);
       toppled = true;
-    } else if (typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES.damageComponent) {
+    } else if (typeof STRUCTURAL_ASSEMBLIES !== 'undefined' &&
+               (STRUCTURAL_ASSEMBLIES.applyImpactToComponent || STRUCTURAL_ASSEMBLIES.damageComponent)) {
       const rad = Math.max(2.5, fl.diameter * 0.85);
+      const impSpd = Math.max(12, spd * 1.05);
       const dmgAmt = 65 + Math.sqrt(fl.mass) * 3.2;
       const impVec = pushDir.clone().multiplyScalar(Math.min(45, spd * 1.1));
       for (let ci = 0; ci < asm.components.length; ci++) {
         const comp = asm.components[ci];
         if (!comp || comp.state === 'broken' || !comp.pos) continue;
         if (comp.pos.distanceTo(hitPt) <= rad) {
-          STRUCTURAL_ASSEMBLIES.damageComponent(comp, dmgAmt, impVec, hitPt);
+          if (STRUCTURAL_ASSEMBLIES.applyImpactToComponent) {
+            STRUCTURAL_ASSEMBLIES.applyImpactToComponent(comp, impSpd, fl.mass, hitPt, pushDir, { isTkThrown: true });
+          } else {
+            STRUCTURAL_ASSEMBLIES.damageComponent(comp, dmgAmt, impVec, hitPt);
+          }
         }
       }
       if (asm.collapsed) toppled = true;
@@ -6953,28 +7130,38 @@ function _detonateDebrisBall(fl, hitPt, hitNorm) {
   // 1) Release attached EXISTING world props cleanly — they stay displaced where they land!
   _releaseAttachedProps(fl.attachedProps, hitPt, fl.vel, isHeavy ? 11.5 : 17.5);
 
-  // 2) Spawn newly created rubble/shrapnel fragments into the capped 32-body ring buffer
-  const shMin = spec.novaShrapnelMin || 8;
-  const shMax = spec.novaShrapnelMax || 14;
-  const shCount = Math.round(shMin + (shMax - shMin) * fl.chargeFrac);
-  const colors = [0x6e6a64, 0x595550, 0x7d766c, 0x4f4e4b, 0x867c6e];
-  for (let i = 0; i < shCount; i++) {
-    const theta = (i / shCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.4;
-    const elev = 0.25 + Math.random() * 0.85;
-    const outSpd = (isHeavy ? 8.5 : 14.5) + Math.random() * (isHeavy ? 9.5 : 16.0);
-    const sx = Math.cos(theta) * Math.cos(elev);
-    const sy = Math.sin(elev);
-    const sz = Math.sin(theta) * Math.cos(elev);
-    _spawnDebrisRubbleFragment(
-      hitPt.x + sx * Math.min(2.2, R * 0.55),
-      hitPt.y + Math.max(0.35, sy * Math.min(2.0, R * 0.55)),
-      hitPt.z + sz * Math.min(2.2, R * 0.55),
-      sx * outSpd + fl.vel.x * 0.22,
-      sy * outSpd + 3.2,
-      sz * outSpd + fl.vel.z * 0.22,
-      Math.min(1.05, 0.28 + R * 0.14 + Math.random() * 0.22),
-      colors[i % colors.length]
-    );
+  // 2) Route nearby detonation impact into real modular structural members (zero fake pebbles)
+  if (typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES.getAssemblies &&
+      STRUCTURAL_ASSEMBLIES.applyImpactToComponent) {
+    const asms = STRUCTURAL_ASSEMBLIES.getAssemblies();
+    const blastRad = Math.min(5.5, Math.max(2.2, R * 1.6));
+    const blastRad2 = blastRad * blastRad;
+    let hitsApplied = 0;
+    for (let ai = 0; ai < asms.length && hitsApplied < 4; ai++) {
+      const asm = asms[ai];
+      const b = asm && asm.building;
+      if (!b || !asm.components) continue;
+      const maxB = Math.hypot(b.w * 0.5, b.d * 0.5) + blastRad + 1.0;
+      if (Math.abs(hitPt.x - b.x) > maxB || Math.abs(hitPt.z - b.z) > maxB) continue;
+      for (let ci = 0; ci < asm.components.length && hitsApplied < 4; ci++) {
+        const comp = asm.components[ci];
+        if (!comp || comp.state === 'broken' || !comp.pos) continue;
+        const ddx = comp.pos.x - hitPt.x, ddy = comp.pos.y - hitPt.y, ddz = comp.pos.z - hitPt.z;
+        const d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+        if (d2 > blastRad2) continue;
+        const d = Math.max(0.1, Math.sqrt(d2));
+        _dbV3.set(ddx / d, Math.max(0.15, ddy / d), ddz / d).normalize();
+        STRUCTURAL_ASSEMBLIES.applyImpactToComponent(
+          comp,
+          Math.max(10, spd * 0.85),
+          fl.mass,
+          hitPt,
+          _dbV3,
+          { isTkThrown: true }
+        );
+        hitsApplied++;
+      }
+    }
   }
 
   // 3) Visual physics-free dust/chip burst (0 physics bodies, fades in 1-3 s)
@@ -7246,18 +7433,6 @@ function _stepDebrisBallFlight(fl, dt, time) {
       fl.penetrationsLeft--;
       fl.vel.multiplyScalar(0.80);
       fl.vel.y = Math.max(fl.vel.y, -1.2); // keep wrecking momentum forward across the block
-      for (let k = 0; k < 3; k++) {
-        _spawnDebrisRubbleFragment(
-          fl.pos.x + (Math.random() - 0.5) * R,
-          fl.pos.y + (Math.random() - 0.5) * R * 0.6,
-          fl.pos.z + (Math.random() - 0.5) * R,
-          fl.vel.x * 0.45 + (Math.random() - 0.5) * 10,
-          3.5 + Math.random() * 5,
-          fl.vel.z * 0.45 + (Math.random() - 0.5) * 10,
-          Math.min(0.95, 0.35 + R * 0.12),
-          0x6a655e
-        );
-      }
       _spawnVisualChipBurst(fl.pos.x, fl.pos.y, fl.pos.z, 12, 6, 16, Math.min(2.0, 0.9 + R * 0.2));
       const distP = (typeof player !== 'undefined' && player && player.pos) ? fl.pos.distanceTo(player.pos) : 14;
       if (typeof audioDebrisBallImpact === 'function') audioDebrisBallImpact(0.75, fl.mass, fl.mod, distP);

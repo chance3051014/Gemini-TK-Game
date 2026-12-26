@@ -547,6 +547,48 @@ function initPostFX() {
   renderer.info.autoReset = false;
 }
 
+// Dedicated second-pass FPS viewmodel renderer (layer 1, near=0.01, far=10).
+// Draws hands + held sidearm after clearing depth so they are NEVER sliced by
+// camera.near=0.35 or clipped inside world walls, while keeping exact scene lights & IBL.
+function _renderViewmodelPass(r) {
+  if (typeof vmGroup === 'undefined' || !vmGroup || !vmGroup.visible) return;
+  if (typeof camera === 'undefined' || !camera || typeof scene === 'undefined' || !scene) return;
+
+  if (typeof sunLight !== 'undefined' && sunLight && sunLight.layers) sunLight.layers.enable(1);
+  if (typeof hemiLight !== 'undefined' && hemiLight && hemiLight.layers) hemiLight.layers.enable(1);
+  if (typeof LAMP_POOL !== 'undefined' && Array.isArray(LAMP_POOL)) {
+    for (let i = 0; i < LAMP_POOL.length; i++) {
+      if (LAMP_POOL[i] && LAMP_POOL[i].layers) LAMP_POOL[i].layers.enable(1);
+    }
+  }
+
+  const prevNear = camera.near;
+  const prevFar = camera.far;
+  const prevAutoClear = r.autoClear;
+  const prevFog = scene.fog;
+  const prevBg = scene.background;
+
+  r.setRenderTarget(null);
+  r.autoClear = false;
+  r.clearDepth();
+  scene.fog = null;
+  scene.background = null;
+  camera.layers.set(1);
+  camera.near = 0.01;
+  camera.far = 10.0;
+  camera.updateProjectionMatrix();
+
+  r.render(scene, camera);
+
+  scene.fog = prevFog;
+  scene.background = prevBg;
+  camera.layers.set(0);
+  camera.near = prevNear;
+  camera.far = prevFar;
+  camera.updateProjectionMatrix();
+  r.autoClear = prevAutoClear;
+}
+
 // one frame through the pipeline — replaces bare renderer.render()
 // Per-pass ms lands in TK_PROF as pxScene/pxSSAO/pxBright/pxBlur/pxComp when
 // ?prof is on, so a render-side spike can be attributed to a pass.
@@ -585,14 +627,17 @@ function renderFrame() {
   if (!_fx || !_fxEnabled) {
     renderer.info.reset();
     const t0 = performance.now();
+    camera.layers.set(0);
     renderer.setRenderTarget(null);
     renderer.render(scene, camera);
+    _renderViewmodelPass(renderer);
     mark('pxScene', t0);
     return;
   }
   renderer.info.reset();
   const r = renderer;
   let t0 = performance.now();
+  camera.layers.set(0);
   r.setRenderTarget(_fx.sceneRT);
   r.render(scene, camera);
   mark('pxScene', t0);
@@ -683,5 +728,6 @@ function renderFrame() {
   t0 = performance.now();
   r.setRenderTarget(null);
   r.render(fs, cam);
+  _renderViewmodelPass(r);
   mark('pxComp', t0);
 }

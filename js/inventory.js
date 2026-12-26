@@ -1,16 +1,17 @@
 // ============================================================
-// inventory.js — 5-slot hotbar, parallel to TK (off-hand).
-//   [1] Gravel Pouch (always available; 4/4 -> 6/6 at Lv 12)
-//   [2] Debris Shield (unlocks naturally at TK Lv 7)
-//   [3] Debris Ball (unlocks naturally at TK Lv 18)
-//   [4] Reserved for future Mass Pin Ultimate
-//   [5] World pickups (E collects, F throws)
+// inventory.js — 6-slot hotbar:
+//   [1] Gravel Pouch (scatter/slug variants)
+//   [2] Debris Shield (unlocks at TK Lv 7)
+//   [3] Debris Ball (unlocks at TK Lv 18)
+//   [4] Mass Pin Ultimate (unlocks at TK Lv 28)
+//   [5] Sidearm (LMB fire, V close-range bash)
+//   [6] Sledgehammer (LMB swing, RMB overhead slam)
 // ============================================================
 
-const INV_SIZE = 5;
+const INV_SIZE = 6;
 const INV_REACH = 3.6;
 const INV_THROW_SPEED = 17;
-const INV_PICKUP_SLOTS = [4]; // Hotbar [5] holds world pickups
+const INV_PICKUP_SLOTS = []; // Pickup slot retired — slot [5] is the sidearm
 
 // hand-held sized things only — big masonry stays TK-only.
 // knives aren't world loot but ARE re-collectable after being thrown.
@@ -111,11 +112,16 @@ function initInventory() {
         '<span class="inv-count">LV 28</span>' +
         '<span class="masspin-bar"><i class="masspin-fill"></i></span>' +
         '<span class="inv-name">MASS PIN</span>';
+    } else if (i === 4) {
+      el.className = 'inv-slot gun-slot';
+      el.innerHTML = '<span class="inv-key">5</span>' +
+        '<span class="inv-count">V BASH</span>' +
+        '<span class="inv-name">SIDEARM</span>';
     } else {
-      el.className = 'inv-slot';
-      el.innerHTML = '<span class="inv-key">' + (i + 1) + '</span>' +
-        '<span class="inv-name"></span>' +
-        '<span class="inv-count"></span>';
+      el.className = 'inv-slot sledge-slot';
+      el.innerHTML = '<span class="inv-key">6</span>' +
+        '<span class="inv-count">LMB/RMB</span>' +
+        '<span class="inv-name">SLEDGE</span>';
     }
     if (bar) bar.appendChild(el);
     invSlotEls.push(el);
@@ -125,7 +131,7 @@ function initInventory() {
     if (document.pointerLockElement !== renderer.domElement || player.dead) return;
     if (typeof playerControlActive === 'function' && !playerControlActive()) return;
     if (e.repeat) return;
-    const m = /^Digit([1-5])$/.exec(e.code);
+    const m = /^Digit([1-6])$/.exec(e.code);
     if (m) {
       const idx = parseInt(m[1], 10) - 1;
       if (idx === 0) {
@@ -139,6 +145,12 @@ function initInventory() {
         if (typeof tryToggleMassPin === 'function') tryToggleMassPin();
         else if (typeof denySkill === 'function') denySkill('massPin');
         else audioDenied();
+      } else if (idx === 4) {
+        invSelect(4, true);
+        audioUi();
+      } else if (idx === 5) {
+        invSelect(5, true);
+        audioUi();
       } else {
         invSelect(idx, false);
         audioUi();
@@ -166,26 +178,8 @@ function initInventory() {
   uiRefreshHotbar();
 }
 
-// ---------- collect (E) ----------
+// ---------- collect (retired — slot [5] is now the sidearm) ----------
 function tryInventoryCollect() {
-  if (player.dead || !propHitMeshes) return false;
-  camera.getWorldPosition(_invO);
-  camera.getWorldDirection(_invD);
-  _invRay.set(_invO, _invD);
-  _invRay.far = INV_REACH;
-  const hits = _invRay.intersectObjects(propHitMeshes(), false);
-  for (const h of hits) {
-    if (h.distance > INV_REACH) continue;
-    const rec = propFromHit(h.object, h.instanceId);
-    if (!rec || rec.dead || !INV_TYPES[rec.type]) continue;
-    if (rec === inv.heldProp) continue;
-    if (tk.held && tk.held.kind === 'prop' && tk.held.rec === rec) continue;
-    addToInventory(rec.type, rec.scale || 1, rec.mass);
-    removeProp(rec);
-    uiToast('COLLECTED', PROP_TYPES[rec.type].name);
-    audioUi();
-    return true;
-  }
   return false;
 }
 
@@ -203,31 +197,8 @@ function inventoryHasRoom(type) {
   return false;
 }
 
-function addToInventory(type, scale, mass) {
-  const max = stackMaxFor(type);
-  let i = INV_PICKUP_SLOTS.indexOf(inv.active) >= 0 ? inv.active : -1;
-  const cur = i >= 0 ? inv.slots[i] : null;
-  if (cur && cur.type === type && cur.count < max) cur.count++;
-  else {
-    i = -1;
-    // Prefer merging into an existing partial stack first, else take an empty pickup slot
-    for (let k = 0; k < INV_PICKUP_SLOTS.length; k++) {
-      const idx = INV_PICKUP_SLOTS[k];
-      if (inv.slots[idx] && inv.slots[idx].type === type && inv.slots[idx].count < max) { i = idx; break; }
-    }
-    if (i >= 0) {
-      inv.slots[i].count++;
-    } else {
-      for (let k = 0; k < INV_PICKUP_SLOTS.length; k++) {
-        const idx = INV_PICKUP_SLOTS[k];
-        if (!inv.slots[idx]) { i = idx; break; }
-      }
-      if (i < 0) { uiToast('INVENTORY FULL', ''); audioDenied(); return false; }
-      inv.slots[i] = { type, scale: scale || 1, mass: mass || PROP_TYPES[type].mass, count: 1 };
-    }
-  }
-  invSelect(i);
-  return true;
+function addToInventory() {
+  return false;
 }
 
 // ---------- slots / held prop ----------
@@ -305,6 +276,49 @@ function invSelect(i, toggleAbility) {
     uiRefreshHotbar();
     return;
   }
+  if (i === 4) {
+    inv.active = 4;
+    clearHeldProp();
+    inv.gravelEquipped = false;
+    if (inv.shieldEquipped) {
+      inv.shieldEquipped = false;
+      if (typeof setDebrisShieldEquipped === 'function') setDebrisShieldEquipped(false);
+    }
+    if (inv.debrisBallEquipped) {
+      inv.debrisBallEquipped = false;
+      if (typeof setDebrisBallEquipped === 'function') setDebrisBallEquipped(false);
+    }
+    if (typeof fpEquipWeapon === 'function') {
+      const isGun = (typeof fpWeapon !== 'undefined' && fpWeapon && fpWeapon.desired === 'gun');
+      const next = (toggleAbility && isGun) ? 'none' : 'gun';
+      fpEquipWeapon(next);
+    }
+    uiRefreshHotbar();
+    return;
+  }
+  if (i === 5) {
+    inv.active = 5;
+    clearHeldProp();
+    inv.gravelEquipped = false;
+    if (inv.shieldEquipped) {
+      inv.shieldEquipped = false;
+      if (typeof setDebrisShieldEquipped === 'function') setDebrisShieldEquipped(false);
+    }
+    if (inv.debrisBallEquipped) {
+      inv.debrisBallEquipped = false;
+      if (typeof setDebrisBallEquipped === 'function') setDebrisBallEquipped(false);
+    }
+    if (typeof fpEquipWeapon === 'function') {
+      const isSledge = (typeof fpWeapon !== 'undefined' && fpWeapon && fpWeapon.desired === 'sledge');
+      const next = (toggleAbility && isSledge) ? 'none' : 'sledge';
+      fpEquipWeapon(next);
+    }
+    if (typeof HandPoses !== 'undefined' && typeof HandPoses.triggerSlotTransition === 'function') {
+      HandPoses.triggerSlotTransition(6);
+    }
+    uiRefreshHotbar();
+    return;
+  }
   inv.gravelEquipped = false;
   if (inv.shieldEquipped) {
     inv.shieldEquipped = false;
@@ -316,10 +330,47 @@ function invSelect(i, toggleAbility) {
   }
   inv.active = i;
   clearHeldProp();
-  const s = inv.slots[i];
-  if (s && s.count > 0) spawnHeldProp(s);
   uiRefreshHotbar();
 }
+
+let _invCycleLastT = 0;
+function invCycleHotbar(dir) {
+  const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  if (now - _invCycleLastT < 80) return;
+  _invCycleLastT = now;
+
+  const shieldUnlocked = typeof skillUnlocked === 'function' ? skillUnlocked('shield') : (typeof prog !== 'undefined' && prog.level >= 7);
+  const ballUnlocked = typeof skillUnlocked === 'function' ? skillUnlocked('debrisBall') : (typeof prog !== 'undefined' && prog.level >= 18);
+  const order = [-1, 0]; // -1 = bare TK hands, 0 = [1] Gravel
+  if (shieldUnlocked) order.push(1);
+  if (ballUnlocked) order.push(2);
+  order.push(4); // [5] Sidearm (slot [4] Mass Pin is instant-trigger ultimate)
+  order.push(5); // [6] Sledgehammer
+
+  let cur = -1;
+  if (inv.gravelEquipped) cur = 0;
+  else if (inv.shieldEquipped) cur = 1;
+  else if (inv.debrisBallEquipped) cur = 2;
+  else if (typeof fpWeapon !== 'undefined' && fpWeapon && fpWeapon.desired === 'gun') cur = 4;
+  else if (typeof fpWeapon !== 'undefined' && fpWeapon && fpWeapon.desired === 'sledge') cur = 5;
+
+  let idx = order.indexOf(cur);
+  if (idx < 0) idx = 0;
+  const step = dir < 0 ? -1 : 1;
+  const next = order[(idx + step + order.length) % order.length];
+  if (next === -1) {
+    inv.gravelEquipped = false;
+    if (inv.shieldEquipped) { inv.shieldEquipped = false; if (typeof setDebrisShieldEquipped === 'function') setDebrisShieldEquipped(false); }
+    if (inv.debrisBallEquipped) { inv.debrisBallEquipped = false; if (typeof setDebrisBallEquipped === 'function') setDebrisBallEquipped(false); }
+    if (typeof fpEquipWeapon === 'function') fpEquipWeapon('none');
+    clearHeldProp();
+    uiRefreshHotbar();
+  } else {
+    invSelect(next, false);
+  }
+  if (typeof audioUi === 'function') audioUi();
+}
+if (typeof window !== 'undefined') window.invCycleHotbar = invCycleHotbar;
 
 function clearHeldProp() {
   if (!inv.heldProp) return;
@@ -502,6 +553,26 @@ function uiRefreshHotbar() {
         else if (mp.cooldown > 0) fillEl.style.width = Math.round(Math.max(0, Math.min(1, 1 - mp.cooldown / (mp.maxCooldown || 1))) * 100) + '%';
         else fillEl.style.width = '100%';
       }
+      continue;
+    }
+    if (i === 4) {
+      const gunOn = !!(typeof fpWeapon !== 'undefined' && fpWeapon && fpWeapon.desired === 'gun');
+      el.classList.toggle('active', gunOn);
+      el.classList.remove('empty');
+      const nameEl = el.querySelector ? el.querySelector('.inv-name') : null;
+      const countEl = el.querySelector ? el.querySelector('.inv-count') : null;
+      if (nameEl) nameEl.textContent = 'SIDEARM';
+      if (countEl) countEl.textContent = gunOn ? 'V BASH' : 'GUN';
+      continue;
+    }
+    if (i === 5) {
+      const sledgeOn = !!(typeof fpWeapon !== 'undefined' && fpWeapon && fpWeapon.desired === 'sledge');
+      el.classList.toggle('active', sledgeOn);
+      el.classList.remove('empty');
+      const nameEl = el.querySelector ? el.querySelector('.inv-name') : null;
+      const countEl = el.querySelector ? el.querySelector('.inv-count') : null;
+      if (nameEl) nameEl.textContent = 'SLEDGE';
+      if (countEl) countEl.textContent = sledgeOn ? 'LMB/RMB' : 'MELEE';
       continue;
     }
     const s = inv.slots[i];

@@ -581,8 +581,8 @@ function loop() {
     updateTK(dt, time);
     profMark('tk');
 
-    // physics step (fixed 60Hz; drop to 1 substep on slow frames to prevent spiral-of-death)
-    PHYS_WORLD.step(1 / 60, dt, dt > 0.026 ? 1 : 2);
+    // physics step (fixed 75Hz matching target refresh rate; eliminates 15Hz visual stutter)
+    PHYS_WORLD.step(1 / 75, dt, 3);
     if (typeof stepPhysicsStability === 'function') stepPhysicsStability(dt);
     if (TK_PROF) { let aw = 0; for (const b of PHYS_WORLD.bodies) if (b.type === CANNON.Body.DYNAMIC && b.sleepState !== CANNON.Body.SLEEPING) aw++; TK_PROF.awake = (TK_PROF.awake || 0) + aw; }
     profMark('physics');

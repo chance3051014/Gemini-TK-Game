@@ -23,6 +23,8 @@ function initUI() {
     confirmNo: document.getElementById('confirmNoBtn'),
     crossDot: document.getElementById('crossDot'),
     crossRing: document.getElementById('crossRing'),
+    tkChargeBar: document.getElementById('tkChargeBar'),
+    tkChargeFill: document.getElementById('tkChargeFill'),
     hitMarker: document.getElementById('hitMarker'),
     dmgDir: document.getElementById('dmgDir'),
     energyFill: document.getElementById('energyFill'),
@@ -219,6 +221,13 @@ function uiSetLock(locked) {
     else refs.pause.style.display = 'flex';
   }
 }
+let _lastSledgeRangeUi = null;
+function uiSetSledgeRange(inRange) {
+  const on = !!inRange;
+  if (on === _lastSledgeRangeUi) return;
+  _lastSledgeRangeUi = on;
+  if (refs.crossDot) refs.crossDot.classList.toggle('sledge-in-range', on);
+}
 function uiSetTarget(on) {
   refs.crossDot.style.opacity = on ? '0' : '1';
   refs.crossRing.style.opacity = on ? '1' : '0';
@@ -242,6 +251,16 @@ function uiSetInteract(label) {
 function uiSetEnergy(frac) {
   refs.energyFill.style.width = (frac * 100).toFixed(1) + '%';
   refs.energyWrap.classList.toggle('low', frac < 0.25);
+}
+function uiSetThrowCharge(charge01, tier, active) {
+  const bar = refs.tkChargeBar;
+  const fill = refs.tkChargeFill;
+  if (!bar || !fill) return;
+  const show = !!active && charge01 > 0.005;
+  bar.classList.toggle('visible', show);
+  bar.classList.toggle('tier1', show && tier === 1);
+  bar.classList.toggle('tier2', show && tier >= 2);
+  fill.style.width = show ? (Math.max(0, Math.min(1, charge01)) * 100).toFixed(1) + '%' : '0%';
 }
 function uiDamageFlash() { dmgFlash = 0.6; }
 let _hitMarkT = 0, _hitMarkKill = false;

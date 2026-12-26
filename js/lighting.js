@@ -743,23 +743,22 @@ function updateLighting(dt, time, px, py, pz) {
     sunLight.intensity = 2.25 * Math.min(1, el * 3) * dim;
     sunLight.color.setHex(0xfff1dc).lerp(_lcA.setHex(0xffa95c), duskF); // warm near horizon
   } else {
-    sunLight.intensity = 0.28 * (1 - over * 0.6);
-    sunLight.color.setHex(0x88a2d6);
+    sunLight.intensity = Math.max(0.50, 0.56 * (1 - over * 0.25));
+    sunLight.color.setHex(0x9cb8e2);
   }
 
-  // sky ambient — balanced fill so shadows retain depth without crushing
-  hemiLight.intensity = (0.10 + 0.24 * dayF) * (1 + over * 0.28);
-  hemiLight.color.setHex(0x16233c).lerp(_lcB.setHex(0x7ca8dc), dayF).lerp(_lcC.setHex(0xe59c5c), duskF * 0.6);
-  hemiLight.groundColor.setHex(0x0c0f14).lerp(_lcA.setHex(0x463a2a), dayF);
+  // sky ambient — balanced fill with moonlit blue-slate night floor so shadows stay legible
+  hemiLight.intensity = (0.30 + 0.04 * dayF) * (1 + over * 0.28);
+  hemiLight.color.setHex(0x6b88b8).lerp(_lcB.setHex(0x7ca8dc), dayF).lerp(_lcC.setHex(0xe59c5c), duskF * 0.6);
+  hemiLight.groundColor.setHex(0x283244).lerp(_lcA.setHex(0x463a2a), dayF);
 
   // Live ground-bounce color for seamless terrain-to-prop-base harmony
   if (typeof MAT_PIPELINE_SHARED_UNIFORMS !== 'undefined' && MAT_PIPELINE_SHARED_UNIFORMS.uGroundBounceColor) {
     MAT_PIPELINE_SHARED_UNIFORMS.uGroundBounceColor.value.copy(hemiLight.groundColor);
   }
 
-  // IBL grade — keep reflections crisp on glass while keeping buildings,
-  // terrain, and all world props locked to the same day/night IBL curve
-  const envI = (0.15 + 0.58 * dayF) * (1 - over * 0.42 - rainF * 0.35);
+  // IBL grade — keep reflections crisp on glass while keeping a 0.24 readable night texture floor
+  const envI = Math.max(0.24, (0.24 + 0.49 * dayF) * (1 - over * 0.42 - rainF * 0.35));
   const matVer = typeof _matCount !== 'undefined' ? _matCount : 0;
   const syncVer = typeof MAT_PIPELINE_SYNC_VER !== 'undefined' ? MAT_PIPELINE_SYNC_VER : 0;
   if (Math.abs(envI - _lastEnvI) > 0.005 || matVer !== _lastEnvMatVer || syncVer !== _lastSyncVer) {
@@ -934,8 +933,8 @@ function updateLighting(dt, time, px, py, pz) {
   }
   MAT_EMBER().emissiveIntensity = 1.3 + 0.5 * Math.sin(time * 9) + 0.3 * Math.sin(time * 27.7);
 
-  // mood exposure — calibrated so bright surfaces never clip chalk-white
-  renderer.toneMappingExposure = 0.72 - over * 0.06 - rainF * 0.08;
+  // mood exposure — moody blue-slate night lift while keeping sunlit concrete rich
+  renderer.toneMappingExposure = (0.92 + (0.74 - 0.92) * dayF) - over * 0.05 - rainF * 0.07;
 
   if (clockEl) {
     const hh = Math.floor(dayTime * 24), mm = Math.floor((dayTime * 24 - hh) * 60);

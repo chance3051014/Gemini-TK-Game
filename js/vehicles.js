@@ -805,6 +805,42 @@ function explodeCar(car) {
     }
   }
   if (typeof onExplosion === 'function') onExplosion(p.x, p.y, p.z, R); // drones
+  // Shatter/damage nearby modular building panels & supports on car explosion (zero fake pebbles)
+  if (typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES &&
+      typeof STRUCTURAL_ASSEMBLIES.getAssemblies === 'function' &&
+      typeof STRUCTURAL_ASSEMBLIES.applyImpactToComponent === 'function') {
+    const asms = STRUCTURAL_ASSEMBLIES.getAssemblies();
+    const blastRad = Math.min(8.5, Math.max(4.0, R * 0.95));
+    const blastRad2 = blastRad * blastRad;
+    let hitsApplied = 0;
+    for (let ai = 0; ai < asms.length && hitsApplied < 6; ai++) {
+      const asm = asms[ai];
+      const bld = asm && asm.building;
+      if (!bld || !asm.components || asm.storyProtected || bld.storyProtected) continue;
+      const maxB = Math.hypot(bld.w * 0.5, bld.d * 0.5) + blastRad + 1.0;
+      if (Math.abs(p.x - bld.x) > maxB || Math.abs(p.z - bld.z) > maxB) continue;
+      for (let ci = 0; ci < asm.components.length && hitsApplied < 6; ci++) {
+        const comp = asm.components[ci];
+        if (!comp || comp.state === 'broken' || !comp.pos) continue;
+        const ddx = comp.pos.x - p.x, ddy = comp.pos.y - p.y, ddz = comp.pos.z - p.z;
+        const d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+        if (d2 > blastRad2) continue;
+        const d = Math.max(0.15, Math.sqrt(d2));
+        const fall = Math.max(0.35, 1 - d / blastRad);
+        const dir = new THREE.Vector3(ddx / d, Math.max(0.12, ddy / d), ddz / d).normalize();
+        const hitPt = new THREE.Vector3(comp.pos.x, comp.pos.y, comp.pos.z);
+        STRUCTURAL_ASSEMBLIES.applyImpactToComponent(
+          comp,
+          16.5 * fall,
+          CAR_TK.mass * 0.65,
+          hitPt,
+          dir,
+          { isTkThrown: true }
+        );
+        hitsApplied++;
+      }
+    }
+  }
   if (typeof notifyHeavyImpactAt === 'function') {
     notifyHeavyImpactAt(p, 20000, CAR_TK.mass, 16, { explosive: true, radius: R });
   }
@@ -1123,11 +1159,38 @@ function carsUpdate(dt, time) {
       const wall = vehicleFindWallContact(p.x, p.y, p.z, 1.55);
       if (wall) {
         const vn = -(b.velocity.x * wall.nx + b.velocity.z * wall.nz);
-        p.x += wall.nx * (wall.depth + 0.05);
-        p.z += wall.nz * (wall.depth + 0.05);
-        if (vn > 9.5) { explodeCar(car); continue; }
-        b.velocity.x += wall.nx * vn * 1.35;
-        b.velocity.z += wall.nz * vn * 1.35;
+        // Route real car momentum (mass * impactSpeed) into modular structural assemblies
+        let punchedThrough = false;
+        if (vn > 6.0 && tNow - (car._lastStructHitT || -10) > 0.12 &&
+            typeof STRUCTURAL_ASSEMBLIES !== 'undefined' && STRUCTURAL_ASSEMBLIES &&
+            typeof STRUCTURAL_ASSEMBLIES.raycastComponents === 'function' &&
+            typeof STRUCTURAL_ASSEMBLIES.applyImpactToComponent === 'function') {
+          car._lastStructHitT = tNow;
+          const orig = new THREE.Vector3(p.x, p.y, p.z);
+          const dir = new THREE.Vector3(-wall.nx, Math.max(-0.2, Math.min(0.35, (b.velocity.y || 0) / Math.max(1, vn))), -wall.nz).normalize();
+          const hit = STRUCTURAL_ASSEMBLIES.raycastComponents(orig, dir, 3.6);
+          if (hit && hit.rec && !(hit.assembly && hit.assembly.storyProtected) && !(hit.building && hit.building.storyProtected)) {
+            const cMass = car.mass || CAR_TK.mass || 1300;
+            const res = STRUCTURAL_ASSEMBLIES.applyImpactToComponent(
+              hit.rec, vn, cMass, hit.point, dir, { isTkThrown: true }
+            );
+            if ((res && res.shattered) || hit.rec.state === 'broken') {
+              punchedThrough = true;
+            }
+          }
+        }
+        if (punchedThrough && vn > 14.0) {
+          // Burst through shattered Voronoi panel instead of bouncing off an invincible wall
+          b.velocity.x *= 0.72;
+          b.velocity.z *= 0.72;
+          if (vn > 28.0) { explodeCar(car); continue; }
+        } else {
+          p.x += wall.nx * (wall.depth + 0.05);
+          p.z += wall.nz * (wall.depth + 0.05);
+          if (vn > 9.5) { explodeCar(car); continue; }
+          b.velocity.x += wall.nx * vn * 1.35;
+          b.velocity.z += wall.nz * vn * 1.35;
+        }
       }
       if (p.y <= g && b.velocity.y < 0) {
         const hSpd = Math.hypot(b.velocity.x || 0, b.velocity.z || 0);
